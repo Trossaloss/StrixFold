@@ -74,7 +74,9 @@ def check(picks, wts, lg, bias, dlg):
         g = np.zeros(NE, bool)
         g[picks[r, :TOPK]] = True
         same += set(picks[r, :TOPK]) == set(ref[r])
-        bad += not (g.sum() == TOPK and np.all(g[must[r]]) and np.all((must | free)[r][g]))
+        p = picks[r, :TOPK]                                    # best first wherever the two scores' intervals are apart
+        ordered = all(sel[r, i] + band[r, i] + band[r, j] >= sel[r, j] for n, i in enumerate(p) for j in p[n + 1:])
+        bad += not (ordered and g.sum() == TOPK and np.all(g[must[r]]) and np.all((must | free)[r][g]))
     gp = picks[:, :TOPK]
     s, ds = np.take_along_axis(sc, gp, 1), np.take_along_axis(dsc, gp, 1)
     t = s.sum(1, keepdims=True)
@@ -185,9 +187,8 @@ def gate_logits(lib, x, w, rows, off=0):
 
 
 def logits(lib):
-    """gate_logits + route_parts (kc 0) on the 40 real gates; ExLlamaV3's kernel as compiled from its text gives the same bits."""
-    e, bad, same, diff, orig, ratio = [0.0, 0.0], 0, 0, 0, 0, 0.0
-    ex = K.Lib("candidates")
+    """gate_logits + route_parts (kc 0) on the 40 real gates; its longest chain of roundings is 15 (the HIP order's 27)."""
+    e, bad, same, diff, ratio = [0.0, 0.0], 0, 0, 0, 0.0
     for l in range(40):
         w, b, x = layer(l)
         xb, wb, bb = Buf.of(x), Buf.of(w), Buf.of(b)
@@ -199,7 +200,7 @@ def logits(lib):
         for c in s.transpose(1, 0, 2):
             lg += c
         e = [max(v, float((np.abs(g - ref) / (U32 * mag)).max())) for v, g in zip(e, (lg, full))]
-        n = check(*route_parts(lib, o, bb, 16, kc=0), ref, b, K.gamma(48) * mag)   # 40 fused terms a thread, 5 + 3 adds
+        n = check(*route_parts(lib, o, bb, 16, kc=0), ref, b, K.gamma(15) * mag)   # 3 for eight products, 4 a thread, 5 + 3 adds
         bad, same, ratio = bad + n[0] + (not n[3]), same + n[1], max(ratio, n[2])
         if l % 8:
             continue
@@ -207,13 +208,31 @@ def logits(lib):
             for at in {0, 16 - rows}:
                 diff += int((gate_logits(lib, xb, wb, rows, at * D * 2).get((rows, NE), np.uint32) != full[at:at + rows].view(np.uint32)).sum())
         diff += sum(int((gate_logits(lib, xb, wb, 16).get((16, NE), np.float32) != full).sum()) for _ in range(20))
-        o = Buf(16 * NE * 4)
-        ex.run("_Z24routing_gemv_rows_kernelIfLi4ELb1EEvPKtPK6__halfPT_iii", (NE, 4), 128, C.c_uint64(xb.ptr), C.c_uint64(wb.ptr),
-               C.c_uint64(o.ptr), C.c_int(D), C.c_int(NE), C.c_int(16))
-        orig += int((o.get((16, NE), np.float32) != full).sum())
-    report(e[1] <= 48 and bad == 0 and ratio <= 1, "gate_logits + route_parts, 40 real gates x 16 rows", worst_u32_of_sum_abs=e[1],
+    report(e[1] <= 15 and bad == 0 and ratio <= 1, "gate_logits + route_parts, 40 real gates x 16 rows", worst_u32_of_sum_abs=e[1],
            gate_parts_worst=e[0], unexplained=bad, same_set_as_fp64=same, weight_err_over_bound=ratio)
-    report(diff == 0 and orig == 0, f"gate_logits: rows {ROWS} at two places, 20 repeats, ExLlamaV3's own bits", differing=diff, from_original=orig)
+    report(diff == 0, f"gate_logits: rows {ROWS} at two places, 20 repeats", differing=diff)
+
+
+def small_terms(lib):
+    """An expert ahead only by 32 tiny terms beside a large one (a chain of single adds drops them: the first gate_logits did)."""
+    x, w = np.zeros((1, D)), np.zeros((NE, D), np.float16)
+    x[0, 0], w[0, 0], w[1] = 64, 1, 1
+    for o in (1024, 2048, 3072, 4096):
+        x[0, o:o + 8] = 2.0 ** -18
+    xb, wb, bb = Buf.of(K.bf_bits(x)), Buf.of(w), Buf.of(np.zeros(NE, np.float32))
+    p = [route_parts(lib, gate_logits(lib, xb, wb, 1), bb, 1, kc=0)[0], route_parts(lib, gate_parts(lib, xb, wb, 1), bb, 1)[0]]
+    report(all(list(q[0, :2]) == [1, 0] for q in p), "32 tiny terms beside a large one decide the first pick", picks=[list(map(int, q[0, :2])) for q in p])
+
+
+def oracle(lib):
+    """check() itself: the kernel's picks reversed with their weights must be refused."""
+    w, b, x = layer(11)
+    ref, mag = K.bf_val(x) @ w.astype(np.float64).T, np.abs(K.bf_val(x)) @ np.abs(w.astype(np.float64)).T
+    p, t = route_parts(lib, gate_logits(lib, Buf.of(x), Buf.of(w), 16), Buf.of(b), 16, kc=0)
+    q, u = p.copy(), t.copy()
+    q[:, :TOPK], u[:, :TOPK] = p[:, TOPK - 1::-1], t[:, TOPK - 1::-1]
+    good, rev = (check(*v, ref, b, K.gamma(15) * mag)[0] for v in ((p, t), (q, u)))
+    report(good == 0 and rev == 16, "the check refuses reversed picks", refused=rev)
 
 
 def ties(lib):
@@ -281,6 +300,8 @@ if __name__ == "__main__":
     ties(lib)
     general(lib)
     logits(lib)
+    small_terms(lib)
+    oracle(lib)
     hip_distance(lib)
     print("-- broken builds: each must fail")
     n = len(K.FAILS)

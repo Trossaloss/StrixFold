@@ -7,7 +7,7 @@
  *                            chunk sum adds its 256 products in the order Triton's gfx1151 code does (its LLVM IR: the
  *                            lane's eight pairwise, then lanes 8, 4, 2, 1 and 16 apart), so the sums are its bits.
  *   gate_logits              ExLlamaV3's routing_gemv_rows_kernel (exllamav3_ext/routing.cu, MIT License, Copyright (c)
- *                            2025 Turboderp), its rows read as bf16
+ *                            2025 Turboderp), its rows read as bf16 and its eight products a load added pairwise
  *   route_parts, swiglu*     ports of zig/kernels/hip/dsv41 aux.hip, dense.hip and exl3.hip (gateup_act)
  *   head_argmax, head_topk   new: glue.hip's argmax_rows and aux.hip's head_topk by 4096-wide tiles
  *   glue                     zig/kernels/cuda/dsv41_ops.cu and torch_ops/, as glue.hip has them
@@ -231,7 +231,8 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_GATE_ROUTE_BLOCK) tf_ds_
 }
 
 // ExLlamaV3's routing_gemv_rows_kernel, Copyright (c) 2025 Turboderp, MIT License: an expert a block for up to RB rows, a
-// thread every 128th group of eight k, summed by fused multiply-adds, then lanes, then warps.
+// thread every 128th group of eight k, added pairwise and then onto the thread's sum, then lanes, then warps: 15 roundings in
+// a row at most (the chunked sums: 27; ExLlamaV3's chain of fused adds: 48, which can drop many small terms).
 template <int RB>
 __device__ __forceinline__ void gemv_rows(const tf_ds_card_gate_logits_args& a) {
     __shared__ float sh[4][RB];
@@ -249,11 +250,11 @@ __device__ __forceinline__ void gemv_rows(const tf_ds_card_gate_logits_args& a) 
 #pragma unroll
         for (int r = 0; r < RB; ++r) {
             const uint32_t xu[4] = {xq[r].x, xq[r].y, xq[r].z, xq[r].w};
+            float t[4];                                        // eight products pairwise, then onto the thread's sum
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                sum[r] = fmaf(bf(xu[q] & 0xffffu), hf(wu[q] & 0xffffu), sum[r]);
-                sum[r] = fmaf(bf(xu[q] >> 16), hf(wu[q] >> 16), sum[r]);
-            }
+            for (int q = 0; q < 4; ++q)
+                t[q] = fmaf(bf(xu[q] & 0xffffu), hf(wu[q] & 0xffffu), bf(xu[q] >> 16) * hf(wu[q] >> 16));
+            sum[r] += (t[0] + t[1]) + (t[2] + t[3]);
         }
     }
 #pragma unroll
@@ -477,6 +478,7 @@ __device__ __forceinline__ void select_top(const uint64_t (&k)[NV], int want, Se
                 if (lane + o < 32) suf += t;
             }
             const uint32_t w = sh.want;
+            __syncwarp();                                      // every lane has read it before the winner writes the next
             uint32_t c = suf - s;
             if (c < w && suf >= w) {
                 int b = 8 * lane + 7;
@@ -770,7 +772,8 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_card_head_merge(const Hea
     out[r] = bi;
 }
 
-extern "C" __global__ void tf_ds_card_clock(uint64_t* buf, uint32_t tag, uint32_t reset, uint32_t cap) {
+// 32 threads: Ops.gpuClock's launch
+extern "C" __global__ void __launch_bounds__(32) tf_ds_card_clock(uint64_t* buf, uint32_t tag, uint32_t reset, uint32_t cap) {
     if (threadIdx.x == 0) {
         uint64_t t;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
