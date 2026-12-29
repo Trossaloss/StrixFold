@@ -1159,7 +1159,7 @@ pub const Model = struct {
         index_dec_rows: usize = tri_index.dec_rows_default,
     };
 
-    pub const plan_text_max = 768; // the longest planText, every optional setting in it
+    pub const plan_text_max = 832; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {

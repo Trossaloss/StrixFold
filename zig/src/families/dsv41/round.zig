@@ -2331,6 +2331,7 @@ test "TF_COLL_FOLD_LATE: from its row count on, a round's and a drafter's mixes 
     rd.owed = null;
     var dr: Drafter = undefined;
     dr.owed = null;
+    dr.pf = null;
     inline for (.{ &rd, &dr }) |x| {
         x.x = 0x10_0000;
         x.post = 0x20_0000;
