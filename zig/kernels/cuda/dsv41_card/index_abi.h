@@ -21,23 +21,26 @@
 
 /* tf_ds_card_index_score_t4 / _t2 (blocks of 256 / 128 threads) and tf_ds_card_index_cand (the same struct). nt = ceil(n / 64); the row strides are whole
  * tiles: score and cand slots ld = 64 nt, bmax 8 nt, tmax nt rounded up to 4; score, tmax and bmax are 16-byte aligned.
- *   q     bf16 [rows, 32, 128]: fp4_qd's output (E2M1 values times a power of two per 32 elements); 16-byte aligned
+ *   q     bf16 [rows, 32, 128]: fp4_qd's output (E2M1 values times a power of two per 32 elements); 16-byte aligned. Every
+ *         scale from fp4_qd's least, 2^-126, is exact, up to blocks whose largest value is below 2^109; larger ones set err
  *   k,ks  FP4 codes u8 [pool, 64] (byte j: element j low, j + 64 high), E8M0 scales u8 [pool, 4]
  *   w     bf16 [rows, 32]
  *   vis   int64 [rows]; base int64 [rows], each row's first pool row (0: base 0 for every row)
  *   out   fp32 [rows, 64 nt] scores; cand: [rows, 16384], slot j = key cblk[r][j / 8] * 8 + j % 8
  *   tmax  int32 [rows, (nt + 3) & ~3]; cand: not used
  *   bmax  int32 [rows, 8 nt] or 0; cand: not used. Both are a tile's / block's largest score as its ordered bits
- *         (x < 0 ? x ^ 0x7fffffff : x, -0 as +0): signed integer order = score order
+ *         (x < 0 ? x ^ 0x7fffffff : x, -0 as +0): signed integer order = score order.
+ *         The tmax entries after a row's last visible tile, up to a multiple of 4, are INT32_MIN
  *   cblk  cand only: int32 [rows, 2048] block ids, -1 none (index_select's pool)
- *   err   int32 [1] or 0: set to 1 when a row's q is no fp4_qd output (its scores are then meaningless); never cleared
+ *   err   int32 [1] or 0: set to 1 (an atomic or) when a row's q is no fp4_qd output (its scores are then meaningless); never cleared
  * Written: scores of keys below vis[r]; other slots of a tile that holds one are -inf; nothing else (index_select reads no more). */
 typedef struct {
     uint64_t q, k, ks, w, vis, base, out, tmax, bmax, cblk, err;
     int32_t rows, n, rb, pad0;
 } tf_ds_card_index_args; /* 104 B */
 
-/* tf_ds_card_index_select: a row a block of 1024 threads.
+/* tf_ds_card_index_select: a row a block of 1024 threads. The scores of visible keys must be finite: the newest block is pinned
+ * to +inf, as aux.hip's block_max does, so 2048 earlier blocks at +inf would push it out here as there.
  *   score, tmax, bmax, vis   as index_score left them (the same n)
  *   cblk  0, or int32 [rows, 2048]: score is index_cand's [rows, 16384]
  *   out   int64 [rows, k]: the k best visible keys' columns (ties to the lower column), ascending, then -1

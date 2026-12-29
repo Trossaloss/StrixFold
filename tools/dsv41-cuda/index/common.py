@@ -13,6 +13,7 @@ sys.path.insert(0, HERE + "/../../dsv41-hip/tri")
 import refs  # noqa: E402
 
 BUILD = os.environ.get("INDEX_BUILD", "/home/dturini/projects/strix-pair-deploy/out/egpu-port-20261229/work/index")
+WEIGHTS = os.environ.get("TF_CARD_WEIGHTS", "/home/dturini/projects/strix-pair-deploy/out/egpu-port-20261229/weights")
 POOL, K, I32 = 2097152, 512, C.c_int32
 
 
