@@ -54,6 +54,45 @@ pub const Impl = struct {
     ran: bool = false,
     /// A driver call failed in a round: nothing more is asked of the card.
     broken: bool = false,
+    /// The thread that queues the rounds. turn: moves when there is something to do (a round, or the end); busy: until the round
+    /// is queued. While busy the thread owns `s`, `broken` and the streams.
+    thread: ?std.Thread = null,
+    turn: std.atomic.Value(u32) = .init(0),
+    busy: std.atomic.Value(u32) = .init(0),
+    ending: bool = false,
+
+    fn loop(c: *Impl) void {
+        var seen: u32 = 0;
+        while (true) {
+            while (c.turn.load(.acquire) == seen) futexWait(&c.turn, seen);
+            seen +%= 1;
+            if (c.ending) return;
+            c.launchAll() catch {
+                c.broken = true;
+                c.give_up(.driver);
+            };
+            c.busy.store(0, .release);
+            futexWake(&c.busy);
+        }
+    }
+
+    fn launchAll(c: *Impl) !void {
+        try c.enter();
+        defer c.leave();
+        c.s.queue(&c.last) catch |err| {
+            const w = c.s.where;
+            std.log.err("dsv41: card round {d}: {s} of layer {d}, group {d}: {s} ({t})", .{ c.last.epoch, @tagName(w.kernel), w.layer, w.group, if (err == error.CardRefused) "its arguments are outside the kernel's limits, not launched" else "the driver refused it", err });
+            return err;
+        };
+    }
+
+    /// Until the round is queued. The launches wait for nothing: about 2 ms.
+    fn queued(c: *Impl) void {
+        var turns: usize = 0;
+        while (c.busy.load(.acquire) != 0) : (turns += 1) {
+            if (turns > 2000) futexWait(&c.busy, 1) else std.atomic.spinLoopHint();
+        }
+    }
 
     fn enter(c: *Impl) !void {
         try c.ctx.makeCurrent();
@@ -71,14 +110,16 @@ pub const Impl = struct {
         return .{ .ptr = c, .vtable = &.{ .queueRound = queueRound, .finish = finish, .check = check, .logits = logits, .image = image, .pool = poolRows, .close = close } };
     }
 
-    /// The round cannot end: the card's fault line, so that every other waiter returns.
+    /// The round cannot end: a fault line, so that every other waiter returns. The host's: the card's belongs to its kernels,
+    /// which may be writing it.
     fn give_up(c: *Impl, why: slab.Why) void {
         const w = c.s.where;
-        c.mem.fail(.card, .{ .why = why, .group = @intCast(w.group), .layer = @intCast(w.layer) });
+        c.mem.fail(.host, .{ .why = why, .group = @intCast(w.group), .layer = @intCast(w.layer) });
     }
 
     fn queueRound(ptr: *anyopaque, d: *const api.Desc) anyerror!void {
         const c = of(ptr);
+        c.queued();
         if (c.broken) return error.CollectiveFailed;
         if (!c.s.accepts(d, c.context, c.pool, c.streams)) {
             std.log.err("dsv41: card round {d}: {d} rows in {d} groups, bucket {d}, head {d}: not a round the card takes", .{ d.epoch, d.rows, d.groups, d.bucket, d.head });
@@ -86,23 +127,16 @@ pub const Impl = struct {
             c.give_up(.data);
             return error.BadRound;
         }
-        errdefer {
-            c.broken = true;
-            c.give_up(.driver);
-        }
-        try c.enter();
-        defer c.leave();
         c.ran = true;
         c.last = d.*;
-        c.s.queue(d) catch |err| {
-            const w = c.s.where;
-            std.log.err("dsv41: card round {d}: {s} of layer {d}, group {d}: {s} ({t})", .{ d.epoch, @tagName(w.kernel), w.layer, w.group, if (err == error.CardRefused) "its arguments are outside the kernel's limits, not launched" else "the driver refused it", err });
-            return err;
-        };
+        c.busy.store(1, .monotonic);
+        _ = c.turn.fetchAdd(1, .release);
+        futexWake(&c.turn);
     }
 
     fn finish(ptr: *anyopaque) anyerror!void {
         const c = of(ptr);
+        c.queued();
         // an error here is check's to report: the caller still has the link to finish
         c.enter() catch return c.dead();
         defer c.leave();
@@ -118,11 +152,17 @@ pub const Impl = struct {
     fn check(ptr: *anyopaque) coll.Error!void {
         const c = of(ptr);
         if (c.ran and !c.broken) for (0..c.last.groups) |k| {
-            const err = c.s.back[k].err[k];
-            if (err == 0) continue;
-            std.log.err("dsv41: card round {d}: the index kernel refused group {d}'s arguments (err {d})", .{ c.last.epoch, k, err });
-            c.s.where = .{ .group = k };
+            const err = c.s.back[k].err;
+            const odd = c.s.back[k].odd;
+            if (err != 0) std.log.err("dsv41: card round {d}: the index kernel refused group {d}'s arguments (err {d})", .{ c.last.epoch, k, err });
+            if (odd != 0) {
+                const first = (1 << 31) - odd;
+                std.log.err("dsv41: card round {d}: row {d} (position {d}): logit {d} is a NaN or infinite, the first of its group: no token is taken from this round", .{ c.last.epoch, c.last.start[k] + (first >> 17), c.last.pos[c.last.start[k] + (first >> 17)], first & 0x1ffff });
+            }
+            if (err == 0 and odd == 0) continue;
+            c.s.where = .{ .group = k, .layer = if (odd != 0) slab.layers - 1 else 0 };
             c.give_up(.data);
+            c.broken = true;
         };
         try api.checkSlab(c.mem);
         if (c.broken) return error.CollectiveFailed;
@@ -163,6 +203,7 @@ pub const Impl = struct {
 
     fn close(ptr: *anyopaque) void {
         const c = of(ptr);
+        c.stop();
         c.enter() catch {};
         for (c.s.streams) |x| _ = c.d.api.cuStreamSynchronize(x.handle);
         for (&c.s.stored) |*e| e.deinit();
@@ -177,10 +218,27 @@ pub const Impl = struct {
         c.gpa.destroy(c);
     }
 
-    /// Rings, raw stores, pools and the kernels' status as a new card has them.
-    fn clear(c: *Impl) !void {
+    fn stop(c: *Impl) void {
+        c.queued();
+        c.ending = true;
+        _ = c.turn.fetchAdd(1, .release);
+        futexWake(&c.turn);
+        if (c.thread) |t| t.join();
+        c.thread = null;
+    }
+
+    /// cuMemsetD8 returns before it is done, and the streams (non-blocking) do not wait for it: without the wait it could erase
+    /// what they write next.
+    pub fn zeroStore(c: *Impl) !void {
         try c.store.fill8(0, null);
+        try c.ctx.synchronize();
+    }
+
+    /// Rings, raw stores, pools and the kernels' status as a new card has them.
+    pub fn clear(c: *Impl) !void {
+        try c.zeroStore();
         try c.status.fill8(0, null);
+        try c.ctx.synchronize();
         @memset(c.pinned.bytes, 0);
         c.ran = false;
     }
@@ -189,6 +247,14 @@ pub const Impl = struct {
 fn need(comptime fmt: []const u8, args: anytype, err: anyerror) anyerror {
     std.log.err("dsv41: CARD=1 needs " ++ fmt, args);
     return err;
+}
+
+fn futexWait(v: *const std.atomic.Value(u32), old: u32) void {
+    _ = std.os.linux.futex_4arg(v, .{ .cmd = .WAIT, .private = true }, old, null);
+}
+
+fn futexWake(v: *const std.atomic.Value(u32)) void {
+    _ = std.os.linux.futex_3arg(v, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
 }
 
 const mib = 1 << 20;
@@ -269,11 +335,17 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         file.check(t, &why) catch |err| return need("a sound weight file: {s}: {s}", .{ o.weights, why.text() }, err);
         try c.weights.upload(@intCast(t.offset), file.bytesOf(t));
     }
+    // read back once: a wrong bit on the way would stay for the process's life, in every reply
+    const back_from = Io.Timestamp.now(io, .awake);
+    var back: cuda.HostBuffer = try .alloc(d, 16 * mib);
+    defer back.free();
+    for (file.tensors) |*t| try sameOnCard(&c.weights, @intCast(t.offset), file.bytesOf(t), back.bytes, t.name);
+    const back_s = seconds(io, back_from);
     c.s.w = readWeights(&file, c.weights.ptr, o.engram) catch |err| return need("a weight file with every tensor of a round", .{}, err);
 
     c.rope = try .alloc(d, 4 * rope_len);
     errdefer c.rope.free();
-    try loadTables(gpa, io, o.tables, &c.rope, rope_rows, rope_len);
+    try loadTables(gpa, io, o.tables, &c.rope, rope_rows, rope_len, back.bytes);
     c.store = try .alloc(d, store_len);
     errdefer c.store.free();
     c.scratch = try .alloc(d, scratch_len);
@@ -281,7 +353,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     try c.scratch.fill8(0, null);
     c.status = try .alloc(d, @sizeOf(sched.Status));
     errdefer c.status.free();
-    c.pinned = try .alloc(d, slab.max_groups * (@sizeOf(sched.Glue) + @sizeOf(sched.Status)));
+    c.pinned = try .alloc(d, slab.max_groups * (@sizeOf(sched.Glue) + @sizeOf(sched.Own)));
     errdefer c.pinned.free();
     try c.clear();
 
@@ -325,10 +397,14 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     c.s.keys = keys;
     c.s.engram = o.engram;
     c.s.launches = 0;
+    c.s.broken = .no;
+    c.s.last = @splat(0);
     c.s.where = .{};
 
     var name: [64]u8 = undefined;
     std.log.info("dsv41: card {s}: {d} MiB of weights, {d} of pools and rings, {d} of RoPE tables, {d} of scratch; {d} MiB free before, {d} after", .{ try c.ctx.name(&name), c.weights.len / mib, c.store.len / mib, c.rope.len / mib, c.scratch.len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
+    c.thread = try std.Thread.spawn(.{}, Impl.loop, .{c});
+    errdefer c.stop();
     if (setup.selftest) {
         // on a failure nothing may run any more when the buffers go: every kernel's wait is bounded
         errdefer {
@@ -341,7 +417,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         try c.clear();
         mem.init(head.rank, head.wait_ns);
     }
-    std.log.info("dsv41: card open after {d:.1} s", .{@as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9});
+    std.log.info("dsv41: card open after {d:.1} s, {d:.1} of them for the weights read back", .{ seconds(io, t0), back_s });
     return c;
 }
 
@@ -379,7 +455,22 @@ const Plan = struct {
     }
 };
 
-fn loadTables(gpa: std.mem.Allocator, io: Io, dir: []const u8, to: *cuda.DeviceBuffer, rows: usize, step: usize) !void {
+/// The bytes at `at` of a buffer, read back in pieces of `room`, are `want`.
+fn sameOnCard(b: *cuda.DeviceBuffer, at: usize, want: []const u8, room: []u8, name: []const u8) !void {
+    var i: usize = 0;
+    while (i < want.len) {
+        const n = @min(room.len, want.len - i);
+        try b.download(at + i, room[0..n]);
+        if (!std.mem.eql(u8, room[0..n], want[i..][0..n])) return need("memory that keeps its bits: {s} read back from the card is not what was sent (its bytes {d} to {d})", .{ name, i, i + n }, error.CardUploadDiffers);
+        i += n;
+    }
+}
+
+fn seconds(io: Io, from: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(from.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+}
+
+fn loadTables(gpa: std.mem.Allocator, io: Io, dir: []const u8, to: *cuda.DeviceBuffer, rows: usize, step: usize, back: []u8) !void {
     const part = try gpa.alloc(u8, rows * 32 * 4);
     defer gpa.free(part);
     for ([_][]const u8{ "rope-plain-cos.f32", "rope-plain-sin.f32", "rope-compressed-cos.f32", "rope-compressed-sin.f32" }, 0..) |name, i| {
@@ -389,6 +480,7 @@ fn loadTables(gpa: std.mem.Allocator, io: Io, dir: []const u8, to: *cuda.DeviceB
         defer f.close(io);
         if (try f.readPositionalAll(io, part, 0) != part.len) return need("{d} rows in the RoPE table {s}", .{ rows, path }, error.ShortRopeTable);
         try to.upload(i * step, part);
+        try sameOnCard(to, i * step, part, back, name);
     }
 }
 
@@ -514,7 +606,7 @@ fn replay(c: *Impl, keys: *const [2]cache.Key) !void {
         .{ .groups = 1, .bucket = deep, .head = .full },
     }, 0..) |v, n| {
         try c.enter();
-        try c.store.fill8(0, null);
+        try c.zeroStore();
         epoch = @max(epoch, round_trips) + 1;
         var d: api.Desc = .{ .epoch = epoch, .rows = 2, .groups = v.groups, .start = .{ 0, 1 }, .count = if (v.groups == 2) .{ 1, 1 } else .{ 2, 0 }, .head = @backingInt(v.head), .want = if (v.head == .candidates) 24 else 0, .taps = 1, .engram = if (c.s.engram) slab.engram_layers else 0, .streams = 1, .bucket = v.bucket };
         d.pos[1] = 1;

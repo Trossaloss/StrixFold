@@ -63,6 +63,8 @@ static const tf_ds_card_layout_row rows_[] = {
     T(tf_ds_card_swiglu_args), F(tf_ds_card_swiglu_args, g), F(tf_ds_card_swiglu_args, u), F(tf_ds_card_swiglu_args, suh),
     F(tf_ds_card_swiglu_args, h), F(tf_ds_card_swiglu_args, ld), F(tf_ds_card_swiglu_args, ldh), F(tf_ds_card_swiglu_args, rows),
     F(tf_ds_card_swiglu_args, width), F(tf_ds_card_swiglu_args, limit), F(tf_ds_card_swiglu_args, pad0),
+    T(tf_ds_card_head_finite_args), F(tf_ds_card_head_finite_args, logits), F(tf_ds_card_head_finite_args, out),
+    F(tf_ds_card_head_finite_args, ld), F(tf_ds_card_head_finite_args, n), F(tf_ds_card_head_finite_args, rows),
     T(tf_ds_card_head_argmax_args), F(tf_ds_card_head_argmax_args, logits), F(tf_ds_card_head_argmax_args, out),
     F(tf_ds_card_head_argmax_args, scratch), F(tf_ds_card_head_argmax_args, ld), F(tf_ds_card_head_argmax_args, n),
     F(tf_ds_card_head_argmax_args, rows),
