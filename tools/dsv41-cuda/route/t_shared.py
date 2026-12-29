@@ -151,10 +151,56 @@ def glue(lib):
     ok &= np.array_equal(o.get((3, 5, 24), np.uint8), src[:, :5, :24])
     c = Buf(8 * 9, 0xff)
     for i in range(3):
-        lib.run("tf_ds_card_clock", 1, 1, u64(c.ptr), u32(7 + i), u32(i == 0), u32(4))
+        lib.run("tf_ds_card_clock", 1, 32, u64(c.ptr), u32(7 + i), u32(i == 0), u32(4))
     v = c.get(7, np.uint64)
     ok &= v[0] == 3 and list(v[2::2]) == [7, 8, 9] and v[1] <= v[3] <= v[5]
     report(bool(ok), "gather_rows (and its bad index), scatter_rows, copy_rows16, strided_copy, clock")
+
+
+def far(lib):
+    """Rows past 4 GiB of a buffer, on a sparse mapping: the place a 32-bit offset would reach holds other bytes."""
+    G, P, N = 1 << 32, 1 << 21, 4096
+    v = K.Sparse(2 * G, (0, G - P, 2 * G - P))
+    ok = True
+    # row 2,097,151 of 4,096 bytes: offset 2^33 - 4096, which a 32-bit offset takes to 2^32 - 4096
+    a, b, z = (rng.integers(0, 256, N, np.uint8) for _ in range(3))
+    v.put(2 * G - N, a), v.put(G - N, b), v.put(0, z)
+    ib, inv, o = Buf.of(np.array([2097151], np.int64)), Buf(4, 0), Buf(2 * N)
+    lib.run("tf_ds_card_gather_rows", 1, 256, u64(v.ptr), u64(o.ptr), u64(ib.ptr), u64(1), u64(2097152), u64(N), u64(inv.ptr))
+    ok &= np.array_equal(o.get(N, np.uint8), a) and inv.get(1, np.uint32)[0] == 0
+    lib.run("tf_ds_card_strided_copy", 2, 256, *[u64(q) for q in (v.ptr, o.ptr, 2, 1, N, 2 * G - N, N, N, N)])
+    ok &= np.array_equal(o.get((2, N), np.uint8), np.stack([z, a]))
+    c = rng.integers(0, 256, (2, N), np.uint8)
+    cb = Buf.of(c)
+    lib.run("tf_ds_card_scatter_rows", 1, 256, u64(cb.ptr), i64(N), u64(ib.ptr), u64(v.ptr), i64(N), i64(N), i32(1))
+    ok &= np.array_equal(v.get(2 * G - N, N), c[0]) and np.array_equal(v.get(G - N, N), b)
+    lib.run("tf_ds_card_copy_rows16", (1, 2), 256, u64(cb.ptr), u64(N // 16), u64(v.ptr), u64((2 * G - N) // 16), u64(N // 16))
+    ok &= np.array_equal(v.get(0, N), c[0]) and np.array_equal(v.get(2 * G - N, N), c[1]) and np.array_equal(v.get(G - N, N), b)
+    report(bool(ok), "gather, scatter, strided copy, copy_rows16 at offset 2^33 - 4096")
+
+
+def checks():
+    """route.h's launch checks: a good launch passes, each stated limit broken alone is refused."""
+    v = C.CDLL(str(K.OUT / "valid.so"))
+    A = 1 << 20
+    good = {
+        "gate_route": (K.GateRoute, dict(x=A, w=A, bias=A, pick=A, wts=A, scratch=A, xs=D, rows=4, topk=6, slots=7),
+                       (dict(x=A + 8), dict(w=A + 8), dict(scratch=A + 8), dict(xs=D + 4), dict(rows=17), dict(slots=5), dict(slots=33))),
+        "gate_parts": (K.GateParts, dict(x=A, w=A, s=A, xs=D, rows=4), (dict(s=A + 4), dict(xs=D + 1), dict(rows=0))),
+        "gate_logits": (K.GateLogits, dict(x=A, w=A, lg=A + 4, xs=D, rows=4), (dict(x=A + 2), dict(w=A + 8), dict(xs=D + 4))),
+        "route_parts": (K.RouteParts, dict(s=A, bias=A + 4, pick=A + 4, wts=A + 4, ne=384, topk=6, slots=7),
+                        (dict(s=A + 4), dict(ne=513), dict(ne=5), dict(slots=257), dict(slots=5))),
+        "swiglu_rot": (K.Swiglu, dict(g=A, u=A, suh=A + 8, h=A + 8, ld=2304, ldh=2304, rows=2, width=2304),
+                       (dict(ld=2305), dict(ldh=2306), dict(suh=A + 2), dict(h=A + 4), dict(g=A + 8), dict(width=100))),
+        "moe_add": (K.MoeAdd, dict(r0=A, out=A, n=5120), (dict(r0=A + 4), dict(out=A + 8), dict(n=5121))),
+        "head_argmax": (K.Argmax, dict(logits=A, out=A + 4, scratch=A, ld=129280, n=129280, rows=4), (dict(scratch=A + 4), dict(n=0))),
+        "head_topk": (K.Topk, dict(logits=A, out=A, scratch=A, ld=129280, stride=528, n=129280, rows=4, want=64),
+                      (dict(out=A + 4), dict(stride=524), dict(stride=512), dict(want=65), dict(n=131073), dict(scratch=A + 4)))}
+    bad = []
+    for name, (S, a, breaks) in good.items():
+        f = getattr(v, "v_" + name)
+        bad += [name] * (not f(C.byref(S(**a)))) + [(name, b) for b in breaks if f(C.byref(S(**{**a, **b})))]
+    report(not bad, "route.h's launch checks", wrong=bad)
 
 
 if __name__ == "__main__":
@@ -162,10 +208,14 @@ if __name__ == "__main__":
     shared(lib)
     moe_add(lib)
     glue(lib)
-    print("-- broken build: must fail")
+    far(lib)
+    checks()
+    print("-- broken builds: each must fail")
     n = len(K.FAILS)
     shared(K.Lib("broken_limit"))
-    caught = len(K.FAILS) > n
+    m = len(K.FAILS)
+    far(K.Lib("broken_offset"))
+    caught = m > n and len(K.FAILS) > m
     del K.FAILS[n:]
-    report(caught, "the broken build was caught")
+    report(caught, "both broken builds were caught")
     K.finish()

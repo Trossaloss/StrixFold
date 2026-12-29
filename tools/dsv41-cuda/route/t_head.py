@@ -2,6 +2,7 @@
 argmax_half + head_merge; head_topk against sampling.topCandidates' set and order, its flag, and the host's merge of two
 halves (round.zig mergeCandidates). Exact, ties and NaNs included; row invariance; repeats; broken builds."""
 import ctypes as C
+import subprocess
 import sys
 
 import numpy as np
@@ -81,6 +82,11 @@ def cases(n):
          "all -inf": np.full((1, n), -np.inf), "infinities": np.where(rng.random((2, n)) < 1e-4, np.inf, rng.standard_normal((2, n))),
          "tiny": rng.standard_normal((2, n)) * 1e-42, "one bit apart": (np.full(n, 1065353216, np.int32) + rng.integers(0, 3, (2, n), np.int32)).view(f)}
     c = {k: np.asarray(v, f) for k, v in c.items()}
+    few = -np.abs(rng.standard_normal((3, n))) - 0.1          # fewer positives than wanted: the select's first digit takes some,
+    few[0, 1] = 4                                             # the next lower bin the rest
+    few[1, rng.integers(0, n, 9)] = 3
+    few[2, :7] = [4, 1e-3, 1e-9, 2, 1e5, 1e20, 5]
+    c["few positives"] = np.asarray(few, f)
     x = np.asarray(rng.standard_normal((6, n)), f)
     x[0, 0] = np.nan
     x[1, min(20, n - 1)] = np.nan
@@ -136,14 +142,29 @@ def main(lib):
     report(d == 0 and not sa.get(64, np.uint32).any(), "20 repeats on one scratch, argmax's zero after", differing=d)
 
 
+def late_want(name):
+    """Logits [4, -1, -1], want 2: the first digit takes one key, a lower bin the other."""
+    _, val, ids = parse(head_topk(K.Lib(name), np.array([[4, -1, -1]], np.float32), 2), 2)
+    report(list(ids[0]) == [0, 1], f"[4, -1, -1], want 2, {name}", ids=[int(i) for i in ids[0]], values=[float(v) for v in val[0]])
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["want"]:
+        late_want("broken_want")
+        sys.exit(0)
+    late_want("broken_turns")
     main(K.Lib(sys.argv[1] if len(sys.argv) > 1 else "route"))
+    main(K.Lib("broken_turns"))
+    print("-- (above again: the select's lanes in two turns, which must change nothing)")
     print("-- broken builds: each must fail")
     n = len(K.FAILS)
     main(K.Lib("broken_headtie"))
     m = len(K.FAILS)
     main(K.Lib("broken_topk"))
-    caught = m > n and len(K.FAILS) > m
+    # may fault (it selects too much or too little), which ends a process's context: one of its own
+    want = subprocess.run([sys.executable, __file__, "want"], capture_output=True, text=True).stdout
+    print(want, end="")
+    caught = m > n and len(K.FAILS) > m and "[FAIL]" in want
     del K.FAILS[n:]
-    report(caught, "both broken builds were caught")
+    report(caught, "the three broken builds were caught")
     K.finish()

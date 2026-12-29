@@ -10,7 +10,7 @@ import ml_dtypes
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent.parent / "dsv41-hip" / "tri"))
+sys.path.append(str(HERE.parent.parent / "dsv41-hip" / "tri"))
 import refs  # noqa: E402  (the project's float64 references)
 
 PORT = HERE.parents[4] / "out/egpu-port-20261229"  # beside this worktree
@@ -68,6 +68,47 @@ class Buf:
             _l.cuMemFree_v2(C.c_uint64(self.ptr))
         except Exception:
             pass
+
+
+class Sparse:
+    """An address range of `size` bytes with 2 MiB of memory at each of the offsets, nothing elsewhere."""
+    P = 1 << 21
+
+    def __init__(self, size, offsets):
+        class Loc(C.Structure):
+            _fields_ = [("type", C.c_int), ("id", C.c_int)]
+
+        class Prop(C.Structure):
+            _fields_ = [("type", C.c_int), ("handles", C.c_int), ("loc", Loc), ("win32", C.c_void_p), ("flags", C.c_uint64)]
+
+        class Access(C.Structure):
+            _fields_ = [("loc", Loc), ("flags", C.c_int)]
+        self.size, self.at, dev = size, [], Loc(1, _dev.value)
+        p = C.c_uint64()
+        ok(_l.cuMemAddressReserve(C.byref(p), C.c_size_t(size), C.c_size_t(0), C.c_uint64(0), C.c_uint64(0)), "reserve")
+        self.ptr = p.value
+        for o in offsets:
+            h = C.c_uint64()
+            ok(_l.cuMemCreate(C.byref(h), C.c_size_t(self.P), C.byref(Prop(1, 0, dev, None, 0)), C.c_uint64(0)), "create")
+            ok(_l.cuMemMap(C.c_uint64(self.ptr + o), C.c_size_t(self.P), C.c_size_t(0), h, C.c_uint64(0)), "map")
+            ok(_l.cuMemRelease(h), "release")
+            ok(_l.cuMemSetAccess(C.c_uint64(self.ptr + o), C.c_size_t(self.P), C.byref(Access(dev, 3)), C.c_size_t(1)), "access")
+            self.at.append(o)
+
+    def put(self, o, a):
+        ok(_l.cuMemcpyHtoD_v2(C.c_uint64(self.ptr + o), a.ctypes.data_as(C.c_void_p), C.c_size_t(a.nbytes)), "up")
+
+    def get(self, o, n):
+        a = np.empty(n, np.uint8)
+        sync()
+        ok(_l.cuMemcpyDtoH_v2(a.ctypes.data_as(C.c_void_p), C.c_uint64(self.ptr + o), C.c_size_t(n)), "down")
+        return a
+
+    def __del__(self):
+        sync()
+        for o in self.at:
+            _l.cuMemUnmap(C.c_uint64(self.ptr + o), C.c_size_t(self.P))
+        _l.cuMemAddressFree(C.c_uint64(self.ptr), C.c_size_t(self.size))
 
 
 class Lib:
