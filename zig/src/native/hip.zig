@@ -206,6 +206,9 @@ pub const Host = struct {
         // TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computed; no reply changes
         if (!h.cfg.setKeepDrafts(try lanes.config.switchSetting(getenv("TF_LANES_KEEP_DRAFTS")))) std.log.warn("lanes: TF_LANES_KEEP_DRAFTS needs shared rounds with batched drafts and their chances: off", .{});
         if (h.cfg.keep_drafts) std.log.info("lanes: TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computes", .{});
+        // TF_LANES_RATE_BLEND=1: draft rows priced half by the long-run tokens a ms; no reply changes
+        if (!h.cfg.setRateBlend(try lanes.config.switchSetting(getenv("TF_LANES_RATE_BLEND")))) std.log.warn("lanes: TF_LANES_RATE_BLEND needs shared rounds with batched drafts and their chances: off", .{});
+        if (h.cfg.rate_blend) std.log.info("lanes: TF_LANES_RATE_BLEND=1: draft rows priced half by the long-run tokens a ms{s}", .{if (h.cfg.frozen_timing) ", which frozen timing never learns (no effect)" else if (h.cfg.draft_bypass_at != 0) ", which the draft bypass keeps from learning (no effect)" else ""});
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
