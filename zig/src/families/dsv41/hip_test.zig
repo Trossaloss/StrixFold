@@ -66,6 +66,8 @@ test {
     _ = @import("round.zig");
     _ = @import("card/api.zig");
     _ = @import("card/igpu.zig");
+    _ = @import("card/state.zig");
+    _ = @import("card/state_test.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");
