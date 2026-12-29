@@ -247,6 +247,7 @@ pub const Capture = struct {
         const R = c.rows.ids.len;
         const base: u64 = @intCast(if (c.rows.bases) |v| v[0] else c.rows.base);
         const deepest: u64 = @intCast(c.rows.pos[R - 1]);
+        try e.s.synchronize();
         for (e.w.layers, 0..) |lay, l| {
             if (lay.comp_wkv == null) continue;
             const r: u64 = lay.ratio;
