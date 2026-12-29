@@ -279,6 +279,8 @@ pub const Model = struct {
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: that split by keys in the layers before the candidate source (index_keys.zig)
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram rows (HIP TP2)
+    index_dec: bool = false, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
+    index_dec_rows: usize = tri_index.dec_rows_default, // TF_DS_INDEX_DEC_ROWS: from this many rows a rank's call
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -519,6 +521,12 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_DENSE_KERNEL needs a HIP build", .{});
             return error.BadSetting;
         }
+        m.index_dec = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_INDEX_DEC")) |v| std.mem.span(v) else null);
+        m.index_dec_rows = try tri_index.decRowsSetting(if (std.c.getenv("TF_DS_INDEX_DEC_ROWS")) |v| std.mem.span(v) else null);
+        if (m.index_dec and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_INDEX_DEC needs a HIP build", .{});
+            return error.BadSetting;
+        }
         m.round_engram = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_ENGRAM_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_engram != .off and (gpu.backend != .hip or o.world != 2 or m.split_min == 0 or !m.split_zip or !m.engram_rows)) {
             std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS needs a TP2 HIP build with the prompt pass's rows exchange (TF_DS_PREFILL_SPLIT > 0, TF_DS_PREFILL_SPLIT_ZIP and TF_DS_ENGRAM_ROWS not 0), whose peer projections it uses", .{});
@@ -668,6 +676,18 @@ pub const Model = struct {
             if (m.split_keys != .off and !tri_index.keySplitTakes(.{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, index_keys.width(index_keys.min_keys), c.index_topk)) {
                 std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs a kit with aux.topk_keys_tiles and aux.topk_merge and index in TF_DS_AUX", .{});
                 return error.BadSetting;
+            }
+            if (m.index_dec) {
+                if (m.aux.index_dec == null) {
+                    std.log.err("dsv41: TF_DS_INDEX_DEC needs a kit with aux.index_dec and index in TF_DS_AUX", .{});
+                    return error.BadSetting;
+                }
+                m.aux.index_dec_rows = m.index_dec_rows;
+                if (comptime gpu.backend == .hip) for (m.set.variants) |*v| {
+                    if (!std.mem.eql(u8, v.t.@"fn", "_index_score") or tri_index.decKnows(v.t.hash)) continue;
+                    std.log.err("dsv41: TF_DS_INDEX_DEC: the kit's _index_score variant '{s}' is not in fixtures/index_fma_sides.json (a kit built by another Triton: run tools/dsv41-hip/tri/fma_sides.py on it)", .{v.t.hash});
+                    return error.BadSetting;
+                };
             }
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
@@ -1036,6 +1056,8 @@ pub const Model = struct {
             .round_index = m.round_index,
             .split_keys = m.split_keys,
             .round_engram = m.round_engram,
+            .index_dec = m.index_dec,
+            .index_dec_rows = m.index_dec_rows,
         });
         return id;
     }
@@ -1109,6 +1131,8 @@ pub const Model = struct {
         split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: " index_split_keys=1|check" last, only when on
         coll_fold_late: usize = 0, // TF_COLL_FOLD_LATE (tri_hc.late_rows): " coll_fold_late=N" last, only when on
         round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" last, only when on
+        index_dec: bool = false, // TF_DS_INDEX_DEC: " index_dec=1" and " index_dec_rows=N" last, only when on
+        index_dec_rows: usize = tri_index.dec_rows_default,
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1154,7 +1178,9 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        var db: [40]u8 = undefined;
+        const dec = if (p.index_dec) try std.fmt.bufPrint(&db, " index_dec=1 index_dec_rows={d}", .{p.index_dec_rows}) else "";
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1169,6 +1195,7 @@ pub const Model = struct {
             sk,
             late,
             re,
+            dec,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -2422,6 +2449,12 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     p.head_argmax = .on;
     p.round_engram = .check;
     try std.testing.expectEqualStrings(stock ++ " round_engram_rows=check", try Model.planText(&buf, p));
+    // TF_DS_INDEX_DEC: nothing when off, whatever the rows
+    p.round_engram = .off;
+    p.index_dec_rows = 3;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
+    p.index_dec = true;
+    try std.testing.expectEqualStrings(stock ++ " index_dec=1 index_dec_rows=3", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2504,8 +2537,10 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .split_keys = .check,
         .coll_fold_late = 64,
         .round_engram = .check,
+        .index_dec = true,
+        .index_dec_rows = 16,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check index_dec=1 index_dec_rows=16"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

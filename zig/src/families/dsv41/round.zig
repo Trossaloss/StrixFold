@@ -1240,7 +1240,7 @@ fn bestKeys(e: *const Engine, rd: *Round, cs: *const Caches, src: usize, nb: usi
     const n = index_keys.width(nb);
     const kk = c.index_topk;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
-    const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk };
+    const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk, .tiles = e.tile_select != .off };
     try tri_index.indexKeys(e.t, rd.iq4, k, rd.iw, rd.keyG(.vis), n, rd.keyG(.base), null, c.candidate_block, rd.tmax, kk, rd.keys, R, c.index_heads, c.index_head_dim);
     try tri_index.topkKeysPruned(e.t, rd.keys, n, rd.tmax, kk, mine, rd.pbufs, top, R, n);
 }

@@ -164,6 +164,9 @@ serve_load() {
     case "${COLL_TIME:-}" in ""|0) ;; *) die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_TIME empty or 0 (rank 0 alone would time its gathers, and a timed one is not folded)";; esac
     [ "$COLL_KIND" != host ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_KIND=proxy or TRANSPORT=rdma"
   fi
+  INDEX_DEC=${INDEX_DEC:-0} INDEX_DEC_ROWS=${INDEX_DEC_ROWS:-4}
+  case "$INDEX_DEC" in 0|1) ;; *) die "INDEX_DEC must be 0 or 1, not $INDEX_DEC";; esac
+  [[ $INDEX_DEC_ROWS =~ ^([2-9]|1[0-6])$ ]] || die "INDEX_DEC_ROWS must be a whole number of rows from 2 to 16, not $INDEX_DEC_ROWS"
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
   case "$ROUND_ENGRAM_ROWS" in ""|0|1|check) ;; *) die "ROUND_ENGRAM_ROWS must be empty, 0, 1, or check, not $ROUND_ENGRAM_ROWS";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
@@ -398,6 +401,8 @@ serve_env() {
   if [ "$INDEX_SPLIT_KEYS" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_SPLIT_KEYS="$INDEX_SPLIT_KEYS"); fi
   # the least rows whose mixes leave their coefficients to the next gather, both ranks alike; nothing at all when off
   if [ "$COLL_FOLD_LATE" != 0 ]; then SERVE_ENV+=(TF_COLL_FOLD_LATE="$COLL_FOLD_LATE"); fi
+  # the decode indexer's HIP kernel, both ranks alike; nothing at all when off
+  if [ "$INDEX_DEC" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_DEC="$INDEX_DEC" TF_DS_INDEX_DEC_ROWS="$INDEX_DEC_ROWS"); fi
   [ -n "${ROUND_ENGRAM_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_ENGRAM_ROWS="$ROUND_ENGRAM_ROWS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
