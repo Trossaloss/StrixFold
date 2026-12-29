@@ -16,6 +16,12 @@
 
 #include "dense.h"
 
+/* Tests only, builds broken on purpose: 1 a wrong codebook step, 2 a sum that depends on the launch's rows, 3 a pair whose
+ * reader does not wait, 4 row 8 of 9 lost, 5 the K2 = 12 pair writes nothing, 6 RoPE's place in the head taken once a block */
+#ifndef TF_DS_CARD_DENSE_BREAK
+#define TF_DS_CARD_DENSE_BREAK 0
+#endif
+
 namespace tf_ds_card_dense {
 
 #define TF_FI __device__ __forceinline__
@@ -105,7 +111,7 @@ TF_FI void finish(const tf_ds_exl3_glayer& L, float (&v)[4], int lane, size_t ro
         for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * s[j];
     }
     if (L.rcos) {
-        const int d0 = col0 % L.rhd + 4 * lane, lo = L.rhd - L.rrd, hr = L.rrd >> 1;
+        const int d0 = TF_DS_CARD_DENSE_BREAK == 6 ? col0 % L.rhd + 4 * lane : col % L.rhd, lo = L.rhd - L.rrd, hr = L.rrd >> 1;
         if (d0 >= lo) {
             const int64_t p = ((const int64_t*)L.rpos)[row];
 #pragma unroll
@@ -166,9 +172,6 @@ TF_FI uint32_t lds(uint32_t at) {
     return v;
 }
 /* Two mul1 values as fp16 x 2: fp16(1024 + the byte sum of s * 0x83DCD12D) * 0x1EEE + 0xC931, one rounding. */
-#ifndef TF_DS_CARD_DENSE_BREAK /* tests only: 1 a wrong codebook step, 2 a sum that depends on the launch's rows, 3 a pair whose reader does not wait */
-#define TF_DS_CARD_DENSE_BREAK 0
-#endif
 TF_FI uint32_t decode2(uint32_t s0, uint32_t s1) {
     const uint32_t a = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 0x64006400u);
     const uint32_t b = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0u);
@@ -188,7 +191,14 @@ TF_FI void mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t* b) {
 /* Block b of layer L: 128 columns (b % (N / 128)) of K split b / (N / 128). red: M x 128 floats, dynamic. */
 /* PAIR (glinear_pair): the last layer's xh is what the others' rotation folds write (rxh, whole: their roff + N cover its
  * K). Blocks take tickets, so every writer runs before any reader waits, and a writer never waits. ctl, int32
- * [TF_DS_CARD_PAIR_CTL], zero between launches: [0] tickets, [1] readers past their wait, [2 + split] column blocks ready. */
+ * [TF_DS_CARD_PAIR_CTL], zero between launches: [0] tickets, [1] readers past their wait, [2 + split] column blocks ready.
+ * A split waits for its own K / SK / 128 blocks, so K / SK must be whole blocks of 128 (tf_ds_card_pair_ok).
+ *
+ * Why plain loads may read xh after the wait. Writer: rows stored, barrier, thread 0's fence, then its atomicAdd (a release
+ * pattern). Reader: thread 0's volatile load (relaxed) sees the count, its fence (an acquire pattern), barrier, then the
+ * loads. So every store of a split's rows precedes, in the PTX model's causality order, every load of them, and such a load
+ * may not return an older value, whatever another block of the same SM read from that sector before: the fence is
+ * MEMBAR.SC.GPU + CCTL.IVALL on sm_86, which drops the SM's L1 lines (tools/dsv41-cuda/dense/litmus.cu). */
 template <int K2, bool PAIR, typename Args>
 TF_FI void glinear_block(const Args& args, int* ctl) {
     constexpr int TW = 4 * K2, PW = 2 * TW, RING = 4; /* a warp's words a k tile; k tiles in flight or in use */
@@ -239,11 +249,11 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
             if (threadIdx.x == 0) {
                 const int need = (L.K / SK) >> 7;
                 while (TF_DS_CARD_DENSE_BREAK != 3 && *(volatile int*)(ctl + 2 + split) < need) {}
+                __threadfence();
                 if (atomicAdd(ctl + 1, 1) == NB * SK - 1)
                     for (int q = 0; q < TF_DS_CARD_PAIR_CTL; ++q) ((volatile int*)ctl)[q] = 0;
             }
             __syncthreads();
-            __threadfence();
         }
     }
 
@@ -286,6 +296,10 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
             if (g + 8 < M) *(float2*)(red + (g + 8) * 128 + c) = make_float2(acc[t][h][2], acc[t][h][3]);
         }
     __syncthreads();
+#if TF_DS_CARD_DENSE_BREAK == 4
+    if (M == 9) red[8 * 128 + threadIdx.x] = 0.f;
+    __syncthreads();
+#endif
 #if TF_DS_CARD_DENSE_BREAK == 2
     if (M > 2 && threadIdx.x < 128) red[threadIdx.x] = __uint_as_float(__float_as_uint(red[threadIdx.x]) ^ 1u);
     __syncthreads();
@@ -335,7 +349,10 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
             __threadfence();
             __syncthreads();
             const tf_ds_exl3_glayer& R = args.l[args.n - 1];
-            if (threadIdx.x == 0) atomicAdd(ctl + 2 + (L.roff + col0) / (R.K / R.SK), 1);
+            if (threadIdx.x == 0) {
+                __threadfence();
+                atomicAdd(ctl + 2 + (L.roff + col0) / (R.K / R.SK), 1);
+            }
         }
     }
 }

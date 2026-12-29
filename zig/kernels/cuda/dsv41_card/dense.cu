@@ -34,6 +34,7 @@ TF_DS_CARD_GLINEAR(16)
 #define TF_DS_CARD_GLINEAR_PAIR(K2)                                                                                   \
     extern "C" __global__ void __launch_bounds__(TF_DS_CARD_DENSE_BLOCK)                                              \
         tf_ds_card_glinear_pair_k##K2(const __grid_constant__ tf_ds_card_pair_args args, int* ctl) {                      \
+        if (TF_DS_CARD_DENSE_BREAK == 5 && K2 == 12) return;                                                          \
         tf_ds_card_dense::glinear_block<K2, true>(args, ctl);                                                         \
     }
 TF_DS_CARD_GLINEAR_PAIR(10)
