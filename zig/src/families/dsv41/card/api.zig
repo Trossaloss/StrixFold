@@ -7,7 +7,7 @@
 //! card/igpu.zig, card/state.zig and card/forward.zig, each with `comptime { api.same(@This(), api.igpu); }`.
 //!
 //! Threads. ONE host thread per rank (the one that runs Model.verify) makes every call here. Besides it there are only
-//! the link's two threads, which touch the slab and the socket, never a GPU driver.
+//! the link's threads, which touch the slab and the socket, never a GPU driver.
 //!
 //! Errors. A failure once a round is published ends the pair: write the slab fault (slab.fail) so every waiter returns,
 //! then return error.CollectiveFailed, which lanes.zig's broken() and ended() already take. An error before publish()
@@ -91,7 +91,7 @@ pub const CardOptions = struct {
 /// module and weight, and runs the start checks; each failure is one log line `dsv41: CARD=1 needs ...`.
 pub const OpenCard = *const fn (gpa: std.mem.Allocator, io: std.Io, mem: Slab, o: *const CardOptions) anyerror!Card;
 
-/// The ranks' second connection, on both ranks (link.zig). It owns the socket and two threads (sender, receiver).
+/// The ranks' second connection, on both ranks (link.zig). It owns the sockets and a sender and a receiver thread a cable.
 pub const Link = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -131,12 +131,15 @@ pub const Link = struct {
 pub const LinkOptions = struct {
     rank: u32, // 0 listens, 1 connects (link.zig's Link.listen and connect)
     ip: [4]u8, // rank 0's address on the cable
+    ip2: ?[4]u8 = null, // its address on the second cable: every message of a round in halves, one a cable (null: one cable)
     port: u16, // and the ones after it: a socket per direction and cable
     identity: []const u8 = "", // plan text and kit hash: equal on both ranks, or the link does not open
     open_s: u32 = 60, // how long either waits for the other
     progress_ns: u64, // TF_COLL_PROGRESS_MS: a message begun must move
     send_cpu: ?u16 = null, // the threads' cores (null: not pinned)
     recv_cpu: ?u16 = null,
+    send_cpu2: ?u16 = null, // the second cable's
+    recv_cpu2: ?u16 = null,
 };
 pub const OpenLink = *const fn (gpa: std.mem.Allocator, io: std.Io, mem: Slab, o: *const LinkOptions) anyerror!Link;
 

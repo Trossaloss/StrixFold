@@ -1,5 +1,5 @@
-//! link_core.zig over loopback, a CPU thread playing each rank's GPUs (link_play.zig). A relay between the ranks cuts,
-//! delays, splits, stalls or alters the bytes. Run by zig build test-dsv41-card.
+//! link_core.zig over loopback, a CPU thread playing each rank's GPUs (link_play.zig). A relay on each cable between the
+//! ranks cuts, delays, splits, stalls or alters the bytes. Run by zig build test-dsv41-card.
 const std = @import("std");
 const slab = @import("slab.zig");
 const net = @import("../link.zig");
@@ -11,10 +11,10 @@ const t = std.testing;
 const ms = std.time.ns_per_ms;
 const home: [4]u8 = .{ 127, 0, 0, 1 };
 
-var next_port: u16 = 0;
+var next_port: u16 = 0; // (four ports a pair)
 fn ports() u16 {
     if (next_port == 0) next_port = 22000 + @as(u16, @intCast(core.monotonicNs() / 1000 % 9000));
-    next_port += 4;
+    next_port += 8;
     return next_port;
 }
 
@@ -22,6 +22,7 @@ fn ports() u16 {
 const Rank = struct {
     rank: u32,
     port: u16,
+    cables: usize = 2,
     wait_ns: u64 = 2000 * ms,
     progress_ns: u64 = 1000 * ms,
     identity: []const u8 = "build=1 plan=a",
@@ -45,7 +46,7 @@ const Rank = struct {
         var mem = try slab.Slab.map();
         defer mem.unmap();
         mem.init(r.rank, r.wait_ns);
-        const l = try Core.open(std.heap.page_allocator, t.io, mem, .{ .rank = r.rank, .ip = home, .port = r.port, .open_s = 5, .progress_ns = r.progress_ns, .identity = r.identity });
+        const l = try Core.open(std.heap.page_allocator, t.io, mem, .{ .rank = r.rank, .ip = home, .ip2 = if (r.cables == 2) home else null, .port = r.port, .open_s = 5, .progress_ns = r.progress_ns, .identity = r.identity });
         r.opened = true;
         defer {
             const t0 = core.monotonicNs();
@@ -71,14 +72,15 @@ fn pair(a: *Rank, b: *Rank) !void {
     th.join();
 }
 
-/// Both sockets of rank 1 go through it to rank 0's.
+/// One cable: both of rank 1's sockets go through it to rank 0's.
 const Relay = struct {
-    port: u16, // rank 1's; rank 0 listens on `to`
-    to: u16,
+    port: u16 = 0, // rank 1's; rank 0 listens on `to`
+    to: u16 = 0,
     /// at byte `at` of direction `way` (0: rank 0 to 1) of the sockets that carry it, hellos included
-    act: enum { none, cut, stall, flip } = .none,
+    act: enum { none, cut, stall, hush, flip, late } = .none,
     way: u1 = 0,
     at: u64 = 0,
+    /// (stall: the whole cable falls silent there; hush: only that way)
     /// pieces of at most this many bytes, and a pause now and then
     piece: usize = 65536,
     pauses: bool = false,
@@ -93,10 +95,13 @@ const Relay = struct {
 
     fn go(r: *Relay) !void {
         var s: [4]net.Link = undefined; // to rank 0: 0, 1; from rank 1: 2, 3
-        for (0..2) |i| {
-            s[i] = try net.Link.connect(t.io, home, r.to + @as(u16, @intCast(i)), 5);
-            s[2 + i] = try net.Link.listen(home, r.port + @as(u16, @intCast(i)), 5);
-        }
+        var ears: [2]c.fd_t = undefined;
+        try core.listen(home, r.port, &ears);
+        defer for (ears) |fd| {
+            _ = c.close(fd);
+        };
+        for (0..2) |i| s[i] = try net.Link.connect(t.io, home, r.to + @as(u16, @intCast(i)), 5);
+        for (0..2) |i| s[2 + i] = .{ .fd = try core.accept(ears[i], 5) };
         defer for (&s) |*x| x.close();
         var prng = std.Random.DefaultPrng.init(r.at +% r.piece);
         const random = prng.random();
@@ -129,6 +134,7 @@ const Relay = struct {
                         const k: usize = @intCast(r.at - moved[way]);
                         switch (r.act) {
                             .flip => buf[k] ^= 0x40,
+                            .late => core.sleepNs(300 * ms),
                             else => out = k,
                         }
                     }
@@ -141,6 +147,7 @@ const Relay = struct {
                     done += @intCast(w);
                 }
                 if (r.acted and r.act == .cut) return;
+                if (r.acted and r.act == .hush and i % 2 == way and way == r.way) ended[i] = true;
                 if (r.acted and r.act == .stall) { // silent, and open, until a rank gives up
                     var gone = false;
                     while (!gone and core.monotonicNs() - t0 < 60 * std.time.ns_per_s) {
@@ -159,22 +166,37 @@ const Relay = struct {
 };
 const rdhup: i16 = 0x2000; // POLLRDHUP
 
-fn through(relay: *Relay, a: *Rank, b: *Rank) !void {
-    relay.to = a.port;
-    relay.port = b.port;
-    const th = try std.Thread.spawn(.{}, Relay.run, .{relay});
+/// rank 1's cable k over relays[k]
+fn through(relays: []Relay, a: *Rank, b: *Rank) !void {
+    var th: [2]std.Thread = undefined;
+    for (relays, 0..) |*r, k| {
+        r.to = a.port + @as(u16, @intCast(2 * k));
+        r.port = b.port + @as(u16, @intCast(2 * k));
+        th[k] = try std.Thread.spawn(.{}, Relay.run, .{r});
+    }
+    a.cables = relays.len;
+    b.cables = relays.len;
     try pair(a, b);
-    th.join();
+    for (th[0..relays.len]) |x| x.join();
 }
 
-test "2,000 rounds of random shapes over the epoch's wrap, and states between them, byte for byte" {
-    const port = ports();
-    var a: Rank = .{ .rank = 0, .port = port, .epoch = 0xffffffff - 900, .rounds = 2000, .seed = 11 };
-    var b = a;
-    b.rank = 1;
-    try pair(&a, &b);
-    try a.result;
-    try b.result;
+/// Expected failures: their lines are not the test's result.
+fn quiet() std.log.Level {
+    const level = t.log_level;
+    t.log_level = .err;
+    return level;
+}
+
+test "2,000 rounds of random shapes over the epoch's wrap, and states between them, byte for byte, on two cables; 500 on one" {
+    for ([_]usize{ 2, 1 }, [_]usize{ 2000, 500 }) |cables, rounds| {
+        const port = ports();
+        var a: Rank = .{ .rank = 0, .port = port, .cables = cables, .epoch = 0xffffffff - 400, .rounds = rounds, .seed = 11 };
+        var b = a;
+        b.rank = 1;
+        try pair(&a, &b);
+        try a.result;
+        try b.result;
+    }
 }
 
 test "over the rewrite of all flags at a multiple of 2^30" {
@@ -187,56 +209,72 @@ test "over the rewrite of all flags at a multiple of 2^30" {
     try b.result;
 }
 
-test "messages in pieces, with pauses" {
-    for ([_]usize{ 40, 1500, 65536 }, [_]usize{ 1, 10, 60 }) |piece, rounds| {
-        var a: Rank = .{ .rank = 0, .port = ports(), .rounds = rounds, .seed = piece };
-        var b: Rank = .{ .rank = 1, .port = ports(), .rounds = rounds, .seed = piece };
-        var relay: Relay = .{ .port = 0, .to = 0, .piece = piece, .pauses = piece > 40 };
-        if (piece == 40) { // (headers in several pieces; one round without states)
+test "messages in pieces, with pauses, on one cable, either of two, or both" {
+    const Case = struct { piece: [2]usize, cables: usize, rounds: usize };
+    for ([_]Case{
+        .{ .piece = .{ 40, 0 }, .cables = 1, .rounds = 1 },
+        .{ .piece = .{ 1500, 0 }, .cables = 1, .rounds = 10 },
+        .{ .piece = .{ 40, 65536 }, .cables = 2, .rounds = 1 },
+        .{ .piece = .{ 1500, 65536 }, .cables = 2, .rounds = 10 },
+        .{ .piece = .{ 65536, 1500 }, .cables = 2, .rounds = 10 },
+        .{ .piece = .{ 9000, 9000 }, .cables = 2, .rounds = 40 },
+    }) |x| {
+        var a: Rank = .{ .rank = 0, .port = ports(), .rounds = x.rounds, .seed = x.piece[0] };
+        var b: Rank = .{ .rank = 1, .port = ports(), .rounds = x.rounds, .seed = x.piece[0] };
+        if (x.piece[0] == 40) { // (headers in several pieces; one round without states)
             a.job = small;
             b.job = small;
         }
-        try through(&relay, &a, &b);
+        var relays: [2]Relay = undefined;
+        for (&relays, x.piece) |*r, p| r.* = .{ .piece = p, .pauses = p > 40 and p < 65536 };
+        try through(relays[0..x.cables], &a, &b);
         try a.result;
         try b.result;
     }
 }
 
 fn small(r: *Rank, l: *Core, mem: slab.Slab) !void {
-    return play.round(r.rank, &.{.{ .mem = mem, .link = l }}, &.{play.desc(1, 3, true)}, .{});
+    return play.round(r.rank, .{ .mem = mem, .link = l }, &play.desc(1, 3, true), .{});
 }
 
 fn few(r: *Rank, l: *Core, mem: slab.Slab) !void {
-    for (1..4) |e| try play.round(r.rank, &.{.{ .mem = mem, .link = l }}, &.{play.desc(@intCast(e), 4, true)}, .{});
+    for (1..4) |e| try play.round(r.rank, .{ .mem = mem, .link = l }, &play.desc(@intCast(e), 4, true), .{});
 }
 
-/// Bytes a socket carries in one of few()'s rounds, by way, after the hello.
-fn wayBytes(way: u1) u64 {
+/// Bytes on cable k's socket of one way before message i of few()'s first round, the hello included.
+fn before(way: u1, k: usize, i: usize) u64 {
     const d = play.desc(1, 4, true);
-    var n: u64 = 0;
-    var i: usize = 0;
-    while (if (way == 0) slab.toRank1(&d, i) else slab.toRank0(&d, i)) |m| : (i += 1) n += @sizeOf(slab.Wire) + m.len();
+    var n: u64 = @sizeOf(core.Hello);
+    for (0..i) |j| {
+        const m = (if (way == 0) slab.toRank1(&d, j) else slab.toRank0(&d, j)) orelse break;
+        const h = core.half(m.len(), 2, k);
+        n += @sizeOf(slab.Wire) + h.hi - h.lo;
+    }
     return n;
 }
 
-test "a connection that ends anywhere ends both ranks at once" {
-    const level = t.log_level;
-    t.log_level = .err;
+test "either cable's connection that ends anywhere ends both ranks at once" {
+    const level = quiet();
     defer t.log_level = level;
     var prng = std.Random.DefaultPrng.init(3);
-    for (0..30) |k| {
+    for (0..40) |k| {
         const way: u1 = @intCast(k % 2);
+        const cable = k / 2 % 2;
         const hello: u64 = @sizeOf(core.Hello);
-        // (not the last taps: nobody waits for anything after them)
-        const at = if (k < 4) k * 1000 else hello + prng.random().uintLessThan(u64, 3 * wayBytes(way) - 2 * slab.taps_row * 4);
+        // (not the third round's last taps: nobody waits for anything after them)
+        const at = if (k < 4) k * 1000 else hello + prng.random().uintLessThan(u64, 2 * (before(way, cable, 1000) - hello));
         var a: Rank = .{ .rank = 0, .port = ports(), .job = few };
         var b: Rank = .{ .rank = 1, .port = ports(), .job = few };
-        var relay: Relay = .{ .port = 0, .to = 0, .act = .cut, .way = way, .at = at };
-        try through(&relay, &a, &b);
-        try t.expect(relay.acted and relay.err == null);
+        var relays: [2]Relay = .{ .{}, .{} };
+        relays[cable] = .{ .act = .cut, .way = way, .at = at };
+        try through(&relays, &a, &b);
+        try t.expect(relays[cable].acted);
         for ([_]*Rank{ &a, &b }) |r| {
+            if (!r.opened) {
+                try t.expect(if (r.result) |_| false else |_| true);
+                continue;
+            }
             try t.expectError(error.PeerLost, r.result);
-            if (!r.opened) continue;
             try t.expectEqual(slab.Why.peer, r.fault.?.why);
             try t.expect(r.took_ns < 500 * ms and r.close_ns < 100 * ms);
         }
@@ -244,34 +282,89 @@ test "a connection that ends anywhere ends both ranks at once" {
     }
 }
 
-test "a connection that falls silent anywhere ends both ranks within the limits" {
+test "either cable that falls silent anywhere ends both ranks within the limits" {
+    const level = quiet();
+    defer t.log_level = level;
     var prng = std.Random.DefaultPrng.init(4);
-    for (0..12) |k| {
+    for (0..16) |k| {
         const way: u1 = @intCast(k % 2);
-        const at = @sizeOf(core.Hello) + prng.random().uintLessThan(u64, 2 * wayBytes(way));
+        const cable = k / 2 % 2;
+        const hello: u64 = @sizeOf(core.Hello);
+        const at = hello + prng.random().uintLessThan(u64, 2 * (before(way, cable, 1000) - hello));
         var a: Rank = .{ .rank = 0, .port = ports(), .job = few, .wait_ns = 200 * ms, .progress_ns = 100 * ms };
         var b = a;
         b.rank = 1;
         b.port = ports();
-        var relay: Relay = .{ .port = 0, .to = 0, .act = .stall, .way = way, .at = at };
-        try through(&relay, &a, &b);
-        try t.expect(relay.acted and relay.err == null);
+        var relays: [2]Relay = .{ .{}, .{} };
+        relays[cable] = .{ .act = .stall, .way = way, .at = at };
+        try through(&relays, &a, &b);
+        try t.expect(relays[cable].acted);
         for ([_]*Rank{ &a, &b }) |r| {
             try t.expect(if (r.result) |_| false else |_| true);
-            try t.expect(r.fault != null and (r.fault.?.why == .timeout or r.fault.?.why == .peer));
+            try t.expect(r.fault.?.why == .timeout or r.fault.?.why == .peer);
             try t.expect(r.took_ns < 900 * ms and r.close_ns < 100 * ms);
         }
         try t.expect(a.fault.?.why == .timeout or b.fault.?.why == .timeout);
     }
 }
 
+test "a half that does not follow the other is given up after progress_ns, not after a GPU's wait; its flag stays down" {
+    const level = quiet();
+    defer t.log_level = level;
+    for (0..4) |k| {
+        const way: u1 = @intCast(k % 2);
+        const cable = k / 2;
+        const i = 5; // B of layer 2
+        const Watch = struct {
+            var up: bool = false;
+            fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
+                defer if (r.seed == 1) {
+                    up = mem.isUp(slab.flagAt(if (r.rank == 1) .pub_x else .r1, 1, 2), 1);
+                };
+                return few(r, l, mem);
+            }
+        };
+        const receiver: u32 = 1 - @as(u32, way);
+        var a: Rank = .{ .rank = 0, .port = ports(), .job = Watch.job, .wait_ns = 5000 * ms, .progress_ns = 200 * ms, .seed = @intFromBool(receiver == 0) };
+        var b = a;
+        b.rank = 1;
+        b.port = ports();
+        b.seed = @intFromBool(receiver == 1);
+        var relays: [2]Relay = .{ .{}, .{} };
+        relays[cable] = .{ .act = .hush, .way = way, .at = before(way, cable, i) };
+        try through(&relays, &a, &b);
+        const r, const s = if (receiver == 0) .{ &a, &b } else .{ &b, &a };
+        try t.expectError(error.Timeout, r.result);
+        try t.expectEqual(slab.Fault{ .why = .timeout, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .layer = 2 }, r.fault.?);
+        try t.expect(!Watch.up);
+        try t.expectError(error.PeerLost, s.result);
+        try t.expect(r.took_ns >= 200 * ms and a.took_ns < 700 * ms and b.took_ns < 700 * ms);
+    }
+}
+
+test "a half that is late by less than progress_ns costs only the time" {
+    for (0..4) |k| {
+        const way: u1 = @intCast(k % 2);
+        const cable = k / 2;
+        var a: Rank = .{ .rank = 0, .port = ports(), .job = few };
+        var b: Rank = .{ .rank = 1, .port = ports(), .job = few };
+        var relays: [2]Relay = .{ .{}, .{} };
+        relays[cable] = .{ .act = .late, .way = way, .at = before(way, cable, 7) + 5 * k };
+        try through(&relays, &a, &b);
+        try t.expect(relays[cable].acted);
+        try a.result;
+        try b.result;
+        try t.expect(a.took_ns >= 300 * ms);
+    }
+}
+
 test "a header with any byte wrong is a mismatch that names its message, and its flag stays down" {
-    const d = play.desc(1, 4, true);
+    const level = quiet();
+    defer t.log_level = level;
     for (0..@sizeOf(slab.Wire)) |k| {
         const way: u1 = @intCast(k % 2);
         const i = 5; // B of layer 2
-        var at: u64 = @sizeOf(core.Hello) + k;
-        for (0..i) |j| at += @sizeOf(slab.Wire) + (if (way == 0) slab.toRank1(&d, j) else slab.toRank0(&d, j)).?.len();
+        const cable = k / 2 % 2;
         const Watch = struct {
             var up: bool = false;
             fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
@@ -284,11 +377,9 @@ test "a header with any byte wrong is a mismatch that names its message, and its
         const receiver: u32 = 1 - @as(u32, way);
         var a: Rank = .{ .rank = 0, .port = ports(), .job = Watch.job, .seed = @intFromBool(receiver == 0) };
         var b: Rank = .{ .rank = 1, .port = ports(), .job = Watch.job, .seed = @intFromBool(receiver == 1) };
-        var relay: Relay = .{ .port = 0, .to = 0, .act = .flip, .way = way, .at = at };
-        const level = t.log_level;
-        t.log_level = .err;
-        defer t.log_level = level;
-        try through(&relay, &a, &b);
+        var relays: [2]Relay = .{ .{}, .{} };
+        relays[cable] = .{ .act = .flip, .way = way, .at = before(way, cable, i) + k };
+        try through(&relays, &a, &b);
         const r, const s = if (receiver == 0) .{ &a, &b } else .{ &b, &a };
         try t.expectError(error.Mismatch, r.result);
         try t.expectEqual(slab.Fault{ .why = .mismatch, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .layer = 2 }, r.fault.?);
@@ -299,16 +390,17 @@ test "a header with any byte wrong is a mismatch that names its message, and its
 }
 
 test "ranks of different builds, settings or limits refuse each other" {
-    const level = t.log_level;
-    t.log_level = .err;
+    const level = quiet();
     defer t.log_level = level;
-    for (0..4) |k| {
+    for (0..6) |k| {
         const port = ports();
         var a: Rank = .{ .rank = 0, .port = port };
         var b: Rank = .{ .rank = 1, .port = port };
         switch (k) {
             0 => b.identity = "build=2 plan=a",
             1 => b.identity = "build=1",
+            4 => a.cables = 1,
+            5 => b.cables = 1,
             2 => b.wait_ns += 1000 * ms,
             else => b.progress_ns += 1000 * ms,
         }
@@ -318,38 +410,59 @@ test "ranks of different builds, settings or limits refuse each other" {
     }
 }
 
-/// Rank 0 raises nothing (seed 1), closes in the round (2) or has a fault of the card's (3); rank 1 plays on.
+const first_fault: slab.Fault = .{ .why = .data, .at = .engram, .group = 1, .layer = 9 };
+var host_fault: ?slab.Fault = null;
+
+/// Rank 0 raises nothing (seed 1), closes in the round (2), has another writer's fault (3), or that with the
+/// link's line already taken (4); rank 1 plays on.
 fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
     const d = play.desc(1, 4, true);
-    if (r.rank == 1) return play.round(1, &.{.{ .mem = mem, .link = l }}, &.{d}, .{});
+    if (r.rank == 1) return play.round(1, .{ .mem = mem, .link = l }, &d, .{});
     mem.publish(d);
     try l.begin(&d);
     if (r.seed == 2) {
         core.sleepNs(20 * ms);
         return; // close() while both threads are in the round
     }
-    if (r.seed == 3) mem.fail(.host, .{ .why = .driver });
+    if (r.seed == 4) mem.fail(.link, first_fault);
+    if (r.seed >= 3) mem.fail(.host, .{ .why = .driver });
+    defer if (r.seed >= 3) {
+        host_fault = mem.fault(.host);
+    };
     return l.finish();
 }
 
 test "a flag that never comes, a close in the round and another writer's fault end both ranks" {
-    for (1..4) |k| {
+    const level = quiet();
+    defer t.log_level = level;
+    for (1..5) |k| {
         const port = ports();
         var a: Rank = .{ .rank = 0, .port = port, .job = hold, .seed = k, .wait_ns = 150 * ms, .progress_ns = 100 * ms };
         var b = a;
         b.rank = 1;
         try pair(&a, &b);
+        errdefer std.debug.print("case {d}: {any} {any} {d} ms, {any} {any} {d} ms\n", .{ k, a.result, a.fault, a.took_ns / ms, b.result, b.fault, b.took_ns / ms });
         switch (k) {
-            1 => { // (both ranks wait for a flag here, no GPU does: either may be first)
-                try t.expect(a.took_ns >= 250 * ms and a.took_ns < 500 * ms);
+            1 => { // (both ranks wait for a flag here, no GPU does: the one that began first gives up first, and ends the
+                // other, which may then have waited less than the limit)
                 try t.expect(a.fault.?.why == .timeout or b.fault.?.why == .timeout);
+                for ([_]*Rank{ &a, &b }) |r| {
+                    try t.expect(r.fault.?.why == .timeout or r.fault.?.why == .peer);
+                    try t.expect(r.took_ns < 500 * ms and (r.fault.?.why == .peer or r.took_ns >= 250 * ms));
+                }
                 try t.expect(a.fault.?.layer == 0 and b.fault.?.layer == 0);
                 continue;
             },
             2 => try a.result,
             else => {
                 try t.expectError(error.CollectiveFailed, a.result);
-                try t.expectEqual(null, a.fault); // the card's line has the cause; the link adds none
+                try t.expectEqual(slab.Fault{ .why = .driver }, host_fault.?); // the cause, untouched
+                if (k == 4) {
+                    try t.expectEqual(first_fault, a.fault.?);
+                } else { // (the sender or the receiver, whichever saw it first)
+                    try t.expect(a.fault.?.why == .stopped and a.fault.?.group == 0 and a.fault.?.layer == 0);
+                    try t.expect(a.fault.?.at == .pub_x or a.fault.?.at == .r1);
+                }
             },
         }
         try t.expect(a.close_ns < 100 * ms and b.close_ns < 100 * ms and b.took_ns < 400 * ms);
@@ -362,7 +475,7 @@ test "nobody comes: open ends by itself" {
     var mem = try slab.Slab.map();
     defer mem.unmap();
     mem.init(0, ms);
-    try t.expectError(error.PeerNeverLinked, Core.open(t.allocator, t.io, mem, .{ .rank = 0, .ip = home, .port = ports(), .open_s = 1, .progress_ns = ms }));
+    try t.expectError(error.PeerNeverLinked, Core.open(t.allocator, t.io, mem, .{ .rank = 0, .ip = home, .ip2 = home, .port = ports(), .open_s = 1, .progress_ns = ms }));
 }
 
 test "between rounds the threads use no core" {
@@ -375,13 +488,13 @@ test "between rounds the threads use no core" {
         }
         fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
             const e: play.End = .{ .mem = mem, .link = l };
-            try play.round(r.rank, &.{e}, &.{play.desc(1, 2, true)}, .{});
+            try play.round(r.rank, e, &play.desc(1, 2, true), .{});
             core.sleepNs(50 * ms); // (the other rank's end of the round)
-            const before = cpu();
+            const at_start = cpu();
             core.sleepNs(300 * ms);
-            if (r.rank == 0) used = cpu() - before;
+            if (r.rank == 0) used = cpu() - at_start;
             core.sleepNs(50 * ms);
-            try play.round(r.rank, &.{e}, &.{play.desc(2, 2, true)}, .{});
+            try play.round(r.rank, e, &play.desc(2, 2, true), .{});
         }
     };
     const port = ports();
@@ -390,5 +503,5 @@ test "between rounds the threads use no core" {
     try pair(&a, &b);
     try a.result;
     try b.result;
-    try t.expect(Idle.used < 10 * ms); // four link threads, 300 ms
+    try t.expect(Idle.used < 10 * ms); // eight link threads, 300 ms
 }

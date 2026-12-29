@@ -26,16 +26,19 @@ fn close(ptr: *anyopaque) void {
     core(ptr).close();
 }
 
-/// `identity`: the build and settings as key=value pairs (Model.planText's, with the kit's hash), equal on both ranks.
-/// Uses o.port and o.port + 1.
-pub fn openAs(gpa: std.mem.Allocator, io: std.Io, mem: api.Slab, o: *const api.LinkOptions, identity: []const u8) !api.Link {
-    const l = try Core.open(gpa, io, mem, .{ .rank = o.rank, .ip = o.ip, .port = o.port, .open_s = o.open_s, .progress_ns = o.progress_ns, .send_cpu = o.send_cpu, .recv_cpu = o.recv_cpu, .identity = identity });
-    return .{ .ptr = l, .vtable = &vtable };
-}
-
-/// api.OpenLink. LinkOptions has no identity yet: this compares the slab's layout and the limits, not the build.
+/// api.OpenLink. Uses two ports a cable from o.port on.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, mem: api.Slab, o: *const api.LinkOptions) anyerror!api.Link {
-    return openAs(gpa, io, mem, o, o.identity);
+    const l = try Core.open(gpa, io, mem, .{
+        .rank = o.rank,
+        .ip = o.ip,
+        .ip2 = o.ip2,
+        .port = o.port,
+        .open_s = o.open_s,
+        .progress_ns = o.progress_ns,
+        .cpus = .{ o.send_cpu, o.recv_cpu, o.send_cpu2, o.recv_cpu2 },
+        .identity = o.identity,
+    });
+    return .{ .ptr = l, .vtable = &vtable };
 }
 
 test "the interface's link carries a state message each way it is asked to, and closes" {
@@ -49,7 +52,7 @@ test "the interface's link carries a state message each way it is asked to, and 
             defer mem.unmap();
             mem.init(rank, std.time.ns_per_s);
             const f: api.OpenLink = open;
-            const l = try f(std.heap.page_allocator, std.testing.io, mem, &.{ .rank = rank, .ip = .{ 127, 0, 0, 1 }, .port = port, .open_s = 10, .progress_ns = std.time.ns_per_s });
+            const l = try f(std.heap.page_allocator, std.testing.io, mem, &.{ .rank = rank, .ip = .{ 127, 0, 0, 1 }, .ip2 = .{ 127, 0, 0, 1 }, .port = port, .open_s = 10, .progress_ns = std.time.ns_per_s });
             defer l.close();
             const move: api.state.Move = .{ .slot = 3, .base = 8192, .from = 0, .to = 77 };
             if (rank == 0) return l.push(.{ .kind = .state }, std.mem.asBytes(&move));
