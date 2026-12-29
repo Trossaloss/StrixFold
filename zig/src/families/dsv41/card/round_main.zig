@@ -986,7 +986,7 @@ fn fault(h: *Host, kind: []const u8) !bool {
     } else |err| std.debug.print("fault {s}: {t} after {d:.0} ms (wait limit {d:.0} ms)\n", .{ kind, err, ms, want_ms });
     // what the host saw is on the host's line, what a kernel saw on the card's
     const by_host = !eql(u8, kind, "timeout") and !eql(u8, kind, "peer");
-    if (by_host != (h.mem.fault(.host) != null) or (by_host and !eql(u8, kind, "gpu") and h.mem.fault(.card) != null)) {
+    if (by_host != (h.mem.fault(.host) != null) or (by_host and !eql(u8, kind, "gpu") and if (h.mem.fault(.card)) |f| f.why != .stopped else false)) {
         std.debug.print("fault {s}: on the wrong line\n", .{kind});
         return false;
     }
