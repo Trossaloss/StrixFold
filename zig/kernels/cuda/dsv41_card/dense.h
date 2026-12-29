@@ -36,19 +36,19 @@
 #define TF_DS_CARD_FN static inline
 #endif
 
-/* K splits of a layer: a function of its shape alone (a row's bits depend on the split, so never on the rows). */
+/* K splits of a layer: a function of its shape alone (a row's bits depend on the split, so never on the rows). Enough
+ * blocks to fill the card, at least 10 k tiles a split. */
 TF_DS_CARD_FN int tf_ds_card_dense_sk(int K, int N) {
     int sk = 1;
     const int nb = N / 128, kt = K / 16;
-    if (nb < 64)
-        while (nb * sk < 192 && sk < 64) sk *= 2;
-    while (sk > 1 && (kt % (sk * 4) != 0 || kt / (sk * 4) < 8)) sk /= 2;
+    while (nb * sk < 384 && sk < 64) sk *= 2;
+    while (sk > 1 && (kt % sk != 0 || kt / sk < 10)) sk /= 2;
     return sk;
 }
 
 /* Threads of a glinear block, its dynamic shared memory in bytes, and the blocks one layer adds to the grid. */
 #define TF_DS_CARD_DENSE_BLOCK 128
-TF_DS_CARD_FN int tf_ds_card_dense_smem(int M) { return 4 * (M < 8 ? M : 8) * 128 * 4; }
+TF_DS_CARD_FN int tf_ds_card_dense_smem(int M) { return M * 128 * 4; }
 TF_DS_CARD_FN int tf_ds_card_dense_blocks(int K, int N) { return N / 128 * tf_ds_card_dense_sk(K, N); }
 /* fp32 values of Z a layer needs at M rows. */
 TF_DS_CARD_FN int64_t tf_ds_card_dense_z_floats(int K, int N, int M) {
