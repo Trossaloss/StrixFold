@@ -18,6 +18,7 @@ const lanes = @import("lanes");
 const model = @import("model.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
+const card_state = @import("card/state.zig");
 const draft = @import("draft.zig");
 const short_vocab = @import("short_vocab.zig");
 const sampling = @import("sampling.zig");
@@ -1836,7 +1837,7 @@ pub const Lanes = struct {
         };
     }
 
-    fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
+    pub fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
@@ -1858,6 +1859,11 @@ pub const Lanes = struct {
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
             try self.flush();
         }
+        // (a failure here ends the pair, so no snap_drop; the exit starts before the errdefers, whose free could wait forever)
+        if (self.m.card) |x| card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at) catch |err| {
+            ended(err);
+            return err;
+        };
         self.m.snapCopy(l.slot, sn.buf.ptr, true) catch |err| {
             // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
             self.sendDrop(sn.id) catch {};
@@ -2829,6 +2835,10 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
+                if (m.card) |x| card_state.beforeSave(&x.side, &m.eng, &m.caches, m.rings, s, 0) catch |err| {
+                    try refused(m, err);
+                    continue;
+                };
                 var b = try m.snapTake();
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
@@ -3628,6 +3638,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.spans = .empty;
     m.fill_seq = &.{};
     m.fill_slot = 0;
+    m.card = null;
     m.ahead = null;
     m.ahead_planned = false;
     m.eprefetch = null;
