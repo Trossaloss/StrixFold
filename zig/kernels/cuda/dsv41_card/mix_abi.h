@@ -68,7 +68,7 @@ typedef struct {
 } tf_ds_card_collapse_args;
 
 /* engram_gate: h [R, 4, D], kv [R, 5 D] bf16 (4 keys, the value), qk fp32 [4, D] -> out [R, 4, D] (may be h).
- * np > 0: the pending post first, as hc_post's (g, post, comb), in the same launch. grid 4 R. */
+ * np > 0: the pending post first, as hc_post's (g, post, comb), in the same launch (out may still be h). grid R. */
 typedef struct {
     uint64_t h, kv, qk, out;
     uint64_t g[4], post, comb;
@@ -82,6 +82,5 @@ static inline uint32_t tf_ds_card_hc_coef_grid(int32_t rows) { return (uint32_t)
 static inline uint32_t tf_ds_card_hc_site_grid(int32_t rows) { return tf_ds_card_hc_coef_grid(rows) + (uint32_t)rows; }
 static inline uint32_t tf_ds_card_hc_row_grid(int32_t rows) { return (uint32_t)rows; }
 static inline uint32_t tf_ds_card_hc_post_grid(int32_t rows) { return (uint32_t)rows; }
-static inline uint32_t tf_ds_card_engram_grid(int32_t rows) { return (uint32_t)rows * 4u; }
 
 #endif
