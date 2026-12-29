@@ -19,6 +19,7 @@ const model = @import("model.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
+const short_vocab = @import("short_vocab.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
@@ -631,6 +632,7 @@ const Lane = struct {
     grammar_rows: u64 = 0, // rows drawn under it, and the host time those draws took (ns)
     grammar_ns: u64 = 0,
     tel: Telemetry = .{},
+    vocab: u32 = 0, // TF_DS_DRAFT_VOCAB: the request's list (0: the full head)
     seq: u64 = 0, // round_sha's key: the request's number (Lanes.next_seq when its prompt logits were read)
     round: u64 = 0, // and its verify windows so far
 
@@ -670,6 +672,9 @@ const Telemetry = struct {
     eos_drafted: u64 = 0,
     budget_reached: u64 = 0,
     graphs0: [6]u64 = @splat(0), // the graphs' counters at the request's prefill
+    vocab: ?u32 = null, // TF_DS_DRAFT_VOCAB: the request's list (0: the full head; null: the setting is off)
+    listed: [2]u64 = @splat(0), // its passes over a list, and over the full head
+    chat: u32 = 0, // the chats' own tokens in its last list, past the base
 
     /// One verify window of a stream (its end-of-sequence tokens, the reply tokens it had, its budget).
     fn verified(t: *Telemetry, eos: []const u32, emitted: usize, max_new: usize, ids: []const i32, drawn: []const u32, ms: f64) void {
@@ -704,6 +709,7 @@ const Telemetry = struct {
             first = false;
         };
         try w.print("}}, \"draft_ms\": [{d}, {d:.3}, {d:.3}], \"drafted\": {d}, \"accepted\": {d}, \"committed\": {d}, \"first_rejected\": {d}, \"full_accepted\": {d}, \"eos_drafted\": {d}, \"budget_reached\": {d}", .{ t.draft.n, t.draft.sum, t.draft.sq, t.drafted, t.accepted, t.committed, t.first_rejected, t.full_accepted, t.eos_drafted, t.budget_reached });
+        if (t.vocab) |v| try w.print(", \"draft_vocab\": {d}, \"draft_vocab_passes\": [{d}, {d}], \"draft_vocab_chat\": {d}", .{ v, t.listed[0], t.listed[1], t.chat });
         if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2] });
         if (graphs) |g| if (g.split > 0) try w.print(", \"index_split_rounds\": {d}", .{g.split - t.graphs0[3]});
         if (graphs) |g| if (g.split_keys > 0) try w.print(", \"index_split_keys_rounds\": {d}", .{g.split_keys - t.graphs0[4]});
@@ -1147,7 +1153,9 @@ pub const Lanes = struct {
         }
         var tel: Telemetry = .{};
         if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.split, g.split_keys, g.engram_rows };
-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
+        if (m.short) |*sv| tel.vocab = sv.arms.of(sv.asked);
+        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel, .vocab = tel.vocab orelse 0 });
+        if (m.short) |*sv| sv.asked += 1;
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1236,6 +1244,7 @@ pub const Lanes = struct {
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
     fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
         const gpa = self.gpa;
+        if (self.m.short) |*sv| sv.lists.begin(slot);
         if (try self.begin(.fill_begin)) {
             try self.wire.int(gpa, u32, @intCast(slot));
             try self.wire.int(gpa, u64, base);
@@ -1600,6 +1609,7 @@ pub const Lanes = struct {
         var depths: [max_streams]usize = undefined;
         var asked: [max_streams]*Lane = undefined;
         var keys: [max_streams]draft.SampleKey = undefined;
+        var sizes: [max_streams]u32 = undefined;
         var sampled = false;
         var n: usize = 0;
         var steps: usize = 0;
@@ -1616,6 +1626,7 @@ pub const Lanes = struct {
             slots[n] = @intCast(l.slot);
             depths[n] = @min(r.depth, block);
             asked[n] = l;
+            sizes[n] = l.vocab;
             keys[n] = draftKey(r.stream.sampling, r.position);
             sampled = sampled or keys[n].inv_t > 0;
             steps = @max(steps, depths[n]);
@@ -1624,14 +1635,21 @@ pub const Lanes = struct {
         if (n == 0) return;
         // sampled streams race their drafts with their keys where the kit can; with margins every pass races
         const race = (sampled or m.draft_margin) and m.draftRaces();
+        // TF_DS_DRAFT_VOCAB: the pass's list of tokens, or the full head (null: off, the frame as without the setting)
+        const list: ?short_vocab.Sent = if (m.short) |*sv| try sv.lists.choose(&self.seqs, tokens[0..n], q0[0..n], slots[0..n], sizes[0..n]) else null;
+        const on_list = if (list) |x| x.base != 0 else false;
         if (try self.begin(.pass)) {
-            try PassFrame.write(&self.wire, gpa, tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null);
+            try PassFrame.write(&self.wire, gpa, tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null, list);
             try self.flush();
         }
         const t0 = m.now();
-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null);
+        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null, on_list);
         const pass_ms = @as(f64, @floatFromInt(m.now() - t0)) / 1e6;
         for (asked[0..n]) |l| l.tel.draft.add(pass_ms);
+        if (list) |x| for (asked[0..n]) |l| {
+            l.tel.listed[@intFromBool(!on_list)] += 1;
+            if (on_list) l.tel.chat = x.count;
+        };
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -2116,8 +2134,9 @@ const PassFrame = struct {
     slots: [max_streams]i64 = undefined,
     race: bool = false,
     keys: [max_streams]draft.SampleKey = undefined,
+    list: short_vocab.Sent = .{},
 
-    fn write(w: *Wire, gpa: std.mem.Allocator, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey) !void {
+    fn write(w: *Wire, gpa: std.mem.Allocator, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey, list: ?short_vocab.Sent) !void {
         try w.int(gpa, u32, @intCast(tokens.len));
         try w.int(gpa, u32, @intCast(steps));
         for (tokens, q0, slots) |t, q, s| {
@@ -2130,9 +2149,15 @@ const PassFrame = struct {
             try w.int(gpa, u64, k.seed);
             try w.int(gpa, u32, @bitCast(k.inv_t));
         };
+        if (list) |x| {
+            try w.int(gpa, u32, x.base);
+            try w.int(gpa, u32, x.count);
+            try w.int(gpa, u32, x.hash);
+        }
     }
 
-    fn read(r: *Reader) !PassFrame {
+    /// `lists`: this pair runs with TF_DS_DRAFT_VOCAB (the handshake compared it), so the frame says the pass's list.
+    fn read(r: *Reader, lists: bool) !PassFrame {
         var f: PassFrame = .{ .n = try r.int(u32), .steps = try r.int(u32) };
         if (f.n == 0 or f.n > max_streams) return error.BadFrame;
         for (0..f.n) |i| {
@@ -2150,6 +2175,7 @@ const PassFrame = struct {
             const seed = try r.int(u64);
             f.keys[i] = .{ .seed = seed, .position = @intCast(f.q0[i] + 1), .inv_t = @bitCast(try r.int(u32)) };
         };
+        if (lists) f.list = .{ .base = try r.int(u32), .count = try r.int(u32), .hash = try r.int(u32) };
         return f;
     }
 
@@ -2737,6 +2763,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_begin => {
                 const b = try followBegin(gpa, &r, &seqs, held.disk, &passes, &pictures);
                 slot = b.slot;
+                if (m.short) |*sv| sv.lists.begin(slot);
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
@@ -2781,9 +2808,12 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
             },
             .pass => {
-                const f = try PassFrame.read(&r);
+                const f = try PassFrame.read(&r, m.short != null);
                 try r.end();
-                m.pass(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.draftKeys()) catch |err| try refused(m, err);
+                if (m.short) |*sv| if (!try sv.lists.follow(&seqs, f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.list)) {
+                    if (oftenEnough(sv.lists.differ)) std.log.warn("lanes: step {d} rank 1: its list of the chats' tokens ({d}) is not rank 0's ({d}); the drafts are the best of both ranks' lists ({d} such passes so far)", .{ step - 1, sv.lists.now.count, f.list.count, sv.lists.differ });
+                };
+                m.pass(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.draftKeys(), f.list.base != 0) catch |err| try refused(m, err);
             },
             .fill_images => if (try followImages(gpa, &r, m, &img_spans, &img_rows)) {
                 // rank 0 sets these rows after sending them; refusing here would split the ranks: the follower ends
@@ -3602,6 +3632,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.ahead_planned = false;
     m.eprefetch = null;
     m.eh = null;
+    m.short = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
     m.prefill_chunk = model.chunk_rows; // (chunkBegin's chunk; Model.open sets it from TF_DS_PREFILL_CHUNK_ROWS)
     m.ch2 = null;
@@ -4193,7 +4224,7 @@ test "a chunk's frame carries rank 0's read-ahead plan to rank 1" {
     try std.testing.expectError(error.BadFrame, ChunkFrame.read(&rb));
 }
 
-test "a pass frame carries the race byte and the streams' draft keys to rank 1" {
+test "a pass frame carries the race byte, the streams' draft keys and the pass's list to rank 1" {
     const gpa = std.testing.allocator;
     var w: Wire = .{};
     defer w.deinit(gpa);
@@ -4204,11 +4235,11 @@ test "a pass frame carries the race byte and the streams' draft keys to rank 1" 
     for (&keys, q0, 0..) |*k, q, i| k.* = draftKey(.{ .temperature = 0.6 + 0.2 * @as(f32, @floatFromInt(i)), .top_k = 40, .seed = 918273645 + i, .draft_temperature = 1.0 }, @intCast(q + 1));
     for ([_]bool{ true, false }) |race| {
         try w.begin(gpa, .pass, 3);
-        try PassFrame.write(&w, gpa, &tokens, &q0, &slots, 5, if (race) &keys else null);
+        try PassFrame.write(&w, gpa, &tokens, &q0, &slots, 5, if (race) &keys else null, null);
         var r: Reader = .{ .b = w.buf.items };
         _ = try r.int(u8);
         _ = try r.int(u64);
-        const f = try PassFrame.read(&r);
+        const f = try PassFrame.read(&r, false);
         try std.testing.expectEqual(r.b.len, r.at);
         try std.testing.expectEqual(@as(usize, 3), f.n);
         try std.testing.expectEqual(@as(usize, 5), f.steps);
@@ -4222,11 +4253,22 @@ test "a pass frame carries the race byte and the streams' draft keys to rank 1" 
             const at = w.buf.items.len - 3 * 12 - 1;
             w.buf.items[at] = 2;
             var rb: Reader = .{ .b = w.buf.items[9..] };
-            try std.testing.expectError(error.BadFrame, PassFrame.read(&rb));
+            try std.testing.expectError(error.BadFrame, PassFrame.read(&rb, false));
             w.buf.items[at] = 1;
             var rs: Reader = .{ .b = w.buf.items[9 .. w.buf.items.len - 4] };
-            try std.testing.expectError(error.ShortFrame, PassFrame.read(&rs));
+            try std.testing.expectError(error.ShortFrame, PassFrame.read(&rs, false));
         }
+        // TF_DS_DRAFT_VOCAB: the pass's list after the same bytes
+        const plain = try gpa.dupe(u8, w.buf.items);
+        defer gpa.free(plain);
+        const list: short_vocab.Sent = .{ .base = 24576, .count = 812, .hash = 0xfeed_beef };
+        try w.begin(gpa, .pass, 3);
+        try PassFrame.write(&w, gpa, &tokens, &q0, &slots, 5, if (race) &keys else null, list);
+        try std.testing.expectEqualSlices(u8, plain, w.buf.items[0..plain.len]);
+        try std.testing.expectEqual(plain.len + 12, w.buf.items.len);
+        var rl: Reader = .{ .b = w.buf.items[9..] };
+        try std.testing.expectEqual(list, (try PassFrame.read(&rl, true)).list);
+        try rl.end();
     }
 }
 

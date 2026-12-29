@@ -100,6 +100,21 @@ pub const MarkovRaceTop2Args = extern struct { p: MarkovRacePartsArgs, pr: u64 }
 pub const MarkovMarginArgs = extern struct { g: u64, out: u64, o_stride: i64, n_rows: i32, world: i32 };
 pub const markov_margin_block = 32;
 
+/// The drafter's list of tokens (aux_short.hip, TF_DS_DRAFT_VOCAB; short_vocab.zig): abi.h's TF_DS_SHORT_* sizes.
+pub const short_d = 5120;
+pub const short_group = 64;
+pub const short_rank = 256;
+pub const short_row = 5280;
+pub const short_room = 4096;
+pub const ShortList = extern struct { base: i32 = 0, extra: i32 = 0, pad0: i32 = 0, pad1: i32 = 0, rows: [short_room]i32 = @splat(0) };
+pub const ShortCopyArgs = extern struct { g: u64, ids: u64, w: u64, group: i32, rows: i32, half: i32, pad0: i32 = 0 };
+pub const ShortXArgs = extern struct { x: u64, q: u64, qs: u64, n_rows: i32, pad0: i32 = 0 };
+pub const ShortHeadArgs = extern struct { list: u64, w: u64, x: u64, xs: u64, out: u64, o_row: i64 };
+pub const ShortRaceArgs = extern struct { lg: u64, tok: u64, keys: u64, head: u64, emb: u64, list: u64, ids: u64, pv: u64, pi: u64, pr: u64, l_row: i64, t_stride: i64, n_rows: i32, n_part: i32, step: i32, pad0: i32 = 0 };
+pub const short_block = 256; // the copy's, the heads' and the race's threads a workgroup, and the race's entries
+pub const short_x_block = 96;
+pub const short_head_tokens = 32; // entries a workgroup of a head
+
 /// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
 pub const RoutePartsArgs = extern struct {
     s: u64,
@@ -221,6 +236,11 @@ pub const Aux = struct {
     markov_race_part: ?gpu.Function = null, // the same step over a row's tiles (TF_DS_MARKOV_RACE_PARTS), then
     markov_race_finish: ?gpu.Function = null, // the tiles' reduce
     draft_conf: ?gpu.Function = null, // the drafter's confidence product, hipBLAS's bits (TF_DS_DRAFT_CONF)
+    short_copy: ?gpu.Function = null, // the drafter's head and Markov step on a list of tokens (TF_DS_DRAFT_VOCAB)
+    short_x: ?gpu.Function = null,
+    short_head5: ?gpu.Function = null,
+    short_head10: ?gpu.Function = null,
+    short_race_part: ?gpu.Function = null,
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.

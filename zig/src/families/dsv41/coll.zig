@@ -460,6 +460,8 @@ pub const Identity = struct {
     plan: []const u8,
     /// draft.marginMode as this rank runs it; not in `plan`, the disk cache's namespace: kept states do not read it
     draft_margin: bool = false,
+    /// the hash of the drafter's list of tokens (short_vocab.Order), 0 without one. Outside `plan` for the same reason.
+    draft_vocab: u64 = 0,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are

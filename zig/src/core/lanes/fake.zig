@@ -58,6 +58,7 @@ pub const Fake = struct {
     cycle_noise: bool = false, // a sampled stream leaves the cycle at some positions, by its key; its head drafts on along it
     chance: ?*const fn (ctx: *anyopaque, s: *Stream, out: []f64) void = null, // the head's chances, a test's own
     chance_ctx: ?*anyopaque = null,
+    head_list: ?*const fn (token: u32) bool = null, // the head drafts these tokens only (null: any)
     capture_rounds: bool = false, // every round captures a graph
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
 
@@ -272,6 +273,9 @@ pub const Fake = struct {
                 var t = x.targetNext(guess.items, if (x.cycle_noise) null else r.stream.sampling, at);
                 const wrong = if (x.wrong_every > 0) at % x.wrong_every == 0 else (at *% 2654435761 + j) % 5 == 0;
                 if (wrong) t = (t + 1) % vocab; // a wrong guess now and then
+                if (x.head_list) |has| while (!has(t)) {
+                    t = (t + 1) % vocab;
+                };
                 try l.held.append(x.gpa, t);
                 try guess.append(x.gpa, t);
             }
