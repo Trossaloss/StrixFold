@@ -14,7 +14,6 @@ const prompt = @import("prompt.zig");
 const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
-const capture = @import("capture.zig");
 const card_api = @import("card/api.zig");
 const card_state = @import("card/state.zig");
 const card_rounds = @import("card/forward.zig");
@@ -296,7 +295,6 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
-    cap: ?capture.Capture = null, // TF_DS_CAPTURE_DIR (a test setting, both ranks): some rounds' buffers written to files
     card_set: ?card_rounds.Settings = null, // TF_DS_CARD: decode rounds on rank 0's card (both ranks; null: off)
     card: ?*card_rounds.Join = null,
     caches: prompt.Caches,
@@ -557,7 +555,6 @@ pub const Model = struct {
         };
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
-        m.cap = try capture.Capture.open(gpa, io);
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
         m.window_l = null;
         m.window_g = null;
@@ -991,7 +988,6 @@ pub const Model = struct {
         if (m.window_g) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
-        if (m.cap) |*c| c.deinit();
         if (m.pgraphs) |*g| g.deinit();
         if (m.timer) |t| {
             t.deinit();
@@ -2128,9 +2124,7 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        // a captured round is an eager one, its buffers read between the steps (null: none, and nothing changes)
-        const probe = if (m.cap) |*c| c.begin(e, &m.rd, &m.caches, m.rings, rows) else null;
-        if (m.card) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, probe, if (probe != null) null else if (m.graphs) |*g| g else null);
+        if (m.card) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         errdefer if (m.card) |x| x.drain(m);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
@@ -2193,7 +2187,6 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
-        if (probe != null) m.cap.?.finish();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
         if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
         if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);

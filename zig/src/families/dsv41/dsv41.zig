@@ -45,7 +45,6 @@ pub const prompt2d = @import("prompt2d.zig");
 pub const ring2d = @import("ring2d.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
-pub const capture = @import("capture.zig");
 pub const card = @import("card/api.zig");
 pub const card_cache = @import("card/cache.zig");
 /// The card itself over CUDA (its `open` is Options.open_card), in a build that has its kernels.
@@ -114,7 +113,6 @@ test {
     refAll(ring2d);
     refAll(text);
     refAll(round);
-    refAll(capture);
     refAll(card);
     refAll(card_cache);
     refAll(card_cuda);

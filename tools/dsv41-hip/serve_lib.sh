@@ -12,8 +12,7 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
-  unset CAPTURE_DIR CAPTURE   # test keys (below): only the config sets them, never the shell that starts the rank
-  # the same
+  # only the config sets them, never the shell that starts the rank
   unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
@@ -137,17 +136,6 @@ serve_load() {
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS DRAFT_MARGIN DONE_TIMES; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
-  # CAPTURE_DIR, CAPTURE=PASS:ROUNDS:ROWS:MINPOS: test keys that serve.conf does not carry (absent: nothing exported).
-  # TF_DS_CAPTURE_DIR and TF_DS_CAPTURE on both ranks: a few verify rounds' buffers written there (capture.zig). Refused on
-  # the production port, without ROUND_LOGITS_SHA=1, and outside ~/tfp/perf (mounted into the engine's container).
-  CAPTURE_DIR=${CAPTURE_DIR:-} CAPTURE=${CAPTURE:-}
-  if [ -n "$CAPTURE_DIR$CAPTURE" ]; then
-    eval "CAPTURE_DIR=\"$CAPTURE_DIR\""
-    [[ $SERVE_PORT =~ ^[1-9][0-9]{3,4}$ ]] && [ "$SERVE_PORT" != 8731 ] || die "CAPTURE_DIR is a test setting: refused on port $SERVE_PORT"
-    [[ $CAPTURE =~ ^[1-9][0-9]*:[1-9][0-9]*:[1-8]:[0-9]+$ ]] || die "CAPTURE must be PASS:ROUNDS:ROWS:MINPOS, not '$CAPTURE'"
-    [ "${ROUND_LOGITS_SHA:-}" = 1 ] || die "CAPTURE needs ROUND_LOGITS_SHA=1 (the full logits, and the digests that show the capture changed nothing)"
-    [[ $CAPTURE_DIR == "$HOME"/tfp/perf/?* && $CAPTURE_DIR != *..* ]] || die "CAPTURE_DIR must be below ~/tfp/perf, not '$CAPTURE_DIR'"
-  fi
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   # the states inside replies go where the prompt states go
@@ -275,7 +263,7 @@ serve_card_load() {
   for v in HEAD_ARGMAX INDEX_TILE_SELECT ROUND_INDEX_ROWS INDEX_SPLIT_KEYS ROUND_ENGRAM_ROWS DENSE_FUSE; do
     [ "${!v}" != check ] || die "CARD=1 cannot run $v=check (it checks the iGPUs' rounds): set $v to another value, or CARD=0"
   done
-  for v in CAPTURE_DIR ROUND_LOGITS_SHA WINDOW_LOGITS; do
+  for v in ROUND_LOGITS_SHA WINDOW_LOGITS; do
     case ${!v:-} in ""|0) ;; *) die "CARD=1 cannot run $v (it reads the iGPUs' rounds): empty $v, or CARD=0";; esac
   done
   # libcuda and the joined weight file, on rank 0's box
@@ -542,10 +530,6 @@ serve_env() {
   [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
-  if [ -n "$CAPTURE_DIR" ]; then
-    [ -d "$CAPTURE_DIR" ] && [ -z "$(ls -A "$CAPTURE_DIR")" ] || die "rank $RANK: CAPTURE_DIR $CAPTURE_DIR must be there and empty"
-    SERVE_ENV+=(TF_DS_CAPTURE_DIR="$CAPTURE_DIR" TF_DS_CAPTURE="$CAPTURE")
-  fi
   # the decode rounds on rank 0's card, both ranks alike (the handshake's plan says card=1); nothing at all when off
   if [ "$CARD" = 1 ]; then
     SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")

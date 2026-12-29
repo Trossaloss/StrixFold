@@ -116,7 +116,6 @@ const Rig = struct {
         m.split_keys = .off;
         m.round_engram = .off;
         m.prof = false;
-        m.cap = null;
         m.graphs = null;
         m.eh = null;
         m.dr = null;
@@ -744,7 +743,6 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     var m: Model = undefined;
     m.head_argmax = .on;
     inline for (.{ "tile_select", "round_index", "split_keys", "round_engram", "dense_fuse" }) |n| @field(m, n) = .off;
-    m.cap = null;
     m.window_dir = null;
     m.card_set = .{ .port = 1, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = "/l", .weights = "/w", .check = false };
     const good: model.Options = .{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = @splat(0), .port = 1, .engram_dir = "/e", .round_rows = 16, .streams = 16, .open_card = noCard, .open_link = noLink };

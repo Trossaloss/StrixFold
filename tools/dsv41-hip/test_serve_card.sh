@@ -108,8 +108,6 @@ done
 check "INDEX_SPLIT_KEYS=check refused" 1 ".*CARD=1 cannot run INDEX_SPLIT_KEYS=check.*" "" 0 CARD=1 INDEX_SPLIT_KEYS=check ROUND_INDEX_ROWS=1
 check "ROUND_LOGITS_SHA refused" 1 ".*CARD=1 cannot run ROUND_LOGITS_SHA.*" "" 0 CARD=1 ROUND_LOGITS_SHA=1
 check "WINDOW_LOGITS refused" 1 ".*CARD=1 cannot run WINDOW_LOGITS.*" "" 0 CARD=1 WINDOW_LOGITS=/x
-mkdir -p "$HOME/tfp/perf/cap"
-check "the capture refused" 1 ".*CARD=1 cannot run CAPTURE_DIR.*" "" 1 CARD=1 SERVE_PORT=18731 ROUND_LOGITS_SHA=1 "CAPTURE_DIR='\$HOME/tfp/perf/cap'" CAPTURE=2:4:3:16384
 check "REPLAY_FLOOR=0 refused on rank 0" 1 ".*CARD=1 needs REPLAY_FLOOR=1, not 0.*" "" 0 CARD=1 REPLAY_FLOOR=0
 check "REPLAY_FLOOR=0 refused on rank 1" 1 ".*CARD=1 needs REPLAY_FLOOR=1, not 0.*" "" 1 CARD=1 REPLAY_FLOOR=0
 check "REPLAY_FLOOR=0 as before with CARD=0" 0 "ENV TF_DS_REPLAY_FLOOR=0" "" 0 REPLAY_FLOOR=0

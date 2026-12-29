@@ -61,9 +61,6 @@ pub fn bucketFor(n: usize, cap: usize) usize {
 /// route_pick / route_wts: its picks (int32) and weights (fp32), [R, slots] with the shared expert last)
 pub const Point = enum { engram_proj, engram_gather, attn_in, attn_out, attn_gather, moe_in, moe_out, route_in, route_pick, route_wts, moe_gather, head_cols, head_gather, logits, taps };
 
-/// Where Probe.streams sees the streams: after an Engram layer's gate, a sublayer's mix, the last layer's post.
-pub const StreamsAt = enum { gate, attn, ffn, last };
-
 /// A checker of a round's buffers between its steps (synchronized first by the checker): false stops the round.
 pub const Probe = struct {
     ctx: *anyopaque,
@@ -75,8 +72,6 @@ pub const Probe = struct {
     /// A layer harness's dump of a buffer no checked point holds (tf-dsv41-layer --dump): `name`, the engine's shape and
     /// dtype (an index layer's selection).
     put: ?*const fn (ctx: *anyopaque, name: []const u8, layer: usize, dev: u64, shape: []const i64, dtype: []const u8) anyerror!void = null,
-    /// The streams h (bf16 [R, hc, D]) and the pre-mix beside them (fp32 [R, hc]) once a step has made them (capture.zig).
-    streams: ?*const fn (ctx: *anyopaque, what: StreamsAt, layer: usize, h: u64, pre: u64) anyerror!void = null,
 
     fn check(pb: ?Probe, what: Point, layer: usize, dev: u64) !void {
         const p = pb orelse return;
@@ -87,12 +82,6 @@ pub const Probe = struct {
         const p = pb orelse return;
         const f = p.put orelse return;
         try f(p.ctx, name, layer, dev, shape, dtype);
-    }
-
-    fn seen(pb: ?Probe, what: StreamsAt, layer: usize, h: u64, pre: u64) !void {
-        const p = pb orelse return;
-        const f = p.streams orelse return;
-        try f(p.ctx, what, layer, h, pre);
     }
 
     fn reanchor(pb: ?Probe, layer: usize, h: u64, pre: u64) !bool {
@@ -835,7 +824,7 @@ pub const Round = struct {
     }
 
     /// Where an Engram layer's own rows are uploaded: this rank's block of engramByRows' gather, or engramWhole's e_in.
-    pub fn engramIn(rd: *const Round, e: *const Engine, li: usize, k: usize) !u64 {
+    fn engramIn(rd: *const Round, e: *const Engine, li: usize, k: usize) !u64 {
         if (!engramRowsOn(e, li, rd.r)) return rd.e_in;
         if (k != e.w.layers[li].engram_wkv.?.k) return error.EngramShape;
         return rd.ekg + e.comm.rank * rd.r * k * 2;
@@ -1708,12 +1697,10 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
-            try Probe.seen(probe, .gate, l, h, pre);
         }
         // the attention mixes, the pending post fused in (pre_mix)
         h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
         try rd.mark(e, .mix_attn);
-        try Probe.seen(probe, .attn, l, h, rd.pre_a);
         if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
             try tri_basic.tap(t, h, rd.taps + ntap * d * 2, c.dspark_taps.slice().len * d, R, d);
@@ -1736,7 +1723,6 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         }
         h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
-        try Probe.seen(probe, .ffn, l, h, pre_f);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);
         try rd.mark(e, .moe);
@@ -1771,7 +1757,6 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
-    try Probe.seen(probe, .last, w.layers.len, h, pre);
     // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
     const hn: usize = w.head.n;

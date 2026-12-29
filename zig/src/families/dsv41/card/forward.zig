@@ -270,7 +270,6 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
         .{ m.split_keys == .check, "TF_DS_INDEX_SPLIT_KEYS=check" },
         .{ m.round_engram == .check, "TF_DS_ROUND_ENGRAM_ROWS=check" },
         .{ m.dense_fuse == .check, "TF_DS_DENSE_FUSE=check" },
-        .{ m.cap != null, "TF_DS_CAPTURE_DIR" },
         .{ m.window_dir != null, "TF_DS_WINDOW_LOGITS" },
         .{ o.phase_timer, "a profile by phase" },
     };
