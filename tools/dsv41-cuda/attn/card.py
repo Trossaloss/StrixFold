@@ -143,7 +143,7 @@ class Card:
     def run(s, name, grid, **kw):
         if name not in s.f:
             s.f[name] = s.m.fn("tf_ds_card_" + name)
-        a = ARGS["attn" if name == "attn_part" else name]()
+        a = ARGS["attn" if name.startswith("attn_") else name]()
         for k, v in kw.items():
             setattr(a, k, v.p if isinstance(v, Buf) else v)
         launch(s.f[name], (grid.x, grid.y, grid.z), grid.threads, [a])

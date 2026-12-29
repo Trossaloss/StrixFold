@@ -5,291 +5,307 @@
 
 using namespace tf_attn;
 
-// The sparse attention's split partials. A block (row r, 32 heads, split) takes the key chunks split, split + splits, ...
-// of 16 keys: chunks 0 .. 7 the window (positions pos - 127 .. pos), then the picks 16 at a time. Per chunk: S = Q K^T on
-// the tensor cores (each of four warps a quarter of the 512 values, two groups of 16 heads), an online softmax a head,
-// P (bf16) V with V = K. It is aux_attn.hip's plan (and _sparse_attn_part's arithmetic) with every chunk's global loads
-// issued before the loop and the keys transposed by ldmatrix.
-// Partials (scratch, for tf_ds_card_attn_merge): pm, pl [rows * heads][splits]; po [rows * heads / 16][splits][64] rows of
-// 32 lanes x 4 floats: see the store at the end.
-#define TF_MAX_CHUNKS 5
-extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_part(tf_ds_card_attn_args a) {
-    constexpr int CH = 16, WC = 8;
-    __shared__ __align__(16) uint32_t kc[2][CH][256];  // two chunks of keys, bf16 pairs
-    __shared__ __align__(16) float sp[4][32][CH];
-    __shared__ __align__(16) uint32_t pc[32][CH / 2];
-    __shared__ float m_s[32], l_s[32], al_s[32];
-    __shared__ int ok_s[2][CH];
+// ---- the sparse attention --------------------------------------------------------------------------------------------------
+// Two launches (not aux_attn.hip's 8 splits of partial rows and their merge). The first scores 32 keys a block and leaves
+// the block's own softmax: P = bf16(exp(s - m)), m and l = sum exp(s - m) (90 KB a row, against 1 MB of partial rows). The
+// second weighs the key blocks by exp(m_b - max m) and sums P V over all of them for 128 finished output values. The key
+// blocks are the "splits" of the arithmetic, fixed at 32 keys, so no launch shape can change a bit.
+constexpr int WIN = 128, KB = 32, MAXB = 20;  // window keys, keys a block, blocks at most (128 + 512 keys)
 
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, r = blockIdx.x, split = blockIdx.z, splits = gridDim.z;
-    const int hg = w >> 2, quarter = w & 3;           // heads 16 hg .., values 128 quarter ..
-    const int g = lane >> 2, q = lane & 3;            // mma fragment coordinates
-    const int mr = lane & 7, mm = lane >> 3;          // ldmatrix: row and matrix
-    const int key = tid >> 4, col = tid & 15;         // staging: a key and a sixteenth of its bytes
-    const int n_idx = (a.flags & 2) ? a.n_idx : 0;
-    const int chunks = WC + (n_idx + CH - 1) / CH;
-    const bool based = a.flags & 16;
-    const int64_t p = gp<const int64_t>(a.pos)[r];
-
-    // every global load of the block, before anything waits
-    const uint4* qg = gp<const uint4>(a.q) + ((int64_t)r * a.heads + blockIdx.y * 32) * 64;  // 1 KB a head
-    uint4 qv[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) qv[i] = qg[i * 256 + tid];
-    uint4 win[4];
-    bool win_ok = false;
-    if (split < WC) {
-        const int64_t wp = p - (WC * CH - 1) + split * CH + key;
-        win_ok = wp >= 0;
-        if (win_ok) {
-            const int64_t row = wp % a.ring_size + (based ? gp<const int64_t>(a.rbase)[r] : 0);
-            const uint4* src = gp<const uint4>(a.wsrc) + row * 64 + col;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) win[i] = src[16 * i];
-        }
-    }
-    // the split's pick chunks: first pick chunk c0, then every `splits`
-    const int c0 = split < WC ? split + ((WC - split + splits - 1) / splits) * splits : split;
-    uint4 code[TF_MAX_CHUNKS];
-    uint32_t scl[TF_MAX_CHUNKS];  // scale bytes: low half | high half << 8 | valid << 16
-    {
-        const int64_t cb = based && n_idx ? gp<const int64_t>(a.cbase)[r] : 0;
-        const int64_t* ix = gp<const int64_t>(a.idx) + (int64_t)r * a.n_idx;
-        int64_t row[TF_MAX_CHUNKS];
-#pragma unroll
-        for (int i = 0; i < TF_MAX_CHUNKS; ++i) {
-            const int t = (c0 + i * splits - WC) * CH + key;
-            row[i] = t < n_idx ? ix[t] : -1;
-        }
-#pragma unroll
-        for (int i = 0; i < TF_MAX_CHUNKS; ++i) {
-            scl[i] = 0;
-            code[i] = make_uint4(0, 0, 0, 0);
-            if (row[i] >= 0) {
-                const int64_t at = row[i] + cb;
-                code[i] = gp<const uint4>(a.comp)[at * 16 + col];
-                const uint8_t* s = gp<const uint8_t>(a.csc) + at * 32 + col;
-                scl[i] = (uint32_t)s[0] | ((uint32_t)s[16] << 8) | 0x10000u;
-            }
-        }
-    }
-
-    // the heads' queries through shared memory into A fragments: each warp its 16 heads x 128 values
-    uint32_t qf[8][4];
-    {
-        uint4* dst = reinterpret_cast<uint4*>(kc);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) dst[i * 256 + tid] = qv[i];
-        if (tid < 32) {
-            m_s[tid] = -1e30f;
-            l_s[tid] = 0.f;
-        }
-        __syncthreads();
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(kc) + (hg * 16 + mr + 8 * (mm & 1)) * 256 + quarter * 64 + 4 * (mm >> 1);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) ldm(qf[k], src + 8 * k);
-        __syncthreads();
-    }
-    float acc[16][4];
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) acc[j][i] = 0.f;
-
-    auto stage_win = [&](int buf) {
-        uint4* dst = reinterpret_cast<uint4*>(kc[buf][key]) + col;
-        if (col == 0) ok_s[buf][key] = win_ok;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) dst[16 * i] = win_ok ? win[i] : make_uint4(0, 0, 0, 0);
-    };
-    auto stage_picks = [&](int buf, uint4 c, uint32_t s) {
-        uint4* dst = reinterpret_cast<uint4*>(kc[buf][key]) + 2 * col;
-        if (col == 0) ok_s[buf][key] = s >> 16;
-        const half2 slo = as_half2(e4m3_f16(s & 0xFF) * 0x10001u), shi = as_half2(e4m3_f16((s >> 8) & 0xFF) * 0x10001u);
-        const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
-        uint32_t lo[8], hi[8];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            fp4_pairs(cw[i], slo, shi, lo[2 * i], hi[2 * i]);
-            fp4_pairs(cw[i] >> 16, slo, shi, lo[2 * i + 1], hi[2 * i + 1]);
-        }
-        dst[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
-        dst[1] = make_uint4(lo[4], lo[5], lo[6], lo[7]);
-        dst[32] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
-        dst[33] = make_uint4(hi[4], hi[5], hi[6], hi[7]);
-    };
-
-    auto next_picks = [&](int buf) {  // the first pick chunk not staged yet (shifted registers: no indexed array)
-        stage_picks(buf, code[0], scl[0]);
-#pragma unroll
-        for (int i = 0; i + 1 < TF_MAX_CHUNKS; ++i) {
-            code[i] = code[i + 1];
-            scl[i] = scl[i + 1];
-        }
-    };
-    int it = 0;
-    if (split < WC) stage_win(0);
-    else next_picks(0);
-    __syncthreads();
-    // (window chunks come first, and at splits >= 8 a block has one at most)
-    for (int c = split; c < chunks; c += splits, ++it) {
-        const int buf = it & 1;
-        {  // S = Q K^T, a quarter of the values a warp
-            float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-            const uint32_t* kp = &kc[buf][mr + 8 * (mm >> 1)][quarter * 64 + 4 * (mm & 1)];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint32_t b[4];
-                ldm(b, kp + 8 * k);
-                mma(s[0], qf[k], b);
-                mma(s[1], qf[k], b + 2);
-            }
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                *reinterpret_cast<float2*>(&sp[quarter][hg * 16 + g][8 * n + 2 * q]) = make_float2(s[n][0], s[n][1]);
-                *reinterpret_cast<float2*>(&sp[quarter][hg * 16 + g + 8][8 * n + 2 * q]) = make_float2(s[n][2], s[n][3]);
-            }
-        }
-        __syncthreads();
-        {  // the online softmax: eight lanes a head
-            const int h = tid >> 3, e = tid & 7;
-            float2 v = make_float2(0.f, 0.f);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float2 t = *reinterpret_cast<const float2*>(&sp[k][h][2 * e]);
-                v.x = __fadd_rn(v.x, t.x);
-                v.y = __fadd_rn(v.y, t.y);
-            }
-            const float ninf = -__int_as_float(0x7f800000);
-            v.x = ok_s[buf][2 * e] ? __fmul_rn(v.x, a.scale) : ninf;
-            v.y = ok_s[buf][2 * e + 1] ? __fmul_rn(v.y, a.scale) : ninf;
-            const float m_old = m_s[h];
-            float m = fmaxf(m_old, fmaxf(v.x, v.y));
-#pragma unroll
-            for (int x = 1; x < 8; x <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x));
-            const float p0 = expf(__fsub_rn(v.x, m)), p1 = expf(__fsub_rn(v.y, m));
-            float sum = __fadd_rn(p0, p1);
-#pragma unroll
-            for (int x = 1; x < 8; x <<= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, x));
-            pc[h][e] = pack_bf16(p0, p1);
-            if (e == 0) {
-                const float al = expf(__fsub_rn(m_old, m));
-                l_s[h] = __fmaf_rn(l_s[h], al, sum);
-                m_s[h] = m;
-                al_s[h] = al;
-            }
-            // the next chunk into the other buffer (this one's keys are the values below)
-            if (c + splits < chunks) next_picks(buf ^ 1);
-        }
-        __syncthreads();
-        {  // acc = acc alpha + P V, a quarter of the values a warp
-            uint32_t pf[4];
-            ldm(pf, &pc[hg * 16 + mr + 8 * (mm & 1)][4 * (mm >> 1)]);
-            if (it > 0) {
-                const float a0 = al_s[hg * 16 + g], a1 = al_s[hg * 16 + g + 8];
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    acc[j][0] = __fmul_rn(acc[j][0], a0);
-                    acc[j][1] = __fmul_rn(acc[j][1], a0);
-                    acc[j][2] = __fmul_rn(acc[j][2], a1);
-                    acc[j][3] = __fmul_rn(acc[j][3], a1);
-                }
-            }
-            const uint32_t* vp = &kc[buf][mr + 8 * (mm & 1)][quarter * 64 + 4 * (mm >> 1)];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                uint32_t b[4];
-                ldm_t(b, vp + 8 * j);
-                mma(acc[2 * j], pf, b);
-                mma(acc[2 * j + 1], pf, b + 2);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid < 32) {
-        const int64_t at = ((int64_t)r * a.heads + blockIdx.y * 32 + tid) * splits + split;
-        gp<float>(a.pm)[at] = m_s[tid];
-        gp<float>(a.pl)[at] = l_s[tid];
-    }
-    // row 2 (8 quarter + j) + hi of the 16 heads' split: lane 4 g + q holds head g + 8 hi, values 16 (8 quarter + j) +
-    // 2 q + {0, 1, 8, 9}
-    float4* po = gp<float4>(a.po) + ((((int64_t)r * a.heads / 16 + blockIdx.y * 2 + hg) * splits + split) * 64 + quarter * 16) * 32 + lane;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        po[(2 * j) * 32] = make_float4(acc[2 * j][0], acc[2 * j][1], acc[2 * j + 1][0], acc[2 * j + 1][1]);
-        po[(2 * j + 1) * 32] = make_float4(acc[2 * j][2], acc[2 * j][3], acc[2 * j + 1][2], acc[2 * j + 1][3]);
-    }
+// The scratch: P bf16 [rows * heads][640], then (m, l) fp32 [rows * heads][20][2]
+TF_FN float2* scratch_ml(const tf_ds_card_attn_args& a, int64_t head_row) {
+    return gp<float2>(a.scores + (uint64_t)a.rows * a.heads * 1280) + head_row * MAXB;
 }
 
-// The partials of (row, head) merged with the sink into the head's bf16 row; with flags 1 the inverse RoPE of its last 64
-// values and wo_a's input rotation (_sparse_attn_merge_rot2's steps). A warp a 128 values.
-extern "C" __global__ __launch_bounds__(128) void tf_ds_card_attn_merge(tf_ds_card_attn_merge_args a) {
-    const int tid = threadIdx.x, lane = tid & 31, r = blockIdx.x, h = blockIdx.y, S = a.splits;
-    const int jj = tid >> 2, q = tid & 3;  // values 16 jj + 2 q + {0, 1, 8, 9}
-    const int v0 = 16 * jj + 2 * q;
-    const int64_t hh = (int64_t)r * a.heads + h;
-    const float* pm = gp<const float>(a.pm) + hh * S;
-    const float* pl = gp<const float>(a.pl) + hh * S;
-    const float4* po = gp<const float4>(a.po) + (((int64_t)r * a.heads / 16 + h / 16) * S * 64 + 2 * jj + ((h >> 3) & 1)) * 32 + 4 * (h & 7) + q;
-    float4 v[TF_DS_CARD_ATTN_MAX_SPLITS];
-    float ms[TF_DS_CARD_ATTN_MAX_SPLITS], ls[TF_DS_CARD_ATTN_MAX_SPLITS];
-    const bool rot = a.flags & 1;
-    const int64_t p = rot ? gp<const int64_t>(a.pos)[r] : 0;
+// Row slot of a window key: position p - back, back < ring_size
+TF_FN int64_t ring_row(int64_t p, int back, int ring_size) {
+    const int s = (int)((uint32_t)p % (uint32_t)ring_size) - back;  // (positions are below 2^31: 32-bit division)
+    return s < 0 ? s + ring_size : s;
+}
+
+// (row r, 32 heads, 32 keys): S = Q K^T scale on the tensor cores, -inf where there is no key, then P, m, l. Each of the four
+// warps of 16 heads takes a quarter of the 512 values; the quarters are added in order.
+extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_card_attn_args a) {
+    // Rows are 16 bytes longer than their 512 bf16 values, so that the eight rows an ldmatrix reads together lie in
+    // different banks.
+    constexpr int KW = 260;
+    __shared__ __align__(16) uint32_t kc[KB][KW];
+    __shared__ int ok_s[KB];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, r = blockIdx.x, kb = blockIdx.z;
+    const int hg = w >> 2, quarter = w & 3;    // heads 16 hg .., values 128 quarter ..
+    const int g = lane >> 2, q = lane & 3;     // mma fragment coordinates
+    const int mr = lane & 7, mm = lane >> 3;   // ldmatrix: row and matrix
+    const int key = tid >> 4, col = tid & 15;  // staging: keys key, key + 16 and a sixteenth of their bytes
+    const bool picks = kb >= WIN / KB;
+
+    const uint4* qg = gp<const uint4>(a.q) + ((int64_t)r * a.heads + blockIdx.y * 32) * 64;
+    uint4 qv[8], win[2][4], code[2];
+    uint32_t scl[2];
+    bool ok[2];
 #pragma unroll
-    for (int s = 0; s < TF_DS_CARD_ATTN_MAX_SPLITS; ++s)
-        if (s < S) {
-            v[s] = po[(int64_t)s * 64 * 32];
-            ms[s] = pm[s];
-            ls[s] = pl[s];
+    for (int i = 0; i < 8; ++i) qv[i] = qg[i * 256 + tid];
+    if (!picks) {
+        const int64_t p = gp<const int64_t>(a.pos)[r], base = a.rbase ? gp<const int64_t>(a.rbase)[r] : 0;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int back = WIN - 1 - (kb * KB + 16 * u + key);
+            ok[u] = p >= back;
+            const uint4* src = gp<const uint4>(a.ring) + (ok[u] ? ring_row(p, back, a.ring_size) + base : 0) * 64 + col;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) win[u][i] = ok[u] ? src[16 * i] : make_uint4(0, 0, 0, 0);
         }
-    const float sink = gp<const float>(a.sink)[h];
-    uint32_t su[2];
-    float cs = 1.f, sn = 0.f, cs1 = 1.f, sn1 = 0.f;
-    const bool roped = rot && v0 >= 448;
-    if (rot) {
-        const uint32_t* sp = gp<const uint32_t>(a.suh) + (int64_t)h * 256 + v0 / 2;
-        su[0] = sp[0];
-        su[1] = sp[4];
-        if (roped) {
-            const float* c = gp<const float>(a.cos) + p * 32 + (v0 - 448) / 2;
-            const float* s = gp<const float>(a.sin) + p * 32 + (v0 - 448) / 2;
-            cs = c[0];
-            cs1 = c[4];
-            sn = -s[0];
-            sn1 = -s[4];
+    } else {
+        const int64_t base = a.cbase ? gp<const int64_t>(a.cbase)[r] : 0;
+        const int64_t* ix = gp<const int64_t>(a.idx) + (int64_t)r * a.n_idx;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int t = kb * KB - WIN + 16 * u + key;
+            const int64_t i = t < a.n_idx ? ix[t] : -1;
+            ok[u] = i >= 0;
+            code[u] = make_uint4(0, 0, 0, 0);
+            scl[u] = 0;
+            if (ok[u]) {
+                code[u] = gp<const uint4>(a.codes)[(i + base) * 16 + col];
+                const uint8_t* s = gp<const uint8_t>(a.scales) + (i + base) * 32 + col;
+                scl[u] = (uint32_t)s[0] | ((uint32_t)s[16] << 8);
+            }
         }
     }
-    float m = -1e30f, l = 0.f, y[4] = {0.f, 0.f, 0.f, 0.f};
+    // the queries through shared memory into A fragments
+    uint32_t qf[8][4];
 #pragma unroll
-    for (int s = 0; s < TF_DS_CARD_ATTN_MAX_SPLITS; ++s)
-        if (s < S) m = fmaxf(m, ms[s]);
+    for (int i = 0; i < 8; ++i) reinterpret_cast<uint4*>(kc[i * 4 + (tid >> 6)])[tid & 63] = qv[i];
+    __syncthreads();
+    {
+        const uint32_t* src = &kc[hg * 16 + mr + 8 * (mm & 1)][quarter * 64 + 4 * (mm >> 1)];
 #pragma unroll
-    for (int s = 0; s < TF_DS_CARD_ATTN_MAX_SPLITS; ++s)
-        if (s < S) {
-            const float al = expf(__fsub_rn(ms[s], m));
-            l = __fmaf_rn(ls[s], al, l);
-            y[0] = __fmaf_rn(v[s].x, al, y[0]);
-            y[1] = __fmaf_rn(v[s].y, al, y[1]);
-            y[2] = __fmaf_rn(v[s].z, al, y[2]);
-            y[3] = __fmaf_rn(v[s].w, al, y[3]);
+        for (int k = 0; k < 8; ++k) ldm(qf[k], src + 8 * k);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        uint4* dst = reinterpret_cast<uint4*>(kc[16 * u + key]);
+        if (col == 0) ok_s[16 * u + key] = ok[u];
+        if (!picks) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[col + 16 * i] = win[u][i];
+        } else {
+            const half2 slo = as_half2(e4m3_f16(scl[u] & 0xFF) * 0x10001u), shi = as_half2(e4m3_f16(scl[u] >> 8) * 0x10001u);
+            const uint32_t cw[4] = {code[u].x, code[u].y, code[u].z, code[u].w};
+            uint32_t lo[8], hi[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                fp4_pairs(cw[i], slo, shi, lo[2 * i], hi[2 * i]);
+                fp4_pairs(cw[i] >> 16, slo, shi, lo[2 * i + 1], hi[2 * i + 1]);
+            }
+            dst[2 * col] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+            dst[2 * col + 1] = make_uint4(lo[4], lo[5], lo[6], lo[7]);
+            dst[2 * col + 32] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            dst[2 * col + 33] = make_uint4(hi[4], hi[5], hi[6], hi[7]);
         }
-    l = __fadd_rn(l, expf(__fsub_rn(sink, m)));
+    }
+    __syncthreads();
+    float s[4][4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) y[j] = bf16_rn(__fdiv_rn(y[j], l));
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[n][i] = 0.f;
+    {
+        const uint32_t* kp = &kc[mr + 8 * (mm >> 1)][quarter * 64 + 4 * (mm & 1)];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t b[4], d[4];
+            ldm(b, kp + 8 * k);
+            ldm(d, kp + 16 * KW + 8 * k);
+            mma(s[0], qf[k], b);
+            mma(s[1], qf[k], b + 2);
+            mma(s[2], qf[k], d);
+            mma(s[3], qf[k], d + 2);
+        }
+    }
+    __syncthreads();
+    float2* sp = reinterpret_cast<float2*>(kc);  // [4 quarters][32 heads][16 key pairs], over the keys
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        sp[(quarter * 32 + hg * 16 + g) * 16 + 4 * n + q] = make_float2(s[n][0], s[n][1]);
+        sp[(quarter * 32 + hg * 16 + g + 8) * 16 + 4 * n + q] = make_float2(s[n][2], s[n][3]);
+    }
+    __syncthreads();
+    const int h = tid >> 3, e = 2 * (tid & 7);
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float4 t = *reinterpret_cast<const float4*>(&sp[(k * 32 + h) * 16 + e]);
+        v[0] = __fadd_rn(v[0], t.x);
+        v[1] = __fadd_rn(v[1], t.y);
+        v[2] = __fadd_rn(v[2], t.z);
+        v[3] = __fadd_rn(v[3], t.w);
+    }
+    float m = -1e30f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ok_s[2 * e + i] ? __fmul_rn(v[i], a.scale) : -__int_as_float(0x7f800000);
+        m = fmaxf(m, v[i]);
+    }
+#pragma unroll
+    for (int x = 1; x < 8; x <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = expf(__fsub_rn(v[i], m));
+    float l = __fadd_rn(__fadd_rn(v[0], v[1]), __fadd_rn(v[2], v[3]));
+#pragma unroll
+    for (int x = 1; x < 8; x <<= 1) l = __fadd_rn(l, __shfl_xor_sync(0xffffffffu, l, x));
+    const int64_t hr = (int64_t)r * a.heads + blockIdx.y * 32 + h;
+    gp<uint2>(a.scores)[hr * 160 + kb * (KB / 4) + (tid & 7)] = make_uint2(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]));
+    if ((tid & 7) == 0) scratch_ml(a, hr)[kb] = make_float2(m, l);
+}
+
+// (row r, 16 heads, 128 of the 512 values): m = max m_b, o = bf16(sum_b exp(m_b - m) P_b V_b / (sum_b exp(m_b - m) l_b +
+// exp(sink - m))), then the inverse RoPE and wo_a's input rotation of the 128 values. The keys pass through two buffers of
+// 32; a warp accumulates 16 values of the 16 heads.
+extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_card_attn_args a) {
+    constexpr int PW = 324, VW = 68;                  // row widths in pairs (16 bytes of skew, as above)
+    constexpr int AHEAD = 4;                          // blocks whose codes are on their way
+    __shared__ __align__(16) uint32_t pc[16][PW];     // P, bf16 pairs
+    __shared__ __align__(16) uint32_t vc[2][KB][VW];  // two blocks of keys' 128 values
+    __shared__ float al_s[16][MAXB], l_s[16];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, r = blockIdx.x, part = blockIdx.z;
+    const int g = lane >> 2, q = lane & 3, mr = lane & 7, mm = lane >> 3;
+    const int h = tid >> 4, hl = tid & 15;   // P, m, l: a head and a sixteenth of its keys
+    const int key = tid >> 3, c8 = tid & 7;  // staging: a key and an eighth of its 128 values
+    const int64_t h0 = (int64_t)r * a.heads + blockIdx.y * 16;
+    const int blocks = WIN / KB + (a.n_idx + KB - 1) / KB, nib = part & 2 ? 4 : 0;
+
+    uint4 win[4][2];
+    int32_t row[MAXB];  // the picks' ids (below 2^31)
+    uint4 pv[MAXB / 4];
+    uint4 code[MAXB];   // 16 code bytes: the values are their low (parts 0, 1) or high nibbles
+    uint32_t scl[MAXB];
+    {
+        const int64_t p = gp<const int64_t>(a.pos)[r], base = a.rbase ? gp<const int64_t>(a.rbase)[r] : 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int back = WIN - 1 - key - b * KB;
+            const bool ok = p >= back;
+            const uint4* src = gp<const uint4>(a.ring) + (ok ? ring_row(p, back, a.ring_size) + base : 0) * 64 + part * 16 + c8;
+            win[b][0] = ok ? src[0] : make_uint4(0, 0, 0, 0);
+            win[b][1] = ok ? src[8] : make_uint4(0, 0, 0, 0);
+        }
+    }
+#pragma unroll
+    for (int b = 4; b < MAXB; ++b) {
+        const int t = (b - 4) * KB + key;
+        row[b] = t < a.n_idx ? (int32_t)gp<const int64_t>(a.idx)[(int64_t)r * a.n_idx + t] : -1;
+    }
+#pragma unroll
+    for (int i = 0; i < MAXB / 4; ++i) pv[i] = i * 4 < blocks ? gp<const uint4>(a.scores)[(h0 + h) * 80 + 16 * i + hl] : make_uint4(0, 0, 0, 0);
+    const float2* ml = scratch_ml(a, h0 + h);
+    const float2 none = make_float2(-1e30f, 0.f), ml0 = hl < blocks ? ml[hl] : none, ml1 = hl + 16 < blocks ? ml[hl + 16] : none;
+    const float sink = gp<const float>(a.sink)[blockIdx.y * 16 + h];
+    const int64_t cb = a.cbase && a.n_idx ? gp<const int64_t>(a.cbase)[r] : 0;
+    auto fetch = [&](int b) {
+        code[b] = make_uint4(0, 0, 0, 0);
+        scl[b] = 0;
+        if (row[b] >= 0) {
+            code[b] = gp<const uint4>(a.codes)[(row[b] + cb) * 16 + (part & 1) * 8 + c8];
+            scl[b] = gp<const uint8_t>(a.scales)[(row[b] + cb) * 32 + part * 8 + c8];
+        }
+    };
+    auto stage = [&](int b) {
+        uint32_t* dst = vc[b & 1][key];
+        if (b < 4) {
+            reinterpret_cast<uint4*>(dst)[c8] = win[b & 3][0];
+            reinterpret_cast<uint4*>(dst)[c8 + 8] = win[b & 3][1];
+            return;
+        }
+        const Fp4Table tab(scl[b]);
+        const uint32_t cw[4] = {code[b].x, code[b].y, code[b].z, code[b].w};
+        uint32_t o[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) tab.four(cw[i] >> nib, o[2 * i], o[2 * i + 1]);
+        reinterpret_cast<uint4*>(dst)[2 * c8] = make_uint4(o[0], o[1], o[2], o[3]);
+        reinterpret_cast<uint4*>(dst)[2 * c8 + 1] = make_uint4(o[4], o[5], o[6], o[7]);
+    };
+#pragma unroll
+    for (int b = 4; b < 4 + AHEAD; ++b) fetch(b);
+#pragma unroll
+    for (int i = 0; i < MAXB / 4; ++i) reinterpret_cast<uint4*>(pc[h])[16 * i + hl] = pv[i];
+    {
+        float m = fmaxf(ml0.x, ml1.x);
+#pragma unroll
+        for (int x = 1; x < 16; x <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x));
+        const float a0 = expf(__fsub_rn(ml0.x, m)), a1 = expf(__fsub_rn(ml1.x, m));
+        float l = __fmaf_rn(ml0.y, a0, __fmul_rn(ml1.y, a1));
+#pragma unroll
+        for (int x = 1; x < 16; x <<= 1) l = __fadd_rn(l, __shfl_xor_sync(0xffffffffu, l, x));
+        al_s[h][hl] = a0;
+        if (hl < MAXB - 16) al_s[h][hl + 16] = a1;
+        if (hl == 0) l_s[h] = __fadd_rn(l, expf(__fsub_rn(sink, m)));
+    }
+    stage(0);
+    __syncthreads();
+    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+    for (int b = 0; b < MAXB; ++b) {
+        if (b < blocks) {
+            const bool more = b + 1 < MAXB && b + 1 < blocks;
+            // warps w and w + 4 share a tensor core: one unpacks the next keys first while the other multiplies
+            if (more && (w & 4)) stage(b + 1);
+            float t[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint32_t pf[4], v[4];
+                ldm(pf, &pc[mr + 8 * (mm & 1)][b * 16 + k * 8 + 4 * (mm >> 1)]);
+                ldm_t(v, &vc[b & 1][16 * k + mr + 8 * (mm & 1)][w * 8 + 4 * (mm >> 1)]);
+                mma(t[0], pf, v);
+                mma(t[1], pf, v + 2);
+            }
+            if (more && !(w & 4)) stage(b + 1);
+            const float a0 = al_s[g][b], a1 = al_s[g + 8][b];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                acc[j][0] = __fmaf_rn(t[j][0], a0, acc[j][0]);
+                acc[j][1] = __fmaf_rn(t[j][1], a0, acc[j][1]);
+                acc[j][2] = __fmaf_rn(t[j][2], a1, acc[j][2]);
+                acc[j][3] = __fmaf_rn(t[j][3], a1, acc[j][3]);
+            }
+            if (b + 1 + AHEAD < MAXB && b + 1 >= 4) fetch(b + 1 + AHEAD);
+            __syncthreads();
+        }
+    }
+    // the rows through shared memory: from 16 values of 16 heads a warp to 128 values of two heads
+    uint32_t* ex = &vc[0][0][0];
+    const float l0 = l_s[g], l1 = l_s[g + 8];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        ex[g * 64 + w * 8 + 4 * j + q] = pack_bf16(__fdiv_rn(acc[j][0], l0), __fdiv_rn(acc[j][1], l0));
+        ex[(g + 8) * 64 + w * 8 + 4 * j + q] = pack_bf16(__fdiv_rn(acc[j][2], l1), __fdiv_rn(acc[j][3], l1));
+    }
+    __syncthreads();
+    const bool rot = a.flags & 1, roped = rot && part == 3 && lane >= 16;
+    const int64_t at = (int64_t)(part * 32 + lane);
+    float2 cs = make_float2(1.f, 1.f), sn = make_float2(0.f, 0.f);
     if (roped) {
-        rope_pair(y[0], y[1], cs, sn);
-        rope_pair(y[2], y[3], cs1, sn1);
+        const int64_t t = gp<const int64_t>(a.pos)[r] * 16 + lane - 16;
+        cs = gp<const float2>(a.cos)[t];
+        sn = gp<const float2>(a.sin)[t];
     }
-    uint32_t* out = gp<uint32_t>(a.out) + hh * 256 + v0 / 2;
-    out[0] = pack_bf16(y[0], y[1]);
-    out[4] = pack_bf16(y[2], y[3]);
-    if (!rot) return;
-    const float s4[4] = {lo_f16(su[0]), hi_f16(su[0]), lo_f16(su[1]), hi_f16(su[1])};
-    rot128_split(y, s4, lane);
-    uint32_t* xh = gp<uint32_t>(a.xh) + (((int64_t)(h / a.gh) * a.rows + r) * a.gh + h % a.gh) * 256 + v0 / 2;
-    xh[0] = pack_f16(y[0], y[1]);
-    xh[4] = pack_f16(y[2], y[3]);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int hh = w + 8 * i, head = blockIdx.y * 16 + hh;
+        const uint2 u = reinterpret_cast<const uint2*>(ex)[hh * 32 + lane];
+        float y[4] = {lo_bf16(u.x), hi_bf16(u.x), lo_bf16(u.y), hi_bf16(u.y)};
+        if (roped) {
+            rope_pair(y[0], y[1], cs.x, -sn.x);
+            rope_pair(y[2], y[3], cs.y, -sn.y);
+        }
+        gp<uint2>(a.out)[(h0 + hh) * 128 + at] = make_uint2(pack_bf16(y[0], y[1]), pack_bf16(y[2], y[3]));
+        if (rot) {
+            const uint2 z = gp<const uint2>(a.suh)[(int64_t)head * 128 + at];
+            const float su[4] = {lo_f16(z.x), hi_f16(z.x), lo_f16(z.y), hi_f16(z.y)};
+            rot128(y, su, lane);
+            gp<uint2>(a.xh)[(((int64_t)(head / a.gh) * a.rows + r) * a.gh + head % a.gh) * 128 + at] = make_uint2(pack_f16(y[0], y[1]), pack_f16(y[2], y[3]));
+        }
+    }
 }
 
 // Four consecutive bf16 / fp16 values

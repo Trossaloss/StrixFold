@@ -192,23 +192,19 @@ class Attn:
         a = {"q": s.q[:, :heads], "pos": s.pos, "rbase": s.rbase, "cbase": s.cbase, "idx": getattr(s, "idx", None)}[name]
         return Buf.of(a[order])
 
-    def run(s, k, rows, order=None, splits=None, rot=False, heads=H):
-        """(out, xh) of a launch of `rows` rows (the prepared rows `order`)."""
+    def run(s, k, rows, order=None, rot=False, heads=H, grid=None):
+        """(out, xh) of a launch pair of `rows` rows (the prepared rows `order`)."""
         order = np.arange(rows) if order is None else np.asarray(order)
         b = dict(s.b)
         for n in ("q", "pos", "rbase", "cbase") + (("idx",) if s.picks else ()):
             b[n] = s.buf(n, order, heads)
-        g = SHAPE["attn_part_grid"](rows, heads, s.picks)
-        if splits:
-            g.z = splits
-        S = g.z
-        pm, pl = (Buf(SHAPE["attn_pm_bytes"](rows, heads, S)) for _ in range(2))
-        po, out, xh = Buf(SHAPE["attn_po_bytes"](rows, heads, S)), Buf(rows * heads * HD * 2), Buf(rows * heads * HD * 2)
-        kw = dict(comp=b["comp"], csc=b["csc"], idx=b["idx"], cbase=b["cbase"], n_idx=s.picks) if s.picks else {}
-        k.run("attn_part", g, q=b["q"], wsrc=b["wsrc"], pos=b["pos"], pm=pm, pl=pl, po=po, rbase=b["rbase"], ring_size=s.ring_size,
-              rows=rows, heads=heads, win=128, splits=S, flags=17 | (6 if s.picks else 0), scale=SCALE, **kw)
-        k.run("attn_merge", SHAPE["attn_merge_grid"](rows, heads), pm=pm, pl=pl, po=po, sink=b["sink"], out=out, cos=b["cos"], sin=b["sin"],
-              pos=b["pos"], suh=b["suh"], xh=xh, rows=rows, heads=heads, splits=S, gh=8, flags=int(rot))
+        scratch, out, xh = Buf(SHAPE["attn_scratch"](rows, heads)), Buf(rows * heads * HD * 2), Buf(rows * heads * HD * 2)
+        kw = dict(codes=b["comp"], scales=b["csc"], idx=b["idx"], cbase=b["cbase"]) if s.picks else {}
+        kw |= dict(cos=b["cos"], sin=b["sin"], suh=b["suh"], xh=xh, flags=1) if rot else {}
+        kw |= dict(q=b["q"], ring=b["wsrc"], pos=b["pos"], rbase=b["rbase"], sink=b["sink"], scores=scratch, out=out, rows=rows, heads=heads,
+                   ring_size=s.ring_size, n_idx=s.picks, gh=8, scale=SCALE)
+        k.run("attn_score", SHAPE["attn_score_grid"](rows, heads, s.picks), **kw)
+        k.run("attn_value", SHAPE["attn_value_grid"](rows, heads), **kw)
         return out.np((rows, heads, HD), np.uint16), xh.np((heads // 8, rows, 8, HD), np.uint16) if rot else None
 
     def triton(s, t, rows):
@@ -261,7 +257,7 @@ def t_attn(k, arch):
         c, s = (rows_of(f, d.pos, d.theta)[:, None, :] for f in (np.cos, np.sin))
         ex[..., -64:] = R.rope_pairs(ex[..., -64:], c, s, True)
         ok, m = grade(val(full), ex, bound=np.abs(ex) * 0 + 2.0 ** -21 * np.abs(val(plain)).max(-1, keepdims=True))
-        rec(f"{tag} merge's RoPE", ok and np.array_equal(full[..., :-64], plain[..., :-64]), **m)
+        rec(f"{tag} inverse RoPE", ok and np.array_equal(full[..., :-64], plain[..., :-64]), **m)
         w, bd = rot_exact(val(full) * d.suh.reshape(H, HD))
         w, bd = (z.reshape(N, 8, 8, HD).transpose(1, 0, 2, 3) for z in (w, bd))
         ok, m = grade(xfull.view(np.float16).astype(np.float64), w, bd, u=ulp_f16, rnd=R.f16)
@@ -279,8 +275,6 @@ def t_attn(k, arch):
             rec(f"{tag} 20 repeats", all(np.array_equal(d.run(k, 4, rot=True)[1], xfull[:, :4]) for _ in range(20)))
             half, _ = d.run(k, 3, rot=True, heads=32)
             rec(f"{tag} heads=32 is the first half of 64", np.array_equal(half, full[:3, :32]))
-            e8, _ = d.run(k, N, splits=8)
-            print(f"       {tag}: against 8 splits (aux_attn.hip's partition) {dist(plain, e8)}; 8 splits vs float64 {attn_ok(d, e8, N)[1]}")
             if tri:
                 o, x = d.triton(tri, N)
                 back = val(o)[..., :-64]
@@ -289,10 +283,10 @@ def t_attn(k, arch):
 
 
 BROKEN = {
-    "oldest window key dropped": [("win_ok = wp >= 0;", "win_ok = wp >= 0 && !(split == 0 && key == 0);")],
-    "alpha not applied": [("            if (it > 0) {", "            if (it > 99) {")],
-    "pool row in 16 bits of thousands": [("const int64_t at = row[i] + cb;", "const int64_t at = (row[i] + cb) & 0xFFFFF;")],
-    "last pick chunk skipped": [("(n_idx + CH - 1) / CH;", "(n_idx + CH - 1) / CH - 1;")],
+    "oldest window key dropped": [("ok[u] = p >= back;", "ok[u] = p >= back && back != 127;")],
+    "last pick block without values": [("if (b < blocks) {", "if (b < blocks - 1) {")],
+    "pool row in 20 bits": [("(row[b] + cb) * 16 + (part & 1) * 8 + c8]", "((row[b] + cb) & 0xFFFFF) * 16 + (part & 1) * 8 + c8]")],
+    "the other nibbles' scale": [("(row[b] + cb) * 32 + part * 8 + c8]", "(row[b] + cb) * 32 + (part ^ 2) * 8 + c8]")],
 }
 
 

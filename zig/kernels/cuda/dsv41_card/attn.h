@@ -10,7 +10,7 @@
  *   a kv source layer:  tf_ds_card_kv_store on the compressor's projections -> lat and the compressed pool
  *                       idx_wk (dense) on lat, then tf_ds_card_kv_store on its output -> the index key pool
  *   an index layer:     tf_ds_card_rope_qd on idx_wq_b's output; the index
- *   tf_ds_card_attn_part, tf_ds_card_attn_merge  -> o (roped back) and wo_a's rotated input rows
+ *   tf_ds_card_attn_score, tf_ds_card_attn_value  -> o (roped back) and wo_a's rotated input rows
  *   wo_a, wo_b                          (dense) */
 #ifndef TF_DS_CARD_ATTN_H
 #define TF_DS_CARD_ATTN_H
@@ -24,28 +24,25 @@
 
 typedef struct { uint32_t x, y, z, threads; } tf_ds_card_grid; /* grid, and block (threads, 1, 1) */
 
-/* tf_ds_card_attn_part: the sparse attention's split partials. Field for field tf_ds_aux_attn_args (hip/dsv41/abi.h):
- * q bf16 [rows, heads, 512]; wsrc bf16 [ring rows, 512], slot = position % ring_size + rbase[r]; comp FP4 codes u8
- * [N, 256] and csc E4M3 scales u8 [N, 32]; idx int64 [rows, n_idx] (-1: none), pool row = idx + cbase[r]; pos int64
- * [rows]; pm, pl, po scratch, 16-byte aligned (tf_ds_card_attn_scratch); sink, out, wlo, win unread. flags: 1 ring (must be
- * set), 2 compressed keys, 4 packed (must accompany 2), 16 per-row bases (else rbase, cbase unread). n_idx <= 512.
- * scale = 512^-0.5 as fp32. heads a multiple of 32. splits = tf_ds_card_attn_splits(flags & 2 ? n_idx : 0). */
+/* tf_ds_card_attn_score, then tf_ds_card_attn_value (both take this struct, the same values): the sparse attention and its
+ * output rotation. The first launch scores the keys (128 window rows, then the picks) and leaves their softmax by blocks of
+ * 32 keys in the scratch `scores`; the second sums the values, merges the sink and stores the finished rows.
+ *   q      bf16 [rows, heads, 512], heads a multiple of 32
+ *   ring   bf16 [ring rows, 512]: position p of row r's stream at p % ring_size + rbase[r] (ring_size 128 or more)
+ *   codes, scales  the compressed pool: FP4 u8 [N, 256], E4M3 u8 [N, 32]; idx int64 [rows, n_idx], n_idx <= 512, -1: none;
+ *          pool row = idx + cbase[r]. n_idx = 0: a layer without compressed keys (codes, scales, idx, cbase unread)
+ *   pos, rbase, cbase  int64 [rows] (rbase, cbase 0: no offset); sink fp32 [heads]; scale = 512^-0.5 as fp32
+ *   scores scratch, tf_ds_card_attn_scratch bytes, 16-byte aligned
+ *   out    bf16 [rows, heads, 512]
+ * flags 1: the inverse RoPE of the last 64 values (cos, sin fp32 [positions, 32], at pos[r]) in out, and wo_a's input
+ * rotation of that row in xh, fp16: slice g = h / gh at xh + g * rows * gh * 512, its row r at r * gh * 512; suh fp16
+ * [heads * 512], the slices' suh concatenated (gh = wo_a's K / 512 = 8). flags 0: cos, sin, suh, xh unread. */
 typedef struct {
-    uint64_t q, wsrc, wlo, comp, csc, idx, pos, pm, pl, po, sink, out, rbase, cbase;
-    int32_t ring_size, n_idx, rows, heads;
-    int32_t win, splits, flags, pad0;
+    uint64_t q, ring, codes, scales, idx, pos, rbase, cbase, sink, scores, out, cos, sin, suh, xh;
+    int32_t rows, heads, ring_size, n_idx, gh, flags;
     float scale;
-    int32_t pad1;
+    int32_t pad0;
 } tf_ds_card_attn_args;
-
-/* tf_ds_card_attn_merge: o bf16 [rows, heads, 512] = the partials of the same launch merged with the sink (fp32 [heads]).
- * flags 1: then the inverse RoPE of the last 64 values (cos, sin fp32 [positions, 32], pos int64 [rows]) into out, and
- * wo_a's input rotation of that row into xh, fp16: slice g = h / gh at xh + g * rows * gh * 512, its row r at
- * r * gh * 512; suh fp16 [heads * 512], the slices' suh concatenated (gh = wo_a's K / 512 = 8). */
-typedef struct {
-    uint64_t pm, pl, po, sink, out, cos, sin, pos, suh, xh;
-    int32_t rows, heads, splits, gh, flags, pad0;
-} tf_ds_card_attn_merge_args;
 
 /* tf_ds_card_q_kv_norm: q's RMSNorm of x bf16 [rows, 1280] (stride xs) with w bf16 [1280] into out bf16 [rows, 1280]
  * (0: not stored) and, from its rows, wq_b's rotated input h0 fp16 [rows, 1280] with suh s0 fp16 [1280], and idx_wq_b's
@@ -87,27 +84,16 @@ typedef struct {
     int32_t rows, h, hd, rd, flags, pad0;
 } tf_ds_card_rope_heads_args;
 
-#define TF_DS_CARD_ATTN_MAX_SPLITS 10
-/* The key splits: a function of the pick count alone, never of the rows (a row's bits depend on it). */
-TF_DS_CARD_FN int32_t tf_ds_card_attn_splits(int32_t n_idx) {
-    const int32_t chunks = 8 + (n_idx + 15) / 16;
-    return chunks < 10 ? chunks : 10;
-}
-TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_attn_part_grid(int32_t rows, int32_t heads, int32_t n_idx) {
-    tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads / 32, (uint32_t)tf_ds_card_attn_splits(n_idx), 256};
+TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_attn_score_grid(int32_t rows, int32_t heads, int32_t n_idx) {
+    tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads / 32, 4 + ((uint32_t)n_idx + 31) / 32, 256};
     return g;
 }
-TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_attn_merge_grid(int32_t rows, int32_t heads) {
-    tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads, 1, 128};
+TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_attn_value_grid(int32_t rows, int32_t heads) {
+    tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads / 16, 4, 256};
     return g;
 }
-/* Bytes of pm and of pl; of po. Size for n_idx = 512. */
-TF_DS_CARD_FN uint64_t tf_ds_card_attn_pm_bytes(int32_t rows, int32_t heads, int32_t splits) {
-    return (uint64_t)rows * heads * splits * 4;
-}
-TF_DS_CARD_FN uint64_t tf_ds_card_attn_po_bytes(int32_t rows, int32_t heads, int32_t splits) {
-    return (uint64_t)rows * heads * splits * 2048;
-}
+/* Bytes of the scratch `scores`, enough for any n_idx. */
+TF_DS_CARD_FN uint64_t tf_ds_card_attn_scratch(int32_t rows, int32_t heads) { return (uint64_t)rows * heads * 1440; }
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_q_kv_norm_grid(int32_t rows) {
     tf_ds_card_grid g = {(uint32_t)rows, 2, 1, 320};
     return g;
@@ -127,7 +113,6 @@ TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_rope_heads_grid(int32_t rows, int32_t h
 
 #ifdef __cplusplus
 static_assert(sizeof(tf_ds_card_attn_args) == 152, "tf_ds_card_attn_args");
-static_assert(sizeof(tf_ds_card_attn_merge_args) == 104, "tf_ds_card_attn_merge_args");
 static_assert(sizeof(tf_ds_card_q_kv_norm_args) == 136, "tf_ds_card_q_kv_norm_args");
 static_assert(sizeof(tf_ds_card_kv_store_args) == 128, "tf_ds_card_kv_store_args");
 static_assert(sizeof(tf_ds_card_rope_qd_args) == 48, "tf_ds_card_rope_qd_args");

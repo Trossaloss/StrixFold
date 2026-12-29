@@ -88,6 +88,27 @@ TF_FN void fp4_pairs(uint32_t w16, half2 slo, half2 shi, uint32_t& lo, uint32_t&
     lo = prmt(__float_as_uint(fa.x), __float_as_uint(fa.y), 0x7632u);
     hi = prmt(__float_as_uint(fb.x), __float_as_uint(fb.y), 0x7632u);
 }
+// The eight bf16 products of one E4M3 scale with 0 .5 1 1.5 2 3 4 6 (exact), their low and high bytes apart, so that a prmt
+// looks up four codes at once
+struct Fp4Table {
+    uint32_t lo0, lo1, hi0, hi1;
+    TF_FN explicit Fp4Table(uint32_t scale) {
+        const float s = lo_f16(e4m3_f16(scale));
+        const uint32_t one = __float_as_uint(s) >> 16, k = one | (__float_as_uint(__fmul_rn(s, 1.5f)) & 0xFFFF0000u);  // 1, 1.5
+        const uint32_t p01 = (one - 0x80u) << 16, p45 = k + 0x00800080u, p67 = k + 0x01000100u;                        // 0, .5; 2, 3; 4, 6
+        lo0 = prmt(p01, k, 0x6420u);
+        lo1 = prmt(p45, p67, 0x6420u);
+        hi0 = prmt(p01, k, 0x7531u);
+        hi1 = prmt(p45, p67, 0x7531u);
+    }
+    // x: four codes in the low nibbles of its bytes
+    TF_FN void four(uint32_t x, uint32_t& a, uint32_t& b) const {
+        const uint32_t m = x & 0x07070707u, c = prmt(m | (m >> 4), 0u, 0x4420u);  // nibbles c0 c1 c2 c3
+        const uint32_t l = prmt(lo0, lo1, c), h = prmt(hi0, hi1, c) | ((x << 4) & 0x80808080u);
+        a = prmt(l, h, 0x5140u);
+        b = prmt(l, h, 0x7362u);
+    }
+};
 
 // ---- tensor cores -------------------------------------------------------------------------------------------------------
 // c[16 x 8] += a[16 x 16] b[16 x 8]; fragments as PTX mma.m16n8k16 (lane = 4 g + q): a: (g, 2q), (g+8, 2q), (g, 2q+8),
@@ -135,23 +156,6 @@ TF_FN void rot128(float (&v)[4], const float (&s)[4], int lane) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], HAD);
 }
-// The same operations in the same order with elements 16 (lane >> 2) + 2 (lane & 3) + {0, 1, 8, 9} (the merge's layout)
-TF_FN void rot128_split(float (&v)[4], const float (&s)[4], int lane) {
-    const float p1 = __fmul_rn(v[1], s[1]), p3 = __fmul_rn(v[3], s[3]);
-    const float a = __fmaf_rn(v[0], s[0], p1), b = __fmaf_rn(v[0], s[0], -p1);
-    const float c = __fmaf_rn(v[2], s[2], p3), d = __fmaf_rn(v[2], s[2], -p3);
-    v[0] = a; v[1] = b; v[2] = c; v[3] = d;
-    bfly_lane(v, lane, 1);
-    bfly_lane(v, lane, 2);
-    bfly(v[0], v[2]);
-    bfly(v[1], v[3]);
-    bfly_lane(v, lane, 4);
-    bfly_lane(v, lane, 8);
-    bfly_lane(v, lane, 16);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], HAD);
-}
-
 // (re, im) = (e, o) rotated by (c, s), each rounded to bf16: re = fma(e, c, -(o s)); im = fma(e, s, o c), or for the
 // inverse fma(o, c, e s) with s negated (aux_rope.hip's contractions). The merge's inverse uses the first form of im
 // (_sparse_attn_merge_rot2's).
