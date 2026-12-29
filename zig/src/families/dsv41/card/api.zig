@@ -128,7 +128,8 @@ pub const Link = struct {
 pub const LinkOptions = struct {
     rank: u32, // 0 listens, 1 connects (link.zig's Link.listen and connect)
     ip: [4]u8, // rank 0's address on the cable
-    port: u16,
+    port: u16, // and the ones after it: a socket per direction and cable
+    identity: []const u8 = "", // plan text and kit hash: equal on both ranks, or the link does not open
     open_s: u32 = 60, // how long either waits for the other
     progress_ns: u64, // TF_COLL_PROGRESS_MS: a message begun must move
     send_cpu: ?u16 = null, // the threads' cores (null: not pinned)
