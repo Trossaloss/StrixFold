@@ -1,5 +1,6 @@
-// Stand-ins for card kernels that do not exist yet, and the chain's own glue. NOT production kernels: they come from gate 1
-// (W/out/egpu-20261225/gate1: dense.cuh, chain.cu) and exist so that every step of the chain can run.
+// Stand-ins and the chain's own glue. NOT production kernels: they come from gate 1 (W/out/egpu-20261225/gate1: dense.cuh, chain.cu)
+// and exist so that every step of the chain can run. chain_poll and chain_publish serve chain.py's single layers alone: whole rounds
+// (rounds.cpp) have the real ones, zig/kernels/cuda/dsv41_card/link.cu.
 #include "dense.cuh"
 #define G extern "C" __global__ void
 // the exact dense port for 1..4 rows, every width the card needs (mangled names: chain.py finds them by their arguments)
@@ -43,6 +44,18 @@ G chain_publish(volatile uint32_t* flag, uint32_t val, const uint4* x, uint4* hx
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { *flag = val; __threadfence_system(); }
+}
+// holds its stream for ns (rounds.cpp's random delays)
+G chain_delay(uint64_t ns) {
+    uint64_t t0, t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
+    do asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); while (t - t0 < ns);
+}
+// a 64-bit sum of n words and their places, on the card: out += sum of (word + 1) * odd(place)
+G chain_sum(const uint32_t* p, uint64_t n, unsigned long long* out) {
+    unsigned long long t = 0;
+    for (uint64_t i = blockIdx.x * 256ull + threadIdx.x; i < n; i += gridDim.x * 256ull) t += (p[i] + 1ull) * (i * 0x9E3779B97F4A7C15ull | 1ull);
+    atomicAdd(out, t);
 }
 // int64 keys back to fp32 scores (layer 20's pool); positions at or past vis: -inf (iscore leaves dead tiles unwritten)
 G chain_scores(const long long* key, float* out, const long long* vis, int n) {
