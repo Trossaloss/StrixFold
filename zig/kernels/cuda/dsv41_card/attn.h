@@ -87,11 +87,11 @@ typedef struct {
     int32_t rows, h, hd, rd, flags, pad0;
 } tf_ds_card_rope_heads_args;
 
-#define TF_DS_CARD_ATTN_MAX_SPLITS 20
+#define TF_DS_CARD_ATTN_MAX_SPLITS 10
 /* The key splits: a function of the pick count alone, never of the rows (a row's bits depend on it). */
 TF_DS_CARD_FN int32_t tf_ds_card_attn_splits(int32_t n_idx) {
-    const int32_t blocks = 4 + (n_idx + 31) / 32;
-    return blocks < 10 ? blocks : 10;
+    const int32_t chunks = 8 + (n_idx + 15) / 16;
+    return chunks < 10 ? chunks : 10;
 }
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_attn_part_grid(int32_t rows, int32_t heads, int32_t n_idx) {
     tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads / 32, (uint32_t)tf_ds_card_attn_splits(n_idx), 256};
