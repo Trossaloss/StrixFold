@@ -19,7 +19,7 @@
 #define TF_DS_CARD_INDEX_N_MAX 2097152 /* keys a row at most */
 #define TF_DS_CARD_INDEX_RB 8        /* rows a block at most */
 
-/* tf_ds_card_index_score_t4 / _t2 and tf_ds_card_index_cand (the same struct). nt = ceil(n / 64); the row strides are whole
+/* tf_ds_card_index_score_t4 / _t2 (blocks of 256 / 128 threads) and tf_ds_card_index_cand (the same struct). nt = ceil(n / 64); the row strides are whole
  * tiles: score and cand slots ld = 64 nt, bmax 8 nt, tmax nt rounded up to 4; score, tmax and bmax are 16-byte aligned.
  *   q     bf16 [rows, 32, 128]: fp4_qd's output (E2M1 values times a power of two per 32 elements); 16-byte aligned
  *   k,ks  FP4 codes u8 [pool, 64] (byte j: element j low, j + 64 high), E8M0 scales u8 [pool, 4]
@@ -53,11 +53,14 @@ static_assert(sizeof(tf_ds_card_index_args) == 104 && sizeof(tf_ds_card_index_se
 #endif
 
 /* Launch geometry. sms = the card's SM count (68 on a 3080, 128 on a 4090); any grid x >= 1 gives the same bits.
- *   score_t4 (4 keys a thread), block 256: grid (min(sms, ceil(n / 1024)), ceil(rows / rb), 1); for n >= 32768
- *   score_t2 (2 keys a thread), block 128: grid (min(2 * sms, ceil(n / 256)), ceil(rows / rb), 1); for n < 32768
- *   cand     (2 keys a thread), block 128: grid (64, rows, 1); rb = 1
+ *   score_t2  block 128: grid (min(2 * sms, ceil(n / 256)), ceil(rows / rb), 1), rb 1..4: the one to use, with
+ *             rb = 1 for n <= 16384, 2 for n <= 65536, else 4 (the fastest measured)
+ *   score_t4  block 256: grid (min(sms, ceil(n / 512)), ceil(rows / rb), 1), rb 1..8: the same bits, faster only from 8 rows
+ *   cand      block 128: grid (64, rows, 1); rb is not read
  *   select, block 1024: grid (pool ? 2 * rows : rows, 1, 1)
  *   iota_vis(const int64_t* vis, int64_t* out, int nb), block 256: grid (ceil(nb / 256), rows, 1)
  *   bf16_scale(const float* in, bf16* out, uint64_t count, float s), block 256: grid (ceil(count / 256), 1, 1)
- * rb: rows a block scores, 1..8 (t2: 1..4) (rows of one stream share the key loads: put them next to each other). */
+ *   index_wts(const bf16* x, int64_t xs, const fp16* w, bf16* out, float scale), block 256: grid (rows, 4, 1): the head weights
+ *             w[r, h] = x[r, 5120] . w[h, 5120], to bf16, times scale, to bf16; x and w 16-byte aligned, xs a multiple of 8
+ * rb: rows a block scores (rows of one stream share the key loads: put them next to each other). */
 #endif

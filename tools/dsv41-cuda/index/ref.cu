@@ -1,5 +1,6 @@
 // Test only: the index scores by other arithmetic than index.cu's. A block a (row, 256 keys), a thread a key.
 //   out64  the fp64 value of sum_h relu(q_h . k) w_h
+//   bound  the fp32 error bound t_index.py of the HIP kernels grants it (score_ref)
 //   hip    [2]: gfx1151's _index_score (aux_index_dec.hip Order A): WMMA chains of v_dot2 (gate1/rocjitsu gfx11_dot2.h's finite
 //          arithmetic), the head tree, fma side mask 0 and `sides`
 //   inexact: heads whose WMMA chain differs from the exact dot
@@ -26,7 +27,7 @@ __device__ float dot2(float a0, float b0, float a1, float b1, float s) {
     const double r = (double)t * exp2((double)grid);
     return flush((float)(neg ? -r : r));
 }
-struct RefArgs { uint64_t q, k, ks, w, vis, base, cblk, out64, hip, inexact; int rows, n, sides, pad; };
+struct RefArgs { uint64_t q, k, ks, w, vis, base, cblk, out64, bound, hip, inexact; int rows, n, sides, pad; };
 extern "C" __global__ void ref_scores(RefArgs a) {
     const int r = blockIdx.y;
     const int64_t j = (int64_t)blockIdx.x * 256 + threadIdx.x;
@@ -45,23 +46,28 @@ extern "C" __global__ void ref_scores(RefArgs a) {
         k[i] = (n & 8 ? -mag[n & 7] : mag[n & 7]) * __int_as_float((int)((const uint8_t*)a.ks)[kt * 4 + i / 32] << 23);
     }
     const uint16_t *q = (const uint16_t*)a.q + (int64_t)r * 4096, *w = (const uint16_t*)a.w + (int64_t)r * 32;
-    double sum = 0;
+    double sum = 0, bnd = 0, terms = 0;
     float d[32], wf[32];
     int bad = 0;
     for (int h = 0; h < 32; ++h) {
-        double e = 0;
+        double e = 0, mag2 = 0;
         float s = 0;
         for (int i = 0; i < 128; i += 2) {
             const float q0 = __uint_as_float((uint32_t)q[h * 128 + i] << 16), q1 = __uint_as_float((uint32_t)q[h * 128 + i + 1] << 16);
             e += (double)q0 * k[i] + (double)q1 * k[i + 1];
+            mag2 += fabs((double)q0 * k[i]) + fabs((double)q1 * k[i + 1]);
             s = dot2(k[i], q0, k[i + 1], q1, s);
         }
         wf[h] = __uint_as_float((uint32_t)w[h] << 16);
         bad += e != (double)s;
         d[h] = fmaxf(s, 0.f);
         sum += fmax(e, 0.) * wf[h];
+        bnd += fabs((double)wf[h]) * mag2;
+        terms += fmax(e, 0.) * fabs((double)wf[h]);
     }
     *o64 = sum;
+    const double u = exp2(-24.);
+    ((double*)a.bound)[(int64_t)r * a.n + j] = 128 * u / (1 - 128 * u) * bnd + 34 * u / (1 - 34 * u) * terms;
     if (bad) atomicAdd((unsigned*)a.inexact, (unsigned)bad);
     for (int v = 0; v < 2; ++v) {
         const bool hi = v && (a.sides >> ((j & 15) >> 1) & 1);

@@ -1,4 +1,8 @@
-"""index.cu against fp64 scores, gfx1151's arithmetic (ref.cu) and numpy's selection. t_index.py [scores|rows|select|far|all] [fatbin]"""
+"""index.cu against fp64 scores, gfx1151's arithmetic (ref.cu) and numpy's selection. t_index.py [scores|rows|select|far|sets|wts|all] [fatbin]
+Build into $INDEX_BUILD first: nvcc -O3 -std=c++17 --fmad=false --ftz=false -gencode arch=compute_86,code=sm_86
+-gencode arch=compute_89,code=sm_89 -fatbin index.cu -o index.fatbin, and ref.cu (sm_89 alone is enough) as ref.fatbin."""
+import contextlib
+import io
 import sys
 import time
 
@@ -7,6 +11,7 @@ import numpy as np
 from common import *
 
 bad = 0
+STAT = []
 
 
 def check(ok, what):
@@ -19,30 +24,29 @@ def check(ok, what):
 
 def ref_scores(r, cand=False, sides=0x55):
     n = 16384 if cand else r.n
-    o, h, x = Buf(r.rows * n * 8), Buf(r.rows * n * 8), Buf.of(np.zeros(4, np.uint32))
+    o, m, h, x = Buf(r.rows * n * 8), Buf(r.rows * n * 8), Buf(r.rows * n * 8), Buf.of(np.zeros(4, np.uint32))
     b = r.b
     cu.launch(REF, (cdiv(n, 256), r.rows, 1), 256, [RefArgs(b["q"].p, r.d.k.p, r.d.ks.p, b["w"].p, b["vis"].p, b["base"].p, b["pool"].p if cand else 0,
-                                                            o.p, h.p, x.p, r.rows, n, sides, 0)])
-    return o.down((r.rows, n), np.float64), h.down((r.rows, n, 2), np.float32), int(x.down(1, np.uint32)[0])
+                                                            o.p, m.p, h.p, x.p, r.rows, n, sides, 0)])
+    return o.down((r.rows, n), np.float64), m.down((r.rows, n), np.float64), h.down((r.rows, n, 2), np.float32), int(x.down(1, np.uint32)[0])
 
 
 def grade(r, what, cand=False):
     """The scores against fp64 and gfx1151, the ids (and pool) against numpy's from the same scores, ids against gfx1151's."""
     s, ids = r.got(cand)
-    e, h, inexact = ref_scores(r, cand)
+    e, bnd, h, inexact = ref_scores(r, cand)
     slots = e.shape[1]
     live = np.isfinite(e)
-    w = np.abs((r.b["w"].down((r.rows, 32), np.uint16).astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
-    worst = worst_h = same = keys = diff_ids = diff_sides = 0
+    worst = worst_h = over = over_h = same = keys = diff_ids = diff_sides = 0
     pool = r.b["pool"].down((r.rows, 2048), np.int32) if cand else None
     for i in range(r.rows):
         m = live[i]
         keys += m.sum()
         got, ref = s[i, :slots][m], e[i][m]
-        # relative to the row's score scale (the scores are sums of mixed signs)
         top = np.abs(ref).max() if m.any() else 1.0
         if m.any():
-            worst, worst_h = max(worst, np.abs(got - ref).max() / top), max(worst_h, np.abs(h[i, m, 0] - ref).max() / top)
+            eo, eh, b = np.abs(got - ref), np.abs(h[i, m, 0] - ref), np.maximum(bnd[i][m], 1e-300)
+            worst, worst_h, over, over_h = max(worst, eo.max() / top), max(worst_h, eh.max() / top), max(over, (eo / b).max()), max(over_h, (eh / b).max())
         same += (got.view(np.uint32) == h[i, m, 0].view(np.uint32)).sum()
         if cand:
             cols = np.where(pool[i] < 0, 1 << 40, pool[i].astype(np.int64))[np.arange(slots) // 8] * 8 + np.arange(slots) % 8
@@ -57,13 +61,14 @@ def grade(r, what, cand=False):
         check((ids[i] == want).all(), what + f" row {i}: {(ids[i] != want).sum()} ids differ from the same scores' top-k")
         diff_ids += len(set(wh[0]) ^ set(ids[i])) // 2
         diff_sides += len(set(wh[0]) ^ set(wh[1])) // 2
-    check(worst < 34 * 2.0 ** -24 * 8, what + f": error {worst}")
-    print(f"{what}: {keys} keys; error/row max vs fp64 {worst:.2e} (gfx1151 {worst_h:.2e}); bits equal to gfx1151 {same / max(keys, 1):.6f}; "
+    check(over <= 1, what + f": error {over} of the bound")
+    STAT.append((what, keys, same, diff_ids, r.rows * K, worst, worst_h, over, over_h, diff_sides))
+    print(f"{what}: {keys} keys; error / row's largest score {worst:.1e} (gfx1151 {worst_h:.1e}), / the HIP test's bound {over:.4f} ({over_h:.4f}); bits equal to gfx1151 {same / max(keys, 1):.6f}; "
           f"its inexact dots {inexact}; ids not in gfx1151's set {diff_ids} of {r.rows * K} (its two fma sides among themselves {diff_sides})", flush=True)
     return s, ids
 
 
-def full(k, r, what, rb=8, pool=False, t4=None, sms=128):
+def full(k, r, what, rb=0, pool=False, t4=None, sms=128):
     r.poison()
     f, g, blk, a = k.score_launch(r.score_args(rb, bmax=pool), t4=t4, sms=sms)
     cu.launch(f, g, blk, a)
@@ -116,7 +121,7 @@ def rows_(k):
         v, b = three(16, vis, n)
         pool = n > 16384
 
-        def run(pick, rb=8, t4=None, gx=None):
+        def run(pick, rb=0, t4=None, gx=None):
             r = Round(d, len(pick), n, np.array(v)[pick], np.array(b)[pick], pick)
             r.poison()
             f, g, blk, a = k.score_launch(r.score_args(rb), t4=t4, gx=gx)
@@ -184,12 +189,52 @@ def select(k):
     print(f"select: {done} made rows", flush=True)
 
 
+def sets(k, seeds=12):
+    """How often a selection's ids differ from gfx1151's: many queries over 131,072 keys, full scans and the pool's."""
+    for kind in ("normal", "spread"):
+        at = len(STAT)
+        for seed in range(100, 100 + seeds):
+            r = Round(Data(kind, seed, npool=1 << 18), 16, 131072, [131072 - 5 * i for i in range(16)], [7919 * i for i in range(16)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                full(k, r, f"sets {kind}", pool=True)
+        x = STAT[at:]
+        rows, n, d, side = sum(s[4] for s in x) // K, sum(s[4] for s in x), sum(s[3] for s in x), sum(s[9] for s in x)
+        print(f"sets {kind}: {rows} row selections: {d} of {n} ids are not in gfx1151's set; its two fma sides differ in {side}; "
+              f"score bits equal {sum(s[2] for s in x) / sum(s[1] for s in x):.4f}; worst error / bound {max(s[7] for s in x):.4f} (gfx1151 {max(s[8] for s in x):.4f})", flush=True)
+
+
+def wts(k):
+    """index_wts with layers 2 and 20's real projection (fp16) against fp64: bf16 values and their distance."""
+    import json
+    W = os.path.dirname(BUILD) + "/../weights/rank0"
+    meta = {m[0]: m for m in json.load(open(W + ".json"))}
+    g = np.random.default_rng(3)
+    x = bf16(np.float32(g.standard_normal((16, 5120)) * np.exp(g.uniform(-3, 3, 5120))))
+    xf = (x.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    for li in (2, 20):
+        m = meta[f"layers.{li}.attn.indexer.weights_proj.weight|torch.float32"]
+        p = np.fromfile(W + ".bin", np.float32, 32 * 5120, offset=m[3]).reshape(32, 5120).astype(np.float16)
+        exact = xf @ p.astype(np.float64).T
+        bound = 30 * 2.0 ** -24 * (np.abs(xf) @ np.abs(p.astype(np.float64)).T)
+        full_ = None
+        for rows in (16, 1, 2, 3, 4, 6, 8):
+            xb, pb, o = Buf.of(x[16 - rows:]), Buf.of(p), Buf(rows * 64)
+            cu.launch(k.wts, (rows, 4, 1), 256, [U(xb.p), C.c_int64(5120), U(pb.p), U(o.p), C.c_float(2.0 ** -6)])
+            got = o.down((rows, 32), np.uint16)
+            full_ = got if full_ is None else full_
+            check((got == full_[16 - rows:]).all(), f"wts rows={rows}: bits depend on the rows")
+        v = (full_.astype(np.uint32) << 16).view(np.float32).astype(np.float64) * 64
+        ulp = np.exp2(np.floor(np.log2(np.abs(exact))) - 7)
+        check((np.abs(v - exact) <= bound + ulp / 2 * 1.0001).all(), f"wts layer {li}: error")
+        print(f"wts layer {li}: {(refs.bf16(exact) == v).mean():.4f} of the values are the rounded fp64 ones, worst {np.abs((v - exact) / ulp).max():.3f} ulp", flush=True)
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     KS = Kernels(sys.argv[2] if len(sys.argv) > 2 else None)
     RM = cu.Module(BUILD + "/ref.fatbin")
     REF = RM.fn("ref_scores")
-    for name, f in dict(scores=scores, far=far, rows=rows_, select=select).items():
+    for name, f in dict(scores=scores, far=far, rows=rows_, select=select, sets=sets, wts=wts).items():
         if what in (name, "all"):
             t = time.time()
             f(KS)

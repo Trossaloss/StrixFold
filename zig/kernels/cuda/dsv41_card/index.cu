@@ -3,8 +3,8 @@
  *
  * score[r, t] = sum_h relu(q[r, h] . k[base[r] + t]) w[r, h], 32 heads of 128 dims (tools/dsv41-hip/tri/tri_kernels.py _index_score).
  * Both q (fp4_qd's output) and k are E2M1 values times a power of two per 32 elements: in units of half the scale a value is one
- * of 0, 1, 2, 3, 4, 6, 8, 12 with a sign, so a block of 32 products is an integer below 2^13 and four dp4a of bytes replace 16
- * fused multiply-adds. The four blocks then add in fp32: exact while their scales span less than 2^10 or so. The head sum has the
+ * of 0, 1, 2, 3, 4, 6, 8, 12 with a sign, so 32 products add up to an integer below 2^13, which the tensor cores' signed byte
+ * product makes exactly. The four blocks then add in fp32: exact while their scales span less than 2^10 or so. The head sum has the
  * deployed _index_score's order (its fma side 0): p[h] = fma(relu lo[h], w[h], relu hi[h + 16] w[h + 16]), then p + p[h ^ 8],
  * ^ 4, ^ 2, ^ 1. A row's arithmetic does not see the other rows or the grid.
  *
@@ -35,36 +35,29 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t c) {
     return r;
 }
 
-// Four E2M1 codes (p's low 16 bits; x = p ^ 0x88888888) as bytes 12 + value: a selector's top bit gives 0 in place of the
-// entry (whose own top bit is clear), so the first table answers for positive codes and the second for negative ones.
+// Four E2M1 codes (p's low 16 bits; x = p ^ 0x88888888) as signed bytes, in halves (0 .. 12): a selector's top bit gives 0 in
+// place of the table's entry (whose own top bit is clear), so one table answers for positive codes and one for negative ones,
+// both as 12 + value; the 12 then leaves every byte without a borrow.
 __device__ __forceinline__ uint32_t e2m1x4(uint32_t p, uint32_t x) {
-    return prmt(0x0F0E0D0Cu, 0x18141210u, p) | prmt(0x090A0B0Cu, 0x00040608u, x);
+    const uint32_t v = prmt(0x0F0E0D0Cu, 0x18141210u, p) | prmt(0x090A0B0Cu, 0x00040608u, x);
+    return ((v | 0x80808080u) - 0x0C0C0C0Cu) ^ 0x80808080u;
 }
 
-// A key's 64 code bytes as 32 words of bytes 12 + value: words 8 g .. 8 g + 7 hold elements 32 g .. 32 g + 31, each eight
-// elements e of them as e0 e4 e1 e5, e2 e6 e3 e7 (query_words packs q alike).
-__device__ __forceinline__ void key_words(const uint32_t (&c)[16], uint32_t (&w)[32]) {
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const uint32_t a = c[2 * m], b = c[2 * m + 1];
-        const uint32_t lo = (a & 0x0F0F0F0Fu) | ((b & 0x0F0F0F0Fu) << 4), hi = ((a >> 4) & 0x0F0F0F0Fu) | (b & 0xF0F0F0F0u);
-        const uint32_t lx = lo ^ 0x88888888u, hx = hi ^ 0x88888888u;
-        w[2 * m] = e2m1x4(lo, lx);
-        w[2 * m + 1] = e2m1x4(lo >> 16, lx >> 16);
-        w[16 + 2 * m] = e2m1x4(hi, hx);
-        w[16 + 2 * m + 1] = e2m1x4(hi >> 16, hx >> 16);
-    }
+// D[16, 8] += A[16, 32] B[32, 8], signed bytes, a warp's fragments
+__device__ __forceinline__ void mma(int (&d)[4], const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// A row's query: heads in quads {l, l + 8, l + 16, l + 24}, a member a component.
+// A row's query: head 8 s + c is column c of B in product s; block g is 32 elements.
 struct Query {
-    uint32_t q[8][ID / 4][4];   // [l][word]: signed bytes
-    int init[8][4][4];          // [l][g]: MAGIC less the key bytes' bias of 12
-    float unit[8][4][4];        // [l][g]: the value of one (q unit) (k unit at scale 1)
-    float w[8][4];
+    uint32_t q[4][4][64];       // [s][g]: column c's eight words at 8 c, a lane's two at 2 lane
+    int zero[4][4][8];          // [s][g][c]: the bits of 1.5 * 2^23 u, u the value of one (q unit)(k unit at scale 1): adding
+                                // the integer i gives those of (1.5 * 2^23 + i) u
+    float w[4][8];
 };
 
-// Block g of head h of row r's q (bf16) into shared bytes; false when it is no E2M1 block.
+// Block g of head h of a row's q (bf16) into shared bytes; false when it is no E2M1 block.
 __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h, int g) {
     uint32_t v[8][4];
     int top = 0;
@@ -82,13 +75,12 @@ __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h
     for (int i = 0; i < 32; ++i) top = max(top, (int)(v[i >> 2][i & 3] & 0x7FFFu));
     // the largest value is 1, 1.5, ... times 2^(E - 127): in units of 2^(E - 130) every value of the block is an integer
     // below 16. A block whose largest is below 2^-118 counts as zero (its products are below fp32's normal range).
-    const int E = top >> 7, l = h & 7, m = h >> 3;
+    const int E = top >> 7, s = h >> 3, c = h & 7;
     const bool live = E > 8;
     const float inv = live ? __int_as_float((257 - E) << 23) : 0.f;
-    bool ok = E != 255;
-    int sum = 0;
+    bool ok = E < 236;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {                                // e0 e4 e1 e5 | e2 e6 e3 e7 of eight elements
+    for (int i = 0; i < 8; ++i) {                                // e0 e4 e1 e5 | e2 e6 e3 e7 of eight elements, as a key's words
         uint32_t word = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -96,24 +88,23 @@ __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h
             const float f = __fmul_rn(__uint_as_float(v[e >> 2][e & 3] << 16), inv);
             const int k = __float2int_rn(f);
             ok = ok && (float)k == f;
-            sum += k;
             word |= (uint32_t)(k & 0xFF) << (8 * j);
         }
-        out.q[l][g * 8 + i][m] = word;
+        out.q[s][g][c * 8 + i] = word;
     }
-    out.init[l][g][m] = MAGIC - 12 * sum;
-    out.unit[l][g][m] = live ? __int_as_float((E - 4) << 23) : 0.f;   // 2^(E - 130) times k's 1/2
+    out.zero[s][g][c] = MAGIC + ((live ? E - 131 : 0) << 23);     // u = 2^(E - 130) times k's 1/2
     return ok;
 }
 
-// CAND: slot j's key is cblk's; KPT keys a thread, RBM rows a block at most
-template <int KPT, int WARPS, int RBM, bool CAND> __device__ __forceinline__ void index_score(const tf_ds_card_index_args& a) {
-    constexpr int NT = WARPS * 32, CHUNK = NT * KPT;
+// A warp scores a tile of 64 keys, a row at a time: four products of 16 keys by 8 heads per 32 elements and 16 keys. Lane
+// 4 g + c holds words 2 c, 2 c + 1 of keys g + 8 i, i = 0 .. 7. CAND: slot j's key is cblk's.
+template <int RBM, bool CAND> __device__ __forceinline__ void index_score(const tf_ds_card_index_args& a) {
     __shared__ __align__(16) Query qs[RBM];
-    const int tid = threadIdx.x, rb = CAND ? 1 : a.rb, r0 = blockIdx.y * rb, rows = min(rb, a.rows - r0);
+    __shared__ int64_t lims[RBM], bases[RBM];                     // each row's visible keys and first pool row
+    const int tid = threadIdx.x, lane = tid & 31, warps = blockDim.x >> 5, g8 = lane >> 2, c4 = lane & 3;
+    const int rb = CAND ? 1 : a.rb, r0 = blockIdx.y * rb, rows = min(rb, a.rows - r0);
     if (rows <= 0) return;
     const int nt = (a.n + TILE - 1) / TILE;
-    __shared__ int64_t lims[RBM], bases[RBM];                     // each row's visible keys and first pool row
     int64_t end = 0;
 #pragma unroll 1
     for (int i = 0; i < rows; ++i) {
@@ -124,133 +115,148 @@ template <int KPT, int WARPS, int RBM, bool CAND> __device__ __forceinline__ voi
         }
         end = lim > end ? lim : end;
     }
-    if (CAND) end = POOL * CB;
-    if ((int64_t)blockIdx.x * CHUNK >= end) return;
+    const int tiles = CAND ? POOL * CB / TILE : (int)((end + TILE - 1) / TILE);
+    if ((int64_t)blockIdx.x * warps >= tiles) return;
     bool ok = true;
-    for (int i = tid; i < rows * IH * 4; i += NT) {
+    for (int i = tid; i < rows * IH * 4; i += blockDim.x) {
         const int r = i >> 7, h = (i >> 2) & 31, g = i & 3;
         ok = query_words(gp<const uint16_t>(a.q) + ((int64_t)(r0 + r) * IH + h) * ID + g * 32, qs[r], h, g) && ok;
-        if (g == 0) qs[r].w[h & 7][h >> 3] = __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[(int64_t)(r0 + r) * IH + h] << 16);
+        if (g == 0) qs[r].w[h >> 3][h & 7] = __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[(int64_t)(r0 + r) * IH + h] << 16);
     }
     if (!ok && a.err) *gp<volatile int>(a.err) = 1;
     __syncthreads();
 
-    for (int64_t c0 = (int64_t)blockIdx.x * CHUNK; c0 < end; c0 += (int64_t)gridDim.x * CHUNK) {
-        const int j0 = (int)c0 + tid * KPT;                       // the thread's first slot
-        uint32_t kw[KPT][32];
-        float ks[KPT][4];
-        int64_t have = -1, upto = 0;                              // the pool row and the visible count kw was read for
-        int64_t t0 = j0;
-        if (CAND) {
-            const int blk = gp<const int>(a.cblk)[(int64_t)r0 * POOL + j0 / CB];
-            t0 = blk < 0 ? (int64_t)1 << 40 : (int64_t)blk * CB + j0 % CB;
+    for (int T = blockIdx.x * warps + (tid >> 5); T < tiles; T += gridDim.x * warps) {
+        uint32_t kw[4][4][4];                                     // [16 keys][g]: their fragment of A
+        uint32_t ke[8];                                           // the four scale bytes of each of the lane's keys
+        int64_t t[8];                                             // and its column
+        int64_t have = -1, upto = 0;                              // the first pool row and the visible count kw was read for
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            t[i] = (int64_t)T * TILE + 8 * i + g8;
+            if (CAND) {
+                const int blk = (gp<const int>(a.cblk) + (int64_t)r0 * POOL)[T * 8 + i];
+                t[i] = blk < 0 ? (int64_t)1 << 40 : (int64_t)blk * CB + g8;
+            }
         }
 #pragma unroll 1
-        for (int i = 0; i < rows; ++i) {
-            const int64_t lim = lims[i];
-            float s[KPT];
-            if (t0 < lim) {
-                if (have != bases[i] + t0 || upto < lim) {
-                    have = bases[i] + t0;
-                    upto = lim;
+        for (int r = 0; r < rows; ++r) {
+            const int64_t lim = lims[r], base = bases[r];
+            if (!CAND && (int64_t)T * TILE >= lim) continue;
+            if (have != base || upto < min(lim, (int64_t)(T + 1) * TILE)) {
+                have = base;
+                upto = lim;
+                uint2 c0[8], c1[8];
 #pragma unroll
-                    for (int k = 0; k < KPT; ++k) {
-                        uint32_t c[16];
-                        uint32_t e = 0x7F7F7F7Fu;
-#pragma unroll
-                        for (int j = 0; j < 16; ++j) c[j] = 0;
-                        if (t0 + k < lim) {
-                            const uint4* p = (const uint4*)(gp<const uint8_t>(a.k) + (have + k) * (ID / 2));
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const uint4 x = p[j];
-                                c[4 * j] = x.x;
-                                c[4 * j + 1] = x.y;
-                                c[4 * j + 2] = x.z;
-                                c[4 * j + 3] = x.w;
-                            }
-                            e = gp<const uint32_t>(a.ks)[have + k];
-                        }
-                        key_words(c, kw[k]);
-#pragma unroll
-                        for (int g = 0; g < 4; ++g) ks[k][g] = __uint_as_float(((e >> (8 * g)) & 0xFFu) << 23);
+                for (int i = 0; i < 8; ++i) {
+                    c0[i] = c1[i] = make_uint2(0, 0);
+                    ke[i] = 0x7F7F7F7Fu;
+                    if (t[i] < lim) {
+                        const uint2* p = (const uint2*)(gp<const uint8_t>(a.k) + (base + t[i]) * (ID / 2)) + c4;
+                        c0[i] = p[0];
+                        c1[i] = p[4];
+                        ke[i] = gp<const uint32_t>(a.ks)[base + t[i]];
                     }
                 }
-                const Query& Q = qs[i];
-                float st[3][KPT];
 #pragma unroll
-                for (int o = 0; o < 8; ++o) {
-                    const int l = ((o & 1) << 2) | (o & 2) | (o >> 2);   // 0 4 2 6 1 5 3 7: the tree's leaves in order
-                    float d[KPT][4];
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {                 // elements 0 .. 31 and 64 .. 95, then the other halves
+                        const uint2 v = h ? c1[i] : c0[i];
+                        const uint32_t lo = (v.x & 0x0F0F0F0Fu) | ((v.y & 0x0F0F0F0Fu) << 4), lx = lo ^ 0x88888888u;
+                        const uint32_t hi = ((v.x >> 4) & 0x0F0F0F0Fu) | (v.y & 0xF0F0F0F0u), hx = hi ^ 0x88888888u;
+                        uint32_t(&A)[4][4] = kw[i >> 1];
+                        A[h][i & 1] = e2m1x4(lo, lx);
+                        A[h][2 + (i & 1)] = e2m1x4(lo >> 16, lx >> 16);
+                        A[2 + h][i & 1] = e2m1x4(hi, hx);
+                        A[2 + h][2 + (i & 1)] = e2m1x4(hi >> 16, hx >> 16);
+                    }
+            }
+            const Query& Q = qs[r];
+            uint32_t B[4][4][2];
+            int zero[4][4][2];
+            float w[4][2];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint2 q = *(const uint2*)(Q.q[s][g] + 2 * lane);
+                    B[s][g][0] = q.x;
+                    B[s][g][1] = q.y;
+                    const int2 z = *(const int2*)(Q.zero[s][g] + 2 * c4);
+                    zero[s][g][0] = z.x;
+                    zero[s][g][1] = z.y;
+                }
+                const float2 v = *(const float2*)(Q.w[s] + 2 * c4);
+                w[s][0] = v.x;
+                w[s][1] = v.y;
+            }
+            float sc[8];
+#pragma unroll
+            for (int o = 0; o < 4; ++o) {
+                float ks[2][4];
+#pragma unroll
+                for (int x = 0; x < 2; ++x)
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) ks[x][g] = __uint_as_float(((ke[2 * o + x] >> (8 * g)) & 0xFFu) << 23);
+                float d[4][4];                                    // [s]: relu(dot) of keys x = 0, 1 by heads 8 s + 2 c4 + y
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
 #pragma unroll
                     for (int g = 0; g < 4; ++g) {
-                        const int4 in = *(const int4*)Q.init[l][g];
-                        int acc[KPT][4];
+                        int m[4] = {zero[s][g][0], zero[s][g][1], zero[s][g][0], zero[s][g][1]};
+                        mma(m, kw[o][g], B[s][g]);
 #pragma unroll
-                        for (int k = 0; k < KPT; ++k) {
-                            acc[k][0] = in.x;
-                            acc[k][1] = in.y;
-                            acc[k][2] = in.z;
-                            acc[k][3] = in.w;
+                        for (int e = 0; e < 4; ++e) {
+                            const float v = __fsub_rn(__int_as_float(m[e]), __int_as_float(zero[s][g][e & 1]));
+                            d[s][e] = g == 0 ? __fmul_rn(v, ks[e >> 1][g]) : __fmaf_rn(v, ks[e >> 1][g], d[s][e]);
                         }
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            const int4 q = *(const int4*)Q.q[l][g * 8 + j];
-#pragma unroll
-                            for (int k = 0; k < KPT; ++k) {
-                                const int x = (int)kw[k][g * 8 + j];
-                                acc[k][0] = __dp4a(q.x, x, acc[k][0]);
-                                acc[k][1] = __dp4a(q.y, x, acc[k][1]);
-                                acc[k][2] = __dp4a(q.z, x, acc[k][2]);
-                                acc[k][3] = __dp4a(q.w, x, acc[k][3]);
-                            }
-                        }
-                        const float4 u = *(const float4*)Q.unit[l][g];
-                        const float us[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-                        for (int k = 0; k < KPT; ++k)
-#pragma unroll
-                            for (int m = 0; m < 4; ++m) {
-                                const float v = __fmul_rn(__fsub_rn(__int_as_float(acc[k][m]), 12582912.f), us[m]);
-                                d[k][m] = g == 0 ? __fmul_rn(v, ks[k][g]) : __fmaf_rn(v, ks[k][g], d[k][m]);
-                            }
                     }
-                    const float4 w = *(const float4*)Q.w[l];
 #pragma unroll
-                    for (int k = 0; k < KPT; ++k) {
-                        const float a0 = fmaxf(d[k][0], 0.f), a1 = fmaxf(d[k][1], 0.f), a2 = fmaxf(d[k][2], 0.f), a3 = fmaxf(d[k][3], 0.f);
-                        float p = __fadd_rn(__fmaf_rn(a0, w.x, __fmul_rn(a2, w.z)), __fmaf_rn(a1, w.y, __fmul_rn(a3, w.w)));
-                        if (o & 1) p = __fadd_rn(st[0][k], p);
-                        if ((o & 3) == 3) p = __fadd_rn(st[1][k], p);
-                        if (o == 7) s[k] = __fadd_rn(st[2][k], p);
-                        else if ((o & 3) == 3) st[2][k] = p;
-                        else if (o & 1) st[1][k] = p;
-                        else st[0][k] = p;
+                    for (int e = 0; e < 4; ++e) d[s][e] = fmaxf(d[s][e], 0.f);
+                }
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    float p[2];
+#pragma unroll
+                    for (int y = 0; y < 2; ++y) {                 // heads l = 2 c4 + y: l, l + 16 and l + 8, l + 24
+                        const int e = 2 * x + y;
+                        p[y] = __fadd_rn(__fmaf_rn(d[0][e], w[0][y], __fmul_rn(d[2][e], w[2][y])),
+                                         __fmaf_rn(d[1][e], w[1][y], __fmul_rn(d[3][e], w[3][y])));
+                        p[y] = __fadd_rn(p[y], __shfl_xor_sync(~0u, p[y], 2));
+                        p[y] = __fadd_rn(p[y], __shfl_xor_sync(~0u, p[y], 1));
                     }
+                    sc[2 * o + x] = __fadd_rn(p[0], p[1]);        // (the same bits in the key's four lanes)
                 }
             }
-            // the slots of a tile with a visible key (cand: every slot), then the largest of each block and tile
-            const int64_t r = r0 + i;
-            int best = DEAD;
-            if (CAND || j0 / TILE * TILE < lim) {
-                float* o = gp<float>(a.out) + r * (CAND ? POOL * CB : nt * TILE) + j0;
+            // the slots, then the largest of each block of 8 and of the tile
+            const int64_t R = r0 + r;
+            float* out = gp<float>(a.out) + R * (CAND ? POOL * CB : nt * TILE) + T * TILE + g8;
+            int best[8];
 #pragma unroll
-                for (int k = 0; k < KPT; ++k) {
-                    const bool in = t0 + k < lim;
-                    const float v = in ? s[k] : __uint_as_float(0xFF800000u);
-                    o[k] = v;
-                    if (in) best = max(best, okey(__float_as_int(v)));
+            for (int i = 0; i < 8; ++i) {
+                const float v = t[i] < lim ? sc[i] : __uint_as_float(0xFF800000u);
+                best[i] = t[i] < lim ? okey(__float_as_int(v)) : DEAD;
+                if (i >> 1 == c4) out[8 * i] = v;
+            }
+            if (CAND) continue;
+            if (a.bmax) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int x = 4; x < 32; x <<= 1) best[i] = max(best[i], __shfl_xor_sync(~0u, best[i], x));
+                if (lane == 0) {
+                    int4* bm = (int4*)(gp<int>(a.bmax) + (R * nt + T) * 8);
+                    bm[0] = make_int4(best[0], best[1], best[2], best[3]);
+                    bm[1] = make_int4(best[4], best[5], best[6], best[7]);
                 }
             }
-            if (!CAND) {
-                constexpr int BL = CB / KPT, TL = TILE / KPT;     // lanes a block, a tile
+            int m = best[0];
 #pragma unroll
-                for (int x = 1; x < BL; x <<= 1) best = max(best, __shfl_xor_sync(~0u, best, x));
-                if (a.bmax && (tid & (BL - 1)) == 0 && t0 < lim) gp<int>(a.bmax)[r * nt * (TILE / CB) + j0 / CB] = best;
+            for (int i = 1; i < 8; ++i) m = max(m, best[i]);
 #pragma unroll
-                for (int x = BL; x < TL; x <<= 1) best = max(best, __shfl_xor_sync(~0u, best, x));
-                if ((tid & (TL - 1)) == 0 && t0 < lim) gp<int>(a.tmax)[r * ((nt + 3) & ~3) + j0 / TILE] = best;
-            }
+            for (int x = 4; x < 32; x <<= 1) m = max(m, __shfl_xor_sync(~0u, m, x));
+            if (lane == 0) gp<int>(a.tmax)[R * ((nt + 3) & ~3) + T] = m;
         }
     }
 }
@@ -447,9 +453,9 @@ template <int N, class T, class F> __device__ __forceinline__ void take(Sel& S, 
 }
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) tf_ds_card_index_score_t4(tf_ds_card_index_args a) { index_score<4, 8, 8, false>(a); }
-extern "C" __global__ void __launch_bounds__(128) tf_ds_card_index_score_t2(tf_ds_card_index_args a) { index_score<2, 4, 4, false>(a); }
-extern "C" __global__ void __launch_bounds__(128) tf_ds_card_index_cand(tf_ds_card_index_args a) { index_score<2, 4, 1, true>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_index_score_t4(tf_ds_card_index_args a) { index_score<8, false>(a); }
+extern "C" __global__ void __launch_bounds__(128) tf_ds_card_index_score_t2(tf_ds_card_index_args a) { index_score<4, false>(a); }
+extern "C" __global__ void __launch_bounds__(128) tf_ds_card_index_cand(tf_ds_card_index_args a) { index_score<1, true>(a); }
 
 extern "C" __global__ void __launch_bounds__(1024) tf_ds_card_index_select(tf_ds_card_index_select_args a) {
     __shared__ Sel S;
@@ -526,4 +532,34 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_iota_vis(const int6
 extern "C" __global__ void __launch_bounds__(256) tf_ds_card_bf16_scale(const float* in, __nv_bfloat16* out, uint64_t count, float s) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
         out[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(__float2bfloat16_rn(in[i])), s));
+}
+
+// ---------- new: _rowmm2 (WTS) of tri_kernels.py ----------
+// The head weights from the mixed rows in one step: x bf16 [rows, xs], w fp16 [32, 5120], out bf16 [rows, 32] =
+// bf16(bf16(sum_d w[h, d] x[r, d]) * scale). A warp an output: eight sums a lane, 20 terms each, then a tree.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_index_wts(const uint16_t* x, int64_t xs, const uint16_t* w, uint16_t* out, float scale) {
+    const int r = blockIdx.x, h = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const uint4 *xp = (const uint4*)(x + r * xs) + lane, *wp = (const uint4*)(w + h * 5120) + lane;
+    float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 5
+    for (int j = 0; j < 20; ++j) {
+        const uint4 a = xp[32 * j], b = wp[32 * j];
+        const uint32_t u[4] = {a.x, a.y, a.z, a.w}, v[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float f0, f1;
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"((unsigned short)v[i]));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"((unsigned short)(v[i] >> 16)));
+            s[2 * i] = __fmaf_rn(f0, __uint_as_float(u[i] << 16), s[2 * i]);
+            s[2 * i + 1] = __fmaf_rn(f1, __uint_as_float(u[i] & 0xFFFF0000u), s[2 * i + 1]);
+        }
+    }
+#pragma unroll
+    for (int n = 4; n; n >>= 1)
+#pragma unroll
+        for (int i = 0; i < n; ++i) s[i] = __fadd_rn(s[i], s[i + n]);
+    float t = s[0];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) t = __fadd_rn(t, __shfl_xor_sync(~0u, t, o));
+    if (lane == 0) ((__nv_bfloat16*)out)[r * 32 + h] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(__float2bfloat16_rn(t)), scale));
 }

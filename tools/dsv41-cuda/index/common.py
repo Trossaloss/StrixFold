@@ -25,7 +25,7 @@ class SelArgs(C.Structure):
 
 
 class RefArgs(C.Structure):
-    _fields_ = [(x, U) for x in "q k ks w vis base cblk out64 hip inexact".split()] + [(x, I32) for x in "rows n sides pad".split()]
+    _fields_ = [(x, U) for x in "q k ks w vis base cblk out64 bound hip inexact".split()] + [(x, I32) for x in "rows n sides pad".split()]
 
 
 assert C.sizeof(Args) == 104 and C.sizeof(SelArgs) == 72
@@ -47,16 +47,16 @@ def okey(s):
 class Kernels:
     def __init__(s, path=None):
         s.m = cu.Module(path or BUILD + "/index.fatbin")
-        for n in "score_t4 score_t2 cand select".split():
+        for n in "score_t4 score_t2 cand select wts".split():
             setattr(s, n, s.m.fn("tf_ds_card_index_" + n))
 
     def score_launch(s, a, sms=128, t4=None, gx=None):
         """The launch of a (Args): its geometry from rows, n, rb."""
         if a.cblk:
             return s.cand, (gx or 64, a.rows, 1), 128, [a]
-        t4 = a.n >= 32768 if t4 is None else t4
-        a.rb = min(a.rb, 8 if t4 else 4)
-        g = gx or (min(sms, cdiv(a.n, 1024)) if t4 else min(2 * sms, cdiv(a.n, 256)))
+        t4 = bool(t4)
+        a.rb = min(a.rb, 8 if t4 else 4) or (1 if a.n <= 16384 else 2 if a.n <= 65536 else 4)   # rb 0: index_abi.h's
+        g = gx or (min(sms, cdiv(a.n, 512)) if t4 else min(2 * sms, cdiv(a.n, 256)))
         return (s.score_t4, (g, cdiv(a.rows, a.rb), 1), 256, [a]) if t4 else (s.score_t2, (g, cdiv(a.rows, a.rb), 1), 128, [a])
 
 
@@ -74,9 +74,9 @@ class Data:
             _, c, e = refs.fp4_quant_rows((g.standard_normal((n, 128)) + mean) * spread(n), 32, False)
             codes[a:a + n], sc[a:a + n] = refs.fp4_pack(c), e
         ix = g.integers(0, distinct, npool)
-        if kind != "ties":                                      # the rest of the pool: the same rows at other scales, blocks swapped
-            ix = np.arange(npool) % distinct
+        if kind != "ties":                                      # the rest of the pool: the same rows elsewhere at other scales
             rep = np.arange(npool) // distinct
+            ix = (np.arange(npool) + rep * 12345) % distinct      # (no period: a wrapped offset reads other codes)
             sc = (sc[ix].astype(np.int64) + (rep[:, None] * np.array([1, 2, 3, 5]) % 3 - 1) * (rep[:, None] > 0)).astype(np.uint8)
             s.ks = Buf.of(sc)
         else:
@@ -102,7 +102,7 @@ class Round:
         for k in ("out", "tmax", "bmax", "ids"):
             s.b[k].fill(0x5A)
 
-    def score_args(s, rb=8, bmax=True, cand=False):
+    def score_args(s, rb=0, bmax=True, cand=False):
         b = s.b
         return Args(b["q"].p, s.d.k.p, s.d.ks.p, b["w"].p, b["vis"].p, b["base"].p, b["out"].p, b["tmax"].p, b["bmax"].p if bmax else 0,
                     b["pool"].p if cand else 0, s.d.err.p, s.rows, s.n, rb, 0)
