@@ -435,9 +435,13 @@ test "a flag that never comes, a close in the round and another writer's fault e
         try pair(&a, &b);
         errdefer std.debug.print("case {d}: {any} {any} {d} ms, {any} {any} {d} ms\n", .{ k, a.result, a.fault, a.took_ns / ms, b.result, b.fault, b.took_ns / ms });
         switch (k) {
-            1 => { // (both ranks wait for a flag here, no GPU does: either may be first)
-                try t.expect(a.took_ns >= 250 * ms and a.took_ns < 500 * ms);
+            1 => { // (both ranks wait for a flag here, no GPU does: the one that began first gives up first, and ends the
+                // other, which may then have waited less than the limit)
                 try t.expect(a.fault.?.why == .timeout or b.fault.?.why == .timeout);
+                for ([_]*Rank{ &a, &b }) |r| {
+                    try t.expect(r.fault.?.why == .timeout or r.fault.?.why == .peer);
+                    try t.expect(r.took_ns < 500 * ms and (r.fault.?.why == .peer or r.took_ns >= 250 * ms));
+                }
                 try t.expect(a.fault.?.layer == 0 and b.fault.?.layer == 0);
                 continue;
             },

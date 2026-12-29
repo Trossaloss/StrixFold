@@ -1,11 +1,12 @@
 //! tf-dsv41-card-link: the card rounds' connection measured with their message pattern and no GPU: a CPU thread on each
 //! rank raises the flags the kernels would, two groups of rows a round. First random rounds with every byte checked, then times.
 //!   tf-dsv41-card-link loopback [--cpus C1,..,C8] [--rounds N]     (rank 0's four cores, then rank 1's)
-//!   tf-dsv41-card-link rank0 --ip A [--ip2 B] [--port P] [--cpus S,R[,S2,R2]] [--play-cpu N] [--rounds N]
+//!   tf-dsv41-card-link rank0 --ip A [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:..]] [--play-cpu N] [--rounds N]
 //!   tf-dsv41-card-link rank1 (the same)
 //! ip: rank 0's address on the cable, ip2 the one on the second cable: then every shape runs on one cable and on both,
-//! over two links. Ports: P and P + 1, with --ip2 to P + 5 (default 29720). cpus: the sender's and the receiver's cores,
-//! then the second cable's. Start the two in any order, within 60 s; both run the same script and end by themselves.
+//! over two links. cpus: the sender's and the receiver's cores, then the second cable's; up to four such sets with colons
+//! between, the later ones only timed, on both cables, with the first and the last pattern. Ports: six a set from P on
+//! (default 29720). Start the two in any order, within 60 s; both run the same script and end by themselves.
 //! Exit 0: every byte right, no fault.
 //! A trip: x's flag up on rank 0 until part 1's flag is up there, so one message each way and rank 1's turn-around.
 const std = @import("std");
@@ -16,18 +17,21 @@ const play = @import("card/link_play.zig");
 const linux = std.os.linux;
 const us = std.time.ns_per_us;
 
+const max_sets = 4;
+
 const Args = struct {
     rank: ?u32 = null, // null: loopback, both
     ip: ?[4]u8 = null,
     ip2: ?[4]u8 = null,
     port: u16 = 29720,
-    cpus: [8]?u16 = @splat(null),
+    cpus: [max_sets][8]?u16 = @splat(@splat(null)),
+    sets: usize = 1,
     play_cpu: ?u16 = null,
     rounds: usize = 300,
 };
 
 fn usage() u8 {
-    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2]] [--play-cpu N] [--rounds N]\n", .{});
+    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:S,R,S2,R2..]] [--play-cpu N] [--rounds N]\n", .{});
     return 2;
 }
 
@@ -52,11 +56,16 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, k, "--rounds")) {
             o.rounds = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, k, "--cpus")) {
-            var it = std.mem.splitScalar(u8, v, ',');
-            for (&o.cpus) |*c| c.* = if (it.next()) |n| try std.fmt.parseInt(u16, n, 10) else break;
+            var sets = std.mem.splitScalar(u8, v, ':');
+            o.sets = 0;
+            while (sets.next()) |set| : (o.sets += 1) {
+                if (o.sets == max_sets) return usage();
+                var it = std.mem.splitScalar(u8, set, ',');
+                for (&o.cpus[o.sets]) |*c| c.* = if (it.next()) |n| try std.fmt.parseInt(u16, n, 10) else break;
+            }
         } else return usage();
     }
-    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null)) return usage();
+    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null) or (o.sets > 1 and o.ip2 == null)) return usage();
     if (o.rank) |r| {
         try run(init.io, r, &o, null);
         return 0;
@@ -102,10 +111,18 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
         try linux.sched_setaffinity(0, &set);
     }
     const gpa = std.heap.c_allocator;
+    const t0 = core.monotonicNs();
+    for (0..o.sets) |set| try runSet(io, gpa, rank, o, set, clock);
+    std.debug.print("rank {d}: {d} ms in all\n", .{ rank, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+}
+
+/// One set of cores: links of its own.
+fn runSet(io: std.Io, gpa: std.mem.Allocator, rank: u32, o: *const Args, set: usize, clock: ?*play.Clock) !void {
     const home: [4]u8 = .{ 127, 0, 0, 1 };
     const ip2 = if (o.rank == null) home else o.ip2;
     const n: usize = if (ip2 != null) 2 else 1;
-    const own: usize = if (o.rank == null) 4 * rank else 0;
+    const cpus = o.cpus[set][if (o.rank == null) 4 * rank else 0..][0..4].*;
+    if (rank == 0 or clock == null) std.debug.print("\n==== cores {any}\n", .{cpus});
     // ends[0]: one cable, ends[1]: both
     var ends: [2]play.End = undefined;
     for (0..n) |k| {
@@ -115,10 +132,10 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
             .rank = rank,
             .ip = o.ip orelse home,
             .ip2 = if (k == 0) null else ip2,
-            .port = o.port + @as(u16, @intCast(2 * k)),
+            .port = o.port + @as(u16, @intCast(6 * set + 2 * k)),
             .progress_ns = 2 * std.time.ns_per_s,
-            .cpus = o.cpus[own..][0..4].*,
-            .identity = try std.fmt.allocPrint(gpa, "bench=2 rounds={d} links={d}", .{ o.rounds, n }),
+            .cpus = cpus,
+            .identity = try std.fmt.allocPrint(gpa, "bench=3 rounds={d} links={d} sets={d}", .{ o.rounds, n, o.sets }),
         }) catch |e| {
             for (ends[0..k]) |x| x.link.close();
             return e;
@@ -126,16 +143,21 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
     }
     defer for (ends[0..n]) |e| e.link.close();
 
-    const t0 = core.monotonicNs();
-    for (ends[0..n], 0..) |e, k| try play.soak(rank, e, 1, o.rounds, 77 + k);
-    var epoch: u32 = @intCast(o.rounds);
-    if (rank == 0) std.debug.print("{d} random rounds a link with states between them, every byte right: {d} ms\n", .{ o.rounds, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+    var epoch: u32 = 0;
+    if (set == 0) {
+        const t0 = core.monotonicNs();
+        for (ends[0..n], 0..) |e, k| try play.soak(rank, e, 1, o.rounds, 77 + k);
+        epoch = @intCast(o.rounds);
+        if (rank == 0) std.debug.print("{d} random rounds a link with states between them, every byte right: {d} ms\n", .{ o.rounds, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+    }
 
     var t = play.Times.init(gpa);
     var wake: @TypeOf(t.wake) = .init(gpa);
-    for (patterns) |p| {
+    for (patterns, 0..) |p, which| {
+        if (set > 0 and which > 0 and which < patterns.len - 1) continue;
         if (rank == 0 or clock == null) std.debug.print("\n{s}; us, p50 / p99 / max\n", .{p.name});
         for (p.rows) |rows| for (ends[0..n], 1..) |e, cables| {
+            if (set > 0 and cables == 1) continue;
             t.clear();
             for (0..p.rounds + 2) |k| {
                 epoch += 1;
@@ -168,7 +190,7 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
     }
     std.debug.print("rank {d}: begin() to a thread's first look after 5 ms asleep", .{rank});
     show(&wake);
-    std.debug.print(" us; {d} ms in all\n", .{(core.monotonicNs() - t0) / std.time.ns_per_ms});
+    std.debug.print(" us\n", .{});
 }
 
 fn show(l: anytype) void {
