@@ -184,6 +184,27 @@ pub const HostBuffer = struct {
     }
 };
 
+/// Host memory of another owner (pages it mapped itself), page-locked and mapped for kernels while this value lives.
+pub const Registered = struct {
+    d: *const Driver,
+    bytes: []u8,
+    /// Where kernels find it.
+    ptr: abi.DevicePtr,
+
+    pub fn init(d: *const Driver, bytes: []u8) Error!Registered {
+        try d.check(d.api.cuMemHostRegister_v2(bytes.ptr, bytes.len, abi.host_register_portable | abi.host_register_devicemap), "cuMemHostRegister");
+        errdefer _ = d.api.cuMemHostUnregister(bytes.ptr);
+        var p: abi.DevicePtr = 0;
+        try d.check(d.api.cuMemHostGetDevicePointer_v2(&p, bytes.ptr, 0), "cuMemHostGetDevicePointer");
+        return .{ .d = d, .bytes = bytes, .ptr = p };
+    }
+
+    pub fn deinit(self: *Registered) void {
+        _ = self.d.api.cuMemHostUnregister(self.bytes.ptr);
+        self.* = undefined;
+    }
+};
+
 test "usage counts held bytes and the device peak" {
     const before = usage(true);
     held(&device_bytes, 1000);
