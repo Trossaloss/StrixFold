@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 #ifdef __CUDACC__
-#define TF_DS_CARD_FN static __host__ __device__ inline
+#define TF_DS_CARD_FN static inline __host__ __device__
 #else
 #define TF_DS_CARD_FN static inline
 #endif
