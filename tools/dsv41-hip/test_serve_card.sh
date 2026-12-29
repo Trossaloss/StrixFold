@@ -43,12 +43,13 @@ resolve() {
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; tail -n 20 <<<"$2" | sed 's/^/    /'; }
 
+# (every case with REPLAY_FLOOR=1, which CARD=1 needs; a later REPLAY_FLOOR wins)
 # check NAME WANT_STATUS PATTERN_PRESENT PATTERN_ABSENT RANK KEY=VALUE...: the resolution's exit status, a line it must
 # print (grep -x; empty: none) and a line it must not print (grep -x; empty: none)
 check() {
   local name=$1 want=$2 has=$3 hasnt=$4 rank=$5; shift 5
   local out st good=1
-  out=$(resolve "$here/serve_lib.sh" "$here/serve.conf" "$rank" "$@"); st=$?
+  out=$(resolve "$here/serve_lib.sh" "$here/serve.conf" "$rank" REPLAY_FLOOR=1 "$@"); st=$?
   if [ "$want" = 0 ] && [ "$st" != 0 ]; then good=0; fi
   if [ "$want" != 0 ] && [ "$st" = 0 ]; then good=0; fi
   if [ -n "$has" ] && ! grep -qxE -- "$has" <<<"$out"; then good=0; fi
@@ -89,6 +90,11 @@ done
 check "INDEX_SPLIT_KEYS=check refused" 1 ".*CARD=1 cannot run INDEX_SPLIT_KEYS=check.*" "" 0 CARD=1 INDEX_SPLIT_KEYS=check ROUND_INDEX_ROWS=1
 check "ROUND_LOGITS_SHA refused" 1 ".*CARD=1 cannot run ROUND_LOGITS_SHA.*" "" 0 CARD=1 ROUND_LOGITS_SHA=1
 check "WINDOW_LOGITS refused" 1 ".*CARD=1 cannot run WINDOW_LOGITS.*" "" 0 CARD=1 WINDOW_LOGITS=/x
+mkdir -p "$HOME/tfp/perf/cap"
+check "the capture refused" 1 ".*CARD=1 cannot run CAPTURE_DIR.*" "" 1 CARD=1 SERVE_PORT=18731 ROUND_LOGITS_SHA=1 "CAPTURE_DIR='\$HOME/tfp/perf/cap'" CAPTURE=2:4:3:16384
+check "REPLAY_FLOOR=0 refused on rank 0" 1 ".*CARD=1 needs REPLAY_FLOOR=1, not 0.*" "" 0 CARD=1 REPLAY_FLOOR=0
+check "REPLAY_FLOOR=0 refused on rank 1" 1 ".*CARD=1 needs REPLAY_FLOOR=1, not 0.*" "" 1 CARD=1 REPLAY_FLOOR=0
+check "REPLAY_FLOOR=0 as before with CARD=0" 0 "ENV TF_DS_REPLAY_FLOOR=0" "" 0 REPLAY_FLOOR=0
 check "the prompt's digests kept" 0 "ENV TF_DS_LOGITS_SHA=1" "" 0 CARD=1 LOGITS_SHA=1
 
 # what rank 0 needs on its box, each missing thing named before anything starts

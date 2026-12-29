@@ -263,11 +263,12 @@ serve_card_load() {
   [ "$STREAMS" -le 16 ] || die "CARD=1 takes at most 16 STREAMS, not $STREAMS"
   # neither the card's weight file nor its kernels have the edit
   [ -z "$EDIT" ] || die "CARD=1 cannot serve EDIT's weights: empty EDIT, or CARD=0"
+  [ "$REPLAY_FLOOR" = 1 ] || die "CARD=1 needs REPLAY_FLOOR=1, not $REPLAY_FLOOR"
   # what compares or writes the buffers of a round on the iGPUs has none to read
   for v in HEAD_ARGMAX INDEX_TILE_SELECT ROUND_INDEX_ROWS INDEX_SPLIT_KEYS ROUND_ENGRAM_ROWS DENSE_FUSE; do
     [ "${!v}" != check ] || die "CARD=1 cannot run $v=check (it checks the iGPUs' rounds): set $v to another value, or CARD=0"
   done
-  for v in ROUND_LOGITS_SHA WINDOW_LOGITS CAPTURE_DIR; do
+  for v in CAPTURE_DIR ROUND_LOGITS_SHA WINDOW_LOGITS; do
     case ${!v:-} in ""|0) ;; *) die "CARD=1 cannot run $v (it reads the iGPUs' rounds): empty $v, or CARD=0";; esac
   done
   # libcuda and the joined weight file, on rank 0's box; the ranks' second connection: its port (the transport's own are
