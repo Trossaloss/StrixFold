@@ -1,11 +1,13 @@
 //! tf-dsv41-card-link: the card rounds' connection measured with their message pattern and no GPU: a CPU thread on each
-//! rank raises the flags the kernels would. First random rounds with every byte checked, then times.
-//!   tf-dsv41-card-link loopback [--cpus S,R,S1,R1] [--rounds N] (S1, R1: rank 1's)
-//!   tf-dsv41-card-link rank0 --ip A [--ip2 B] [--port P] [--cpus S,R[,S2,R2]] [--play-cpu N] [--rounds N]
+//! rank raises the flags the kernels would, two groups of rows a round. First random rounds with every byte checked, then times.
+//!   tf-dsv41-card-link loopback [--cpus C1,..,C8] [--rounds N]     (rank 0's four cores, then rank 1's)
+//!   tf-dsv41-card-link rank0 --ip A [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:..]] [--play-cpu N] [--rounds N]
 //!   tf-dsv41-card-link rank1 (the same)
-//! ip: rank 0's address on the cable, ip2 the one on the second cable. Ports: P to P + 1, and with --ip2 to P + 3
-//! (default 29720). cpus: the sender's and the receiver's cores, then those of the second cable's threads. Start the two
-//! in any order, within 60 s; both run the same script and end by themselves. Exit 0: every byte right, no fault.
+//! ip: rank 0's address on the cable, ip2 the one on the second cable: then every shape runs on one cable and on both,
+//! over two links. cpus: the sender's and the receiver's cores, then the second cable's; up to four such sets with colons
+//! between, the later ones only timed, on both cables, with the first and the last pattern. Ports: six a set from P on
+//! (default 29720). Start the two in any order, within 60 s; both run the same script and end by themselves.
+//! Exit 0: every byte right, no fault.
 //! A trip: x's flag up on rank 0 until part 1's flag is up there, so one message each way and rank 1's turn-around.
 const std = @import("std");
 const slab = @import("card/slab.zig");
@@ -15,18 +17,21 @@ const play = @import("card/link_play.zig");
 const linux = std.os.linux;
 const us = std.time.ns_per_us;
 
+const max_sets = 4;
+
 const Args = struct {
     rank: ?u32 = null, // null: loopback, both
     ip: ?[4]u8 = null,
     ip2: ?[4]u8 = null,
     port: u16 = 29720,
-    cpus: [4]?u16 = @splat(null),
+    cpus: [max_sets][8]?u16 = @splat(@splat(null)),
+    sets: usize = 1,
     play_cpu: ?u16 = null,
     rounds: usize = 300,
 };
 
 fn usage() u8 {
-    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2]] [--play-cpu N] [--rounds N]\n", .{});
+    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:S,R,S2,R2..]] [--play-cpu N] [--rounds N]\n", .{});
     return 2;
 }
 
@@ -51,11 +56,16 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, k, "--rounds")) {
             o.rounds = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, k, "--cpus")) {
-            var it = std.mem.splitScalar(u8, v, ',');
-            for (&o.cpus) |*c| c.* = if (it.next()) |n| try std.fmt.parseInt(u16, n, 10) else break;
+            var sets = std.mem.splitScalar(u8, v, ':');
+            o.sets = 0;
+            while (sets.next()) |set| : (o.sets += 1) {
+                if (o.sets == max_sets) return usage();
+                var it = std.mem.splitScalar(u8, set, ',');
+                for (&o.cpus[o.sets]) |*c| c.* = if (it.next()) |n| try std.fmt.parseInt(u16, n, 10) else break;
+            }
         } else return usage();
     }
-    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null)) return usage();
+    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null) or (o.sets > 1 and o.ip2 == null)) return usage();
     if (o.rank) |r| {
         try run(init.io, r, &o, null);
         return 0;
@@ -74,21 +84,25 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-const Pattern = struct { name: []const u8, groups: u32, gap_ns: u64, rounds: u32 };
-/// The gap stands for a layer's work on the GPUs; with one, 5 ms between rounds stand for the drafter.
-const patterns = [_]Pattern{
-    .{ .name = "one group, 300 us of work a layer", .groups = 1, .gap_ns = 300 * us, .rounds = 40 },
-    .{ .name = "two groups, 300 us of work a layer", .groups = 2, .gap_ns = 300 * us, .rounds = 40 },
-    .{ .name = "two groups, no work", .groups = 2, .gap_ns = 0, .rounds = 80 },
+const Pattern = struct {
+    name: []const u8,
+    rounds: u32,
+    /// both ranks asleep before a round, as while the drafter runs
+    idle_ns: u64 = 0,
+    /// rank 0 tells rank 1 to begin, as its verify frame does
+    meet: bool = true,
+    /// a layer's work on the GPUs: before every x but layer 0's, and before layer 0's
+    gap_ns: u64 = 0,
+    first_ns: u64 = 0,
+    rows: []const u32 = &.{ 1, 2, 3, 4, 6, 8 },
 };
-
-fn groupsOf(epoch: u32, groups: u32, rows: u32) slab.Desc {
-    var d = play.desc(epoch, groups * rows, true);
-    d.groups = groups;
-    d.start = .{ 0, rows };
-    d.count = .{ rows, if (groups == 2) rows else 0 };
-    return d;
-}
+/// The first is a round as it will be. The others tell what layer 0 costs, and why.
+const patterns = [_]Pattern{
+    .{ .name = "after 5 ms asleep, 300 us of work before every x", .rounds = 40, .idle_ns = 5000 * us, .gap_ns = 300 * us, .first_ns = 300 * us },
+    .{ .name = "the same, layer 0's x at once", .rounds = 25, .idle_ns = 5000 * us, .gap_ns = 300 * us },
+    .{ .name = "the same, and rank 1 begins when it wakes, not when rank 0 does", .rounds = 25, .idle_ns = 5000 * us, .gap_ns = 300 * us, .meet = false, .rows = &.{ 1, 4 } },
+    .{ .name = "no work, no sleep", .rounds = 60 },
+};
 
 fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
     if (o.play_cpu) |cpu| {
@@ -97,72 +111,86 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
         try linux.sched_setaffinity(0, &set);
     }
     const gpa = std.heap.c_allocator;
-    const n: usize = if (o.ip2 != null) 2 else 1;
-    var mem: [2]slab.Slab = undefined;
+    const t0 = core.monotonicNs();
+    for (0..o.sets) |set| try runSet(io, gpa, rank, o, set, clock);
+    std.debug.print("rank {d}: {d} ms in all\n", .{ rank, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+}
+
+/// One set of cores: links of its own.
+fn runSet(io: std.Io, gpa: std.mem.Allocator, rank: u32, o: *const Args, set: usize, clock: ?*play.Clock) !void {
+    const home: [4]u8 = .{ 127, 0, 0, 1 };
+    const ip2 = if (o.rank == null) home else o.ip2;
+    const n: usize = if (ip2 != null) 2 else 1;
+    const cpus = o.cpus[set][if (o.rank == null) 4 * rank else 0..][0..4].*;
+    if (rank == 0 or clock == null) std.debug.print("\n==== cores {any}\n", .{cpus});
+    // ends[0]: one cable, ends[1]: both
     var ends: [2]play.End = undefined;
-    const own: usize = if (o.rank == null) 2 * rank else 0; // (loopback: rank 1's threads on S2 and R2)
     for (0..n) |k| {
-        mem[k] = try slab.Slab.map(); // (the process' end unmaps it)
-        mem[k].init(rank, 10 * std.time.ns_per_s);
-        ends[k] = .{ .mem = mem[k], .link = core.Core.open(gpa, io, mem[k], .{
+        const mem = try slab.Slab.map(); // (the process' end unmaps it)
+        mem.init(rank, 10 * std.time.ns_per_s);
+        ends[k] = .{ .mem = mem, .link = core.Core.open(gpa, io, mem, .{
             .rank = rank,
-            .ip = if (k == 0) o.ip orelse .{ 127, 0, 0, 1 } else o.ip2.?,
-            .port = o.port + @as(u16, @intCast(2 * k)),
+            .ip = o.ip orelse home,
+            .ip2 = if (k == 0) null else ip2,
+            .port = o.port + @as(u16, @intCast(6 * set + 2 * k)),
             .progress_ns = 2 * std.time.ns_per_s,
-            .send_cpu = o.cpus[own + 2 * k],
-            .recv_cpu = o.cpus[own + 2 * k + 1],
-            .identity = try std.fmt.allocPrint(gpa, "bench=1 rounds={d} cables={d}", .{ o.rounds, n }),
+            .cpus = cpus,
+            .identity = try std.fmt.allocPrint(gpa, "bench=3 rounds={d} links={d} sets={d}", .{ o.rounds, n, o.sets }),
         }) catch |e| {
             for (ends[0..k]) |x| x.link.close();
             return e;
         } };
     }
     defer for (ends[0..n]) |e| e.link.close();
-    errdefer for (mem[0..n]) |m| if (m.fault(.link)) |f| std.debug.print("rank {d}: link fault: {s} at {s}, group {d}, layer {d}, round {d}\n", .{ rank, @tagName(f.why), @tagName(f.at), f.group, f.layer, m.desc().epoch });
 
-    const t0 = core.monotonicNs();
-    for (ends[0..n], 0..) |e, k| try play.soak(rank, e, 1, o.rounds, 77 + k);
-    var epoch: u32 = @intCast(o.rounds);
-    if (rank == 0) std.debug.print("{d} random rounds a cable with states between them, every byte right: {d} ms\n", .{ o.rounds, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+    var epoch: u32 = 0;
+    if (set == 0) {
+        const t0 = core.monotonicNs();
+        for (ends[0..n], 0..) |e, k| try play.soak(rank, e, 1, o.rounds, 77 + k);
+        epoch = @intCast(o.rounds);
+        if (rank == 0) std.debug.print("{d} random rounds a link with states between them, every byte right: {d} ms\n", .{ o.rounds, (core.monotonicNs() - t0) / std.time.ns_per_ms });
+    }
 
     var t = play.Times.init(gpa);
-    var wake = play.Times.init(gpa);
-    for (patterns) |p| {
-        if (rank == 0) std.debug.print("\n{s}; us, p50 / p99 / max\n", .{p.name});
-        for ([_]u32{ 1, 2, 3, 4, 6, 8 }) |rows| {
-            for ([_]usize{ 1, 2 }) |cables| {
-                // both cables: half of each group's rows on each, a pair of threads a cable
-                if (cables > n or rows % cables != 0) continue;
-                t.clear();
-                for (0..p.rounds + 2) |k| {
-                    epoch += 1;
-                    if (p.gap_ns > 0) core.sleepNs(5 * std.time.ns_per_ms);
-                    const d = groupsOf(epoch, p.groups, @intCast(rows / cables));
-                    // (the first two rounds of a shape only warm it)
-                    try play.round(rank, ends[0..cables], (&[_]slab.Desc{ d, d })[0..cables], .{ .check = false, .gap_ns = p.gap_ns, .clock = clock, .times = if (k < 2) null else &t });
-                }
-                if (p.gap_ns > 0) for (&wake.wake, &t.wake) |*w, x| try w.appendSlice(x.items);
-                if (rank == 1) continue;
-                std.debug.print("{d} rows, {d} cable(s): x {d} B, part {d} B: trip", .{ rows, cables, rows * (slab.x_row + 2 * slab.pick_row), rows * slab.part_row });
-                show(&t.trip);
-                std.debug.print("; layer 0", .{});
-                show(&t.first);
-                if (clock) |c| {
-                    std.debug.print("; one way x", .{});
-                    show(&c.x_took);
-                    std.debug.print(", part", .{});
-                    show(&t.part);
-                    c.x_took.clearRetainingCapacity();
-                }
-                std.debug.print("\n", .{});
+    var wake: @TypeOf(t.wake) = .init(gpa);
+    for (patterns, 0..) |p, which| {
+        if (set > 0 and which > 0 and which < patterns.len - 1) continue;
+        if (rank == 0 or clock == null) std.debug.print("\n{s}; us, p50 / p99 / max\n", .{p.name});
+        for (p.rows) |rows| for (ends[0..n], 1..) |e, cables| {
+            if (set > 0 and cables == 1) continue;
+            t.clear();
+            for (0..p.rounds + 2) |k| {
+                epoch += 1;
+                if (p.idle_ns > 0) core.sleepNs(p.idle_ns);
+                if (p.meet) try play.meet(rank, e);
+                // (the first two rounds of a shape only warm it)
+                try play.round(rank, e, &play.desc(epoch, 2 * rows, true), .{ .check = false, .gap_ns = p.gap_ns, .first_ns = p.first_ns, .clock = clock, .times = if (k < 2) null else &t });
             }
-        }
+            if (p.idle_ns > 0) try wake.appendSlice(t.wake.items);
+            if (rank == 1) {
+                if (clock != null) continue;
+                std.debug.print("{d} rows, {d} cable(s): begin() to layer 0's x", .{ rows, cables });
+                show(&t.first);
+                std.debug.print("\n", .{});
+                continue;
+            }
+            std.debug.print("{d} rows, {d} cable(s): trip", .{ rows, cables });
+            show(&t.trip);
+            std.debug.print("; layer 0", .{});
+            show(&t.first);
+            if (clock) |c| {
+                std.debug.print("; one way x", .{});
+                show(&c.x_took);
+                std.debug.print(", part", .{});
+                show(&t.part);
+                c.x_took.clearRetainingCapacity();
+            }
+            std.debug.print("\n", .{});
+        };
     }
-    std.debug.print("rank {d}: begin() to the sender's first look", .{rank});
-    show(&wake.wake[0]);
-    std.debug.print(", the receiver's", .{});
-    show(&wake.wake[1]);
-    std.debug.print(" us after 5 ms asleep; {d} ms in all\n", .{(core.monotonicNs() - t0) / std.time.ns_per_ms});
+    std.debug.print("rank {d}: begin() to a thread's first look after 5 ms asleep", .{rank});
+    show(&wake);
+    std.debug.print(" us\n", .{});
 }
 
 fn show(l: anytype) void {

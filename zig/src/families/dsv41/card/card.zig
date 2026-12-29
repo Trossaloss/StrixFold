@@ -299,7 +299,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     var why: cache.Why = .{};
     var file = cache.File.open(gpa, io, o.weights, .{ .keys = .{ o.key[0..20].*, o.key[20..40].* } }, &why) catch |err| return need("the weight file {s}: {s}", .{ o.weights, why.text() }, err);
     defer file.close(io);
-    if (o.print) |p| if (p != file.header.prints[0]) return need("a weight file made from this rank cache's bytes: {s} was made from others (its fingerprint differs), write it again", .{o.weights}, error.CardFileOtherSource);
+    for ([_]?u64{ o.print, o.print1 }, 0..) |print, rank| if (print) |p| if (p != file.header.prints[rank])
+        return need("a weight file made from the ranks' caches: {s} was made from other bytes than rank {d}'s (its fingerprint differs), write it again", .{ o.weights, rank }, error.CardFileOtherSource);
 
     // memory
     const keys = @max(o.context, 1024);

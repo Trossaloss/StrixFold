@@ -8,7 +8,7 @@
 //!   memory                 opens with the start's checks, prints the card memory in use, closes
 //!   weights N              reads the weights and tables back from the card N times, against their files
 //!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index, nan, inf: each must end in check()'s error, then close()
-//! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K, --print HEX (default: the file's own).
+//! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K, --print HEX, --print1 HEX (default: the file's own).
 //! The cubins: DIR/<mix|dense|attn|index|route|link>.<arch>.cubin.
 const std = @import("std");
 const cuda = @import("cuda");
@@ -36,6 +36,7 @@ const Opts = struct {
     rounds: [:0]const u8 = "",
     chain: [:0]const u8 = "",
     print: []const u8 = "",
+    print1: []const u8 = "",
     key: []const u8 = "",
     lib: [:0]const u8 = "libcuda.so.1",
     arch: []const u8 = "89",
@@ -173,8 +174,9 @@ const Host = struct {
         var f = try cache.File.open(gpa, io, o.weights, .{}, &why);
         const own = try std.mem.concat(a, u8, &.{ &f.header.keys[0], &f.header.keys[1] });
         const print = if (o.print.len > 0) try std.fmt.parseInt(u64, o.print, 16) else f.header.prints[0];
+        const print1 = if (o.print1.len > 0) try std.fmt.parseInt(u64, o.print1, 16) else f.header.prints[1];
         f.close(io);
-        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print };
+        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print, .print1 = print1 };
         const c = try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .selftest = selftest });
         if (c.s.broken != .no) return error.SchedulerNotWhole;
         return .{ .a = a, .io = io, .mem = mem, .c = c, .card = c.card(), .case = case };
