@@ -130,6 +130,7 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
+    if (std.mem.eql(u8, name, "card.hsaco")) run.addFileInput(b.path("zig/kernels/dsv41_card_slab.h"));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
@@ -225,7 +226,7 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 }
 
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
-const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_index_dec.hip", "aux_index_dec.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "aux_short.hip", "aux_short.hsaco" }, .{ "aux_keysplit.hip", "aux_keysplit.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
+const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_index_dec.hip", "aux_index_dec.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "aux_short.hip", "aux_short.hsaco" }, .{ "aux_keysplit.hip", "aux_keysplit.hsaco" }, .{ "vision.hip", "vision.hsaco" }, .{ "card.hip", "card.hsaco" } };
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.

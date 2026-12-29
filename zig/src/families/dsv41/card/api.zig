@@ -216,7 +216,7 @@ pub const igpu = struct {
         give: gpu.Function,
         /// (slab, group, layer, own): rank 1: part 1 = own, raises R1
         give1: gpu.Function,
-        /// (slab, group, taps, tok, cand): waits TAPS and, on rank 0, HEAD; copies the group's rows
+        /// (slab, group, taps, tok, cand, logits): waits TAPS and, on rank 0, HEAD; copies the group's rows
         tail: gpu.Function,
     };
 
@@ -278,8 +278,8 @@ pub const rounds = struct {
         taps: bool = true,
     };
 
-    /// Rank 0. Sets rd.r, rd.want and rd.head as round.forward and verify do. In order: describe; state.toCard for each
-    /// window's slot that HIP owns; the embedding rows; publish; Link.begin; the Engram reads started; Card.queueRound;
+    /// Rank 0. Sets rd.r, rd.want and rd.head as round.forward and verify do. In order: describe; state.beforeRound (both
+    /// ranks: it calls toCard for each slot HIP owns); the embedding rows; publish; Link.begin; the Engram reads started; Card.queueRound;
     /// igpu.queue; each Engram layer's rows landed, decoded into the slab, its flag raised. Returns with the work
     /// queued: rd holds the results for what is queued on e.s after it. Engram's 24 columns are 768 reads a layer at 16
     /// rows: today's Aio of 1,024 slots would hold the second layer's start until the first's land; open one of 2,048.
@@ -288,7 +288,7 @@ pub const rounds = struct {
         return error.NotBuilt;
     }
 
-    /// Rank 1: describe, publish, Link.begin, igpu.queue. The same owners as rank 0's.
+    /// Rank 1: describe, state.beforeRound, publish, Link.begin, igpu.queue. The same owners as rank 0's.
     pub fn follow(s: *Side, in: *const In) anyerror!void {
         _ = .{ s, in };
         return error.NotBuilt;
