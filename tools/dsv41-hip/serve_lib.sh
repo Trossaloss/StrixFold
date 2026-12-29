@@ -163,6 +163,8 @@ serve_load() {
     case "${COLL_TIME:-}" in ""|0) ;; *) die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_TIME empty or 0 (rank 0 alone would time its gathers, and a timed one is not folded)";; esac
     [ "$COLL_KIND" != host ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_KIND=proxy or TRANSPORT=rdma"
   fi
+  ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
+  case "$ROUND_ENGRAM_ROWS" in ""|0|1|check) ;; *) die "ROUND_ENGRAM_ROWS must be empty, 0, 1, or check, not $ROUND_ENGRAM_ROWS";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -395,6 +397,7 @@ serve_env() {
   if [ "$INDEX_SPLIT_KEYS" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_SPLIT_KEYS="$INDEX_SPLIT_KEYS"); fi
   # the least rows whose mixes leave their coefficients to the next gather, both ranks alike; nothing at all when off
   if [ "$COLL_FOLD_LATE" != 0 ]; then SERVE_ENV+=(TF_COLL_FOLD_LATE="$COLL_FOLD_LATE"); fi
+  [ -n "${ROUND_ENGRAM_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_ENGRAM_ROWS="$ROUND_ENGRAM_ROWS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's

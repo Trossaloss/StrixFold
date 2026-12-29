@@ -278,6 +278,7 @@ pub const Model = struct {
     dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: that split by keys in the layers before the candidate source (index_keys.zig)
+    round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram rows (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -516,6 +517,11 @@ pub const Model = struct {
         };
         if (m.dense_kernel and gpu.backend != .hip) {
             std.log.err("dsv41: TF_DS_DENSE_KERNEL needs a HIP build", .{});
+            return error.BadSetting;
+        }
+        m.round_engram = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_ENGRAM_ROWS")) |v| std.mem.span(v) else null);
+        if (m.round_engram != .off and (gpu.backend != .hip or o.world != 2 or m.split_min == 0 or !m.split_zip or !m.engram_rows)) {
+            std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS needs a TP2 HIP build with the prompt pass's rows exchange (TF_DS_PREFILL_SPLIT > 0, TF_DS_PREFILL_SPLIT_ZIP and TF_DS_ENGRAM_ROWS not 0), whose peer projections it uses", .{});
             return error.BadSetting;
         }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
@@ -759,7 +765,7 @@ pub const Model = struct {
                 }
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split, .dense_fuse = m.dense_fuse, .round_index = m.round_index, .split_keys = m.split_keys };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split, .dense_fuse = m.dense_fuse, .round_index = m.round_index, .round_engram = m.round_engram, .split_keys = m.split_keys };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -862,6 +868,12 @@ pub const Model = struct {
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
+        // a layer without one (a dense engram_wkv: LibertAI's 1214 pack) keeps the projections' gather on both ranks
+        if (m.round_engram != .off) for (c.engram_layers.slice()) |li| {
+            if (prompt.engramRoundRows(&m.eng, li)) {
+                std.log.info("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} exchanges its rows", .{li});
+            } else std.log.warn("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} keeps the projections' gather: no peer projection a decode round can use", .{li});
+        };
         m.host_pos = try a.alloc(i64, m.prefill_chunk);
         m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
@@ -1023,6 +1035,7 @@ pub const Model = struct {
             .draft_head = m.draft_head,
             .round_index = m.round_index,
             .split_keys = m.split_keys,
+            .round_engram = m.round_engram,
         });
         return id;
     }
@@ -1048,6 +1061,8 @@ pub const Model = struct {
         if (!m.dense_kernel) return;
         const n = hip_load.denseForms(&m.w);
         std.log.info("dsv41: TF_DS_DENSE_KERNEL=1: {d} dense linears of {d} of the {d} layers (the drafter's too){s} on exl3.glinear_rp up to {d} rows and exl3.glinear_r above", .{ n.linears, n.layers, n.of, if (n.head) " and the head" else "", exl3_linear.low_rows });
+    }
+
     /// TF_COLL_FOLD_LATE into tri_hc.late_rows, after the two settings it needs; refused beside TF_DS_COLL_TIME.
     fn resolveCollFoldLate(has_kernel: bool) error{BadSetting}!void {
         tri_hc.late_rows = 0;
@@ -1093,6 +1108,7 @@ pub const Model = struct {
         round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after it, only when on
         split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: " index_split_keys=1|check" last, only when on
         coll_fold_late: usize = 0, // TF_COLL_FOLD_LATE (tri_hc.late_rows): " coll_fold_late=N" last, only when on
+        round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" last, only when on
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1115,6 +1131,11 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
+        const re = switch (p.round_engram) {
+            .off => "",
+            .split => " round_engram_rows=1",
+            .check => " round_engram_rows=check",
+        };
         const ri = switch (p.round_index) {
             .off => "",
             .split => " round_index_rows=1",
@@ -1133,7 +1154,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1147,6 +1168,7 @@ pub const Model = struct {
             ri,
             sk,
             late,
+            re,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -2094,6 +2116,7 @@ pub const Model = struct {
         if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
         if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
         if (m.round_index == .check or m.split_keys == .check) try round.checkIndexRows(e, &m.rd);
+        if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {
@@ -2390,6 +2413,15 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     try std.testing.expectEqualStrings(stock ++ " round_index_rows=check index_split_keys=1", try Model.planText(&buf, p));
     p.split_keys = .check;
     try std.testing.expectEqualStrings(stock ++ " round_index_rows=check index_split_keys=check", try Model.planText(&buf, p));
+    p.split_keys = .off;
+    // TF_DS_ROUND_ENGRAM_ROWS: nothing when off (above), last when on
+    p.round_index = .off;
+    p.head_argmax = .check;
+    p.round_engram = .split;
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=check round_engram_rows=1", try Model.planText(&buf, p));
+    p.head_argmax = .on;
+    p.round_engram = .check;
+    try std.testing.expectEqualStrings(stock ++ " round_engram_rows=check", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2471,8 +2503,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .round_index = .check,
         .split_keys = .check,
         .coll_fold_late = 64,
+        .round_engram = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
