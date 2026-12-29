@@ -37,6 +37,7 @@ resolve() {
     serve_cmd
     printf 'ENV %s\n' "${SERVE_ENV[@]}"
     printf 'CMD %s\n' "${SERVE_CMD[@]}"
+    echo "PIN $ENGINE_CPUS"
   ) 2>&1
 }
 
@@ -63,8 +64,17 @@ for r in 0 1; do
   check "CARD=0 exports nothing whatever the other keys say (rank $r)" 0 "ENV TF_DS_AUX=.*" ".*(CARD|card).*" $r CARD=0 CARD_LIB=x CARD_PORT=x CARD_SEND_CPU=1 HEAD_ARGMAX=check
   check "the switch on rank $r" 0 "ENV TF_DS_CARD=1" "" $r CARD=1
   check "the port's default on rank $r" 0 "ENV TF_DS_CARD_PORT=29652" "" $r CARD=1
-  check "the sender's core on rank $r" 0 "ENV TF_DS_CARD_SEND_CPU=22" "" $r CARD=1
-  check "the receiver's core on rank $r" 0 "ENV TF_DS_CARD_RECV_CPU=23" "" $r CARD=1
+  check "the sender's core on rank $r" 0 "ENV TF_DS_CARD_SEND_CPU=2" "" $r CARD=1
+  check "the receiver's core on rank $r" 0 "ENV TF_DS_CARD_RECV_CPU=3" "" $r CARD=1
+  check "the second cable's address on rank $r" 0 "ENV TF_DS_CARD_IP2=10.40.1.1" "" $r CARD=1 TP_STRIPE=10.40.1.1
+  check "its sender's core on rank $r" 0 "ENV TF_DS_CARD_SEND_CPU2=4" "" $r CARD=1 TP_STRIPE=10.40.1.1
+  check "its receiver's core on rank $r" 0 "ENV TF_DS_CARD_RECV_CPU2=5" "" $r CARD=1 TP_STRIPE=10.40.1.1
+  check "one cable when it is empty (rank $r)" 0 "ENV TF_DS_CARD=1" "ENV TF_DS_CARD_(IP2|SEND_CPU2|RECV_CPU2)=.*" $r CARD=1 TP_STRIPE=10.40.1.1 CARD_IP2=
+  check "the engine's cores with the card on rank $r" 0 "PIN 0,1,8-17,24-31" "" $r CARD=1
+  check "the engine's cores without it on rank $r" 0 "PIN 0-3" "" $r CARD=0 CARD_ENGINE_CPUS=4 ENGINE_CPUS=0-3
+  check "the check mode on rank $r" 0 "ENV TF_DS_CARD_CHECK=1" "" $r CARD=1 CARD_CHECK=1 SERVE_PORT=18731
+  check "no check mode by default (rank $r)" 0 "ENV TF_DS_CARD=1" "ENV TF_DS_CARD_CHECK=.*" $r CARD=1
+  check "the check mode refused on 8731 (rank $r)" 1 ".*CARD_CHECK is a test setting: refused on port 8731.*" "" $r CARD=1 CARD_CHECK=1 SERVE_PORT=8731
   check "EDIT refused on rank $r" 1 ".*cannot serve EDIT's weights.*" "" $r CARD=1 EDIT=/x
 done
 check "the driver's library on rank 0" 0 "ENV TF_DS_CARD_LIB=/usr/local/lib/strixfold-card/driver/lib/libcuda.so.1" "" 0 CARD=1
@@ -77,9 +87,18 @@ check "the transport's port refused" 1 ".*among the transport's ports.*" "" 0 CA
 check "the control port refused" 1 ".*among the transport's ports.*" "" 0 CARD=1 CARD_PORT=29620
 check "a bad port refused" 1 ".*CARD_PORT must be a port.*" "" 0 CARD=1 CARD_PORT=70000
 check "CARD=2 refused" 1 ".*CARD must be 0 or 1.*" "" 0 CARD=2
-check "an engine core refused" 1 ".*CARD_SEND_CPU 12 is one of ENGINE_CPUS.*" "" 0 CARD=1 CARD_SEND_CPU=12
+two=TP_STRIPE=10.40.1.1
+check "cores of the config's" 0 "ENV TF_DS_CARD_RECV_CPU2=21" "" 1 CARD=1 $two CARD_SEND_CPU=4 CARD_RECV_CPU=20 CARD_SEND_CPU2=5 CARD_RECV_CPU2=21 CARD_ENGINE_CPUS=0-3,8-19,24-31
+check "an engine list of the config's" 0 "PIN 0-3,8-19,24-31" "" 1 CARD=1 $two CARD_SEND_CPU=4 CARD_RECV_CPU=20 CARD_SEND_CPU2=5 CARD_RECV_CPU2=21 CARD_ENGINE_CPUS=0-3,8-19,24-31
+check "an engine core refused" 1 ".*CARD_SEND_CPU 12 is one of CARD_ENGINE_CPUS.*" "" 0 CARD=1 CARD_SEND_CPU=12
+check "an engine core refused for the second cable" 1 ".*CARD_RECV_CPU2 12 is one of CARD_ENGINE_CPUS.*" "" 0 CARD=1 $two CARD_RECV_CPU2=12
 check "a proxy core refused" 1 ".*CARD_RECV_CPU 6 is a proxy thread's core.*" "" 0 CARD=1 CARD_RECV_CPU=6
-check "one core for both threads refused" 1 ".*must differ.*" "" 0 CARD=1 CARD_SEND_CPU=23
+check "one core for two threads refused" 1 ".*CARD_SEND_CPU2 3 is another link thread's core.*" "" 0 CARD=1 $two CARD_SEND_CPU2=3
+check "a bad engine list refused" 1 ".*must be a taskset list.*" "" 0 CARD=1 CARD_ENGINE_CPUS=0-
+check "a bad address refused" 1 ".*CARD_IP2 must be.*" "" 0 CARD=1 CARD_IP2=usb4b
+check "four ports that reach the control port refused" 1 ".*29617 to 29620 is among the transport's ports.*" "" 0 CARD=1 $two CARD_PORT=29617
+check "the server's port refused" 1 ".*holds SERVE_PORT 18731.*" "" 0 CARD=1 $two SERVE_PORT=18731 CARD_PORT=18730
+check "CARD_CHECK=2 refused" 1 ".*CARD_CHECK must be 1 or empty.*" "" 0 CARD=1 CARD_CHECK=2
 check "a bad core refused" 1 ".*CARD_SEND_CPU must be a core number.*" "" 0 CARD=1 CARD_SEND_CPU=a
 check "WORLD=1 refused" 1 ".*TP2 pair.*" "" 0 CARD=1 WORLD=1
 check "ROUND_ROWS=17 refused" 1 ".*at most 16 ROUND_ROWS.*" "" 0 CARD=1 ROUND_ROWS=17 GRAPHS=0
