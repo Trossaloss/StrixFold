@@ -33,6 +33,11 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
 };
 
+/// The kernels of the decode rounds' card (zig/kernels/cuda/dsv41_card), with the flags their tests build them with
+/// (tools/dsv41-cuda/chain/build.py): none of torch's defines.
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route" };
+const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
+
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
 const torch_flags = [_][]const u8{
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -42,6 +47,55 @@ const torch_flags = [_][]const u8{
     "--expt-relaxed-constexpr",
     "-std=c++20",
 };
+
+fn nvccVersion(b: *std.Build, nvcc: []const u8) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{ nvcc, "--version" });
+    run.has_side_effects = true;
+    return run.captureStdOut(.{});
+}
+
+/// What a dsv41 module needs to open the card (families/dsv41/card/card.zig): the CUDA runtime without its own kernels
+/// (libcuda is a dlopen) and `card_kernels`, a declaration for each fatbin.
+pub const Card = struct {
+    cuda: *std.Build.Module,
+    kernels: *std.Build.Module,
+
+    pub fn addTo(c: Card, m: *std.Build.Module) void {
+        m.addImport("cuda", c.cuda);
+        m.addImport("card_kernels", c.kernels);
+    }
+};
+
+/// The card's half of a build, from its own options (the other CUDA kernels are not built with it); null with neither.
+pub fn cardOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Card {
+    const nvcc = b.option([]const u8, "card-nvcc", "nvcc for the DeepSeek-V4.1 card's kernels: the HIP server is then built with CARD=1's half");
+    const prebuilt = b.option([]const u8, "card-fatbins", "instead of -Dcard-nvcc: absolute directory of the card's prebuilt <name>.fatbin files");
+    const sms = b.option([]const u8, "card-sm", "SASS targets of the card's kernels, comma separated (default 86,89: RTX 3080, RTX 4090)") orelse "86,89";
+    if (nvcc == null and prebuilt == null) return null;
+    if (nvcc != null and prebuilt != null) @panic("-Dcard-nvcc and -Dcard-fatbins: one of them");
+    const step = b.step("dsv41-card-fatbins", "The card's fatbins alone into zig-out/card-fatbins (-Dcard-fatbins takes that directory)");
+    const files = b.addWriteFiles();
+    const version = if (nvcc) |tool| nvccVersion(b, tool) else null;
+    var root: []const u8 = "";
+    for (card_kernels) |name| {
+        const file = b.fmt("{s}.fatbin", .{name});
+        const image = if (nvcc) |tool|
+            fatbinWith(b, tool, version.?, &card_flags, .{ .name = name, .src = b.fmt("dsv41_card/{s}", .{name}), .flags = &.{} }, sms)
+        else
+            b.graph.cwdRelativePath(b.pathJoin(&.{ prebuilt.?, file }));
+        _ = files.addCopyFile(image, file);
+        root = b.fmt("{s}pub const {s} align(16) = @embedFile(\"{s}\").*;\n", .{ root, name, file });
+        step.dependOn(&b.addInstallFile(image, b.fmt("card-fatbins/{s}", .{file})).step);
+    }
+    return .{ .cuda = runtime(b, target, optimize, &.{}), .kernels = b.createModule(.{ .root_source_file = files.add("card_kernels.zig", root) }) };
+}
+
+/// `card_build` of a dsv41 module: whether it has `cuda` and `card_kernels` for card/card.zig (rank 1 and the tools: no).
+pub fn cardBuild(b: *std.Build, on: bool) *std.Build.Module {
+    const o = b.addOptions();
+    o.addOption(bool, "on", on);
+    return o.createModule();
+}
 
 /// core/stagger.zig, the segment schedule the Metal and CUDA runners share, as its own module (no imports).
 fn stagger(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -85,11 +139,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files to embed");
     const sms = b.option([]const u8, "sm", "SASS targets, comma separated (121; later 120,89)") orelse "121";
     // the compiler's version text is an input of every fatbin, so a new nvcc rebuilds them all
-    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) blk: {
-        const run = b.addSystemCommand(&.{ nvcc.?, "--version" });
-        run.has_side_effects = true;
-        break :blk run.captureStdOut(.{});
-    } else null;
+    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) nvccVersion(b, nvcc.?) else null;
     var images: [kernels.len]?std.Build.LazyPath = @splat(null);
     const fatbin_step = b.step("fatbins", "Build and install the CUDA kernel fatbins alone");
     for (kernels, &images) |k, *image| {
@@ -177,6 +227,7 @@ fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // DeepSeek-V4.1-Flash (our port): its module reads the runtime and the lane core, as Nemotron's does
     const dsv41 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/dsv41.zig"), .target = target, .optimize = optimize, .link_libc = true });
     dsv41.addImport("cuda", cuda);
+    dsv41.addImport("card_build", cardBuild(b, false));
     // the family's backend-neutral GPU module over this runtime (zig/src/gpu/cuda_facade.zig, tools/dsv41-hip/ADAPTER.md D1)
     const gpu = b.createModule(.{ .root_source_file = b.path("zig/src/gpu/cuda_facade.zig"), .target = target, .optimize = optimize, .link_libc = true });
     gpu.addImport("cuda", cuda);
@@ -319,9 +370,13 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
 
 /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
 fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kernel, sms: []const u8) std.Build.LazyPath {
+    return fatbinWith(b, nvcc, version, &torch_flags, k, sms);
+}
+
+fn fatbinWith(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, base: []const []const u8, k: Kernel, sms: []const u8) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ nvcc, "-fatbin" });
     run.addFileInput(version);
-    run.addArgs(&torch_flags);
+    run.addArgs(base);
     run.addArgs(k.flags);
     const a = if (k.arch_specific) "a" else "";
     var it = std.mem.tokenizeScalar(u8, sms, ',');
