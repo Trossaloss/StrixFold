@@ -61,6 +61,15 @@ typedef struct {
 #define TF_DS_CARD_GATE_PARTS_BLOCK 128
 #define TF_DS_CARD_GATE_PARTS_GX 24
 #define TF_DS_CARD_GATE_PARTS_GY 10
+/* The fastest router measured, at every row count: tf_ds_card_gate_logits, then tf_ds_card_route_parts with kc 0 and s =
+ * lg. No scratch. Its logits are not the iGPUs' bits (gate_route's and gate_parts' are); their error is no larger.
+ *   tf_ds_card_gate_logits   lg fp32 [R, 384] = x . w^T; block 128, grid (384, ceil(R / 4)) */
+typedef struct {
+    uint64_t x, w, lg; /* x bf16 [R, xs] and w fp16 [384, 5120], 16-byte aligned */
+    int64_t xs;        /* elements between rows, a multiple of 8 */
+    int32_t rows, pad0;
+} tf_ds_card_gate_logits_args;
+#define TF_DS_CARD_GATE_LOGITS_BLOCK 128
 typedef struct {
     uint64_t s, bias, pick, wts;
     float scale;
@@ -118,7 +127,8 @@ typedef struct {
 #define TF_DS_CARD_ARGMAX_SCRATCH(rows) ((uint64_t)(rows) * 16)
 #define TF_DS_CARD_HEAD_ARGMAX_BLOCK 256
 typedef struct {
-    uint64_t logits, out, scratch; /* scratch: TF_DS_CARD_TOPK_SCRATCH(R, n) bytes, 8-byte aligned, zero at rest */
+    uint64_t logits, out, scratch; /* scratch: TF_DS_CARD_TOPK_SCRATCH(R, n) bytes, 8-byte aligned, zero at rest;
+                                      n at most 131072 (32 tiles) */
     int64_t ld, stride;            /* floats; bytes (528 at want 64) */
     int32_t n, rows, want, first;
 } tf_ds_card_head_topk_args;
