@@ -13,6 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   unset CAPTURE_DIR CAPTURE   # test keys (below): only the config sets them, never the shell that starts the rank
+  unset CARD CARD_LIB CARD_WEIGHTS CARD_PORT CARD_SEND_CPU CARD_RECV_CPU   # the same
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -246,6 +247,67 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+  serve_card_load
+}
+
+# serve_card_load: CARD=1 (decode rounds on an NVIDIA card beside rank 0's iGPU) with its other keys' defaults, and the
+# settings that cannot run with it refused. CARD unset, empty or 0: nothing is exported, whatever the other keys say.
+serve_card_load() {
+  CARD=${CARD:-0}
+  case $CARD in 0|1) ;; *) die "CARD must be 0 or 1, not $CARD";; esac
+  [ "$CARD" = 1 ] || return 0
+  local v
+  [ "$WORLD" = 2 ] || die "CARD=1 runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+  # the shared memory's sizes (card/slab.zig max_rows, card/api.zig max_streams)
+  [ "$ROUND_ROWS" -le 16 ] || die "CARD=1 takes at most 16 ROUND_ROWS, not $ROUND_ROWS"
+  [ "$STREAMS" -le 16 ] || die "CARD=1 takes at most 16 STREAMS, not $STREAMS"
+  # neither the card's weight file nor its kernels have the edit
+  [ -z "$EDIT" ] || die "CARD=1 cannot serve EDIT's weights: empty EDIT, or CARD=0"
+  # what compares or writes the buffers of a round on the iGPUs has none to read
+  for v in HEAD_ARGMAX INDEX_TILE_SELECT ROUND_INDEX_ROWS INDEX_SPLIT_KEYS ROUND_ENGRAM_ROWS DENSE_FUSE; do
+    [ "${!v}" != check ] || die "CARD=1 cannot run $v=check (it checks the iGPUs' rounds): set $v to another value, or CARD=0"
+  done
+  for v in ROUND_LOGITS_SHA WINDOW_LOGITS CAPTURE_DIR; do
+    case ${!v:-} in ""|0) ;; *) die "CARD=1 cannot run $v (it reads the iGPUs' rounds): empty $v, or CARD=0";; esac
+  done
+  # libcuda and the joined weight file, on rank 0's box; the ranks' second connection: its port (the transport's own are
+  # TP_PORT + 16 and on) and its two spinning threads' cores, on both
+  CARD_LIB=${CARD_LIB:-/usr/local/lib/strixfold-card/driver/lib/libcuda.so.1}
+  CARD_WEIGHTS=${CARD_WEIGHTS:-'$HOME/models/tf-port/card-nixlab1214-31507125/card.bin'}
+  for v in CARD_LIB CARD_WEIGHTS; do
+    eval "$v=\"${!v}\""
+    [[ ${!v} = /* ]] || die "$v must be an absolute path, not ${!v}"
+  done
+  CARD_PORT=${CARD_PORT:-$((TP_PORT + 32))} CARD_SEND_CPU=${CARD_SEND_CPU:-22} CARD_RECV_CPU=${CARD_RECV_CPU:-23}
+  [[ $CARD_PORT =~ ^[1-9][0-9]{3,4}$ ]] && [ "$CARD_PORT" -le 65535 ] || die "CARD_PORT must be a port from 1000 to 65535, not $CARD_PORT"
+  { [ "$CARD_PORT" -gt "$TP_PORT" ] && [ "$CARD_PORT" -ge $((${TP_DATA_PORT:-$((TP_PORT + 16))} + 16)) ]; } || [ "$CARD_PORT" -lt "$TP_PORT" ] ||
+    die "CARD_PORT $CARD_PORT is among the transport's ports (TP_PORT $TP_PORT, data from ${TP_DATA_PORT:-$((TP_PORT + 16))})"
+  for v in CARD_SEND_CPU CARD_RECV_CPU; do
+    [[ ${!v} =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "$v must be a core number, not ${!v}"
+    [ "${!v}" != "$COLL_PROXY_CPU" ] && [ "${!v}" != "${COLL_PROXY_CPU2:-7}" ] || die "$v ${!v} is a proxy thread's core (COLL_PROXY_CPU, COLL_PROXY_CPU2)"
+    ! serve_cpu_in "${!v}" "${ENGINE_CPUS:-}" || die "$v ${!v} is one of ENGINE_CPUS ($ENGINE_CPUS): the link's threads spin and need cores of their own"
+  done
+  [ "$CARD_SEND_CPU" != "$CARD_RECV_CPU" ] || die "CARD_SEND_CPU and CARD_RECV_CPU must differ (both $CARD_SEND_CPU)"
+}
+
+# serve_cpu_in CPU LIST: whether CPU is in a taskset list (0-5,8-21).
+serve_cpu_in() {
+  local part
+  for part in ${2//,/ }; do [ "$1" -ge "${part%-*}" ] && [ "$1" -le "${part#*-}" ] && return 0; done
+  return 1
+}
+
+# serve_card_check (CARD=1): rank 0's build has the card's half, and the driver, its device files and the weight file are
+# there (the engine checks the file's bytes). Rank 1 has no card.
+serve_card_check() {
+  [ "$RANK" = 0 ] || return 0
+  local f
+  grep -aqw cuInit "$BIN/tensorfold-native" || die "rank 0: CARD=1 needs a server built with the card's kernels (zig build native-hip -Dcard-nvcc=...): $BIN/tensorfold-native is not"
+  [ -r "$CARD_LIB" ] || die "rank 0: CARD=1 needs the NVIDIA driver's library, not readable here: CARD_LIB $CARD_LIB"
+  [ -f "$CARD_WEIGHTS" ] && [ -r "$CARD_WEIGHTS" ] || die "rank 0: CARD=1 needs the card's weight file (tf-dsv41-card-cache makes it), not readable here: CARD_WEIGHTS $CARD_WEIGHTS"
+  for f in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
+    [ -c "$f" ] && [ -r "$f" ] && [ -w "$f" ] || die "rank 0: CARD=1 needs $f, not usable here: is the card on and its driver loaded (systemctl status strixfold-card on $(hostname))?"
+  done
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -325,6 +387,7 @@ if need_report == "1":
                  f"{r.get('manifest_sha256', 'not recorded')}; wanted pass for rank {rank} and manifest {sha}")
 PY
   [ "$TRANSPORT" = rdma ] && serve_rdma_check
+  [ "$CARD" = 0 ] || serve_card_check
   return 0
 }
 
@@ -467,6 +530,11 @@ serve_env() {
   if [ -n "$CAPTURE_DIR" ]; then
     [ -d "$CAPTURE_DIR" ] && [ -z "$(ls -A "$CAPTURE_DIR")" ] || die "rank $RANK: CAPTURE_DIR $CAPTURE_DIR must be there and empty"
     SERVE_ENV+=(TF_DS_CAPTURE_DIR="$CAPTURE_DIR" TF_DS_CAPTURE="$CAPTURE")
+  fi
+  # the decode rounds on rank 0's card, both ranks alike (the handshake's plan says card=1); nothing at all when off
+  if [ "$CARD" = 1 ]; then
+    SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
+    [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS")
   fi
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
