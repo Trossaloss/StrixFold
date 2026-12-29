@@ -390,6 +390,7 @@ extern "C" __global__ __launch_bounds__(NT, 2) void tf_ds_card_hc_coef(tf_ds_car
 }
 
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_hc_post(tf_ds_card_hc_args a) {
+    if (a.np <= 0) return;   // nothing pending: xo is not written
     const int row = blockIdx.x / NQ, col = (blockIdx.x % NQ) * 1024 + threadIdx.x * 4;
     Quad q;
     load_quad(a.g, a.np, a.x, row, col, q);
