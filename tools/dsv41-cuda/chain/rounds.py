@@ -545,14 +545,18 @@ def reuse(a):
     sets = [[(A, 16)], [(F, 3), (E, 2), (B, 4), (A, 3)], [(A, 2)], [(B, 5), (A, 4)], [(A, 1)]]
     ref = [r.ref(r.desc(w, False)) for w in sets]
     n, bad, t0, rng, long = 0, [], time.time(), np.random.default_rng(1), 0
-    while time.time() - t0 < a.seconds:
-        i = n % len(sets)
+    each = [0] * len(sets)
+    while n < a.rounds if a.rounds else time.time() - t0 < a.seconds:
+        i = 3 if n % 2 else (0, 1, 2, 4)[n // 2 % 4]                     # (half on B 5 + A 4: the one that differed once, before the RAM was slowed)
+        each[i] += 1
         k = dict(delay_us=int(rng.choice([0, 5, 30, 150, 600])), card_delay_us=int(rng.choice([0, 10, 100, 500])), seed=int(rng.integers(1 << 30)), early=int(rng.integers(2)), land_after=int(rng.integers(2)))
         x = r.against(ref[i], r.desc(sets[i]), host=2, **k)
         long = max(long, r.res.us)
         n += 1
         bad += [(i, k, x[:8])] if x else []
-    say(not bad, f"{n} rounds ({n * 40 * 2} layer hand-overs a buffer at most) with random delays of up to 600 us in every host step and copy and 500 us on the card's streams: {bad[:3] or 'every result has the reference bits'}; the longest round {long / 1e3:.0f} ms")
+        if n % 1000 == 0:
+            print(f"{n} rounds, {len(bad)} differ, {time.time() - t0:.0f} s", flush=True)
+    say(not bad, f"{n} rounds, {each[3]} of them B 5 + A 4 ({n * 40 * 2} layer hand-overs a buffer at most) with random delays of up to 600 us in every host step and copy and 500 us on the card's streams: {bad[:3] or 'every result has the reference bits'}; the longest round {long / 1e3:.0f} ms")
     hits = [r.round(r.desc(sets[1]), host=2, broken=6, delay_us=30, seed=i) or r.res.reread for i in range(5)]
     say(all(hits), f"the same with one read after RET: changed values {hits}")
     return say.end(r)
@@ -655,6 +659,7 @@ if __name__ == "__main__":
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--ref")
     p.add_argument("--seconds", type=int, default=120)
+    p.add_argument("--rounds", type=int, default=0, help="reuse: this many rounds instead of --seconds")
     p.add_argument("--wait-ms", type=int, default=300)
     for n in ("engram", "early", "fifo"):
         p.add_argument("--" + n, action="store_true")
