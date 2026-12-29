@@ -14,12 +14,15 @@ const round = @import("../round.zig");
 const config = @import("../config.zig");
 const coll = @import("../coll.zig");
 const model = @import("../model.zig");
+const lanes = @import("../lanes.zig");
+const link = @import("../link.zig");
+const Stream = @import("lanes").Stream;
 const slab = api.slab;
 const Model = model.Model;
 const t = std.testing;
 const gpa = std.heap.c_allocator;
 
-const Ev = enum { image, pool, begin, queue_round, launches, card_finish, link_finish, card_check, coll_check, card_logits, upload, sync };
+const Ev = enum { image, pool, begin, queue_round, launches, card_finish, link_finish, card_check, coll_check, card_logits, upload, sync, image_back, pool_back, push, pull, kept };
 
 /// What happened, a run of equal events once, and the call to fail.
 const Log = struct {
@@ -82,6 +85,9 @@ const Rig = struct {
         r.f.driver.api.hipMemcpyHtoDAsync = upload;
         r.f.driver.api.hipMemcpyDtoHAsync = download;
         r.f.driver.api.hipMemcpyDtoH = copyBack;
+        r.f.driver.api.hipMemcpyDtoDAsync = across;
+        r.f.driver.api.hipMalloc = malloc;
+        r.f.driver.api.hipFree = free;
         r.f.driver.api.hipStreamQuery = idle;
         r.f.driver.api.hipStreamSynchronize = synchronize;
         r.log = .{ .gpa = gpa };
@@ -150,7 +156,7 @@ const Rig = struct {
             .mem = mem,
             .hip = 0x40000000,
             .kernels = .{ .take = fun(&r.f.driver, 0x100), .give = fun(&r.f.driver, 0x200), .give1 = fun(&r.f.driver, 0x300), .tail = fun(&r.f.driver, 0x400) },
-            .link = .{ .ptr = r, .vtable = &.{ .begin = begin, .finish = linkFinish, .push = undefined, .pull = undefined, .close = nothing } },
+            .link = .{ .ptr = r, .vtable = &.{ .begin = begin, .finish = linkFinish, .push = push, .pull = pull, .close = nothing } },
             .card = if (rank == 0) .{ .ptr = r, .vtable = &.{ .queueRound = queueRound, .finish = cardFinish, .check = cardCheck, .logits = cardLogits, .image = image, .pool = poolRows, .close = nothing } } else null,
             .embed = r.embed,
         } };
@@ -251,16 +257,48 @@ const Rig = struct {
         for (std.mem.bytesAsSlice(f32, now.j.side.mem.mem[slab.logits_off..][0 .. rows * slab.logits_row]), 0..) |*v, i| v.* = @floatFromInt(i % 1000);
     }
     fn image(_: *anyopaque, dir: api.Card.Dir, _: usize, _: usize) anyerror!void {
-        std.debug.assert(dir == .to_card);
-        try Log.note(.image);
+        try Log.note(if (dir == .to_card) .image else .image_back);
     }
-    fn poolRows(_: *anyopaque, _: api.Card.Dir, _: usize, _: usize, _: usize, _: usize) anyerror!void {
-        try Log.note(.pool);
+    fn poolRows(_: *anyopaque, dir: api.Card.Dir, _: usize, _: usize, _: usize, _: usize) anyerror!void {
+        try Log.note(if (dir == .to_card) .pool else .pool_back);
     }
     fn collCheck(_: *anyopaque) coll.Error!void {
         Log.note(.coll_check) catch return error.CollectiveFailed;
     }
     fn nothing(_: *anyopaque) void {}
+    fn across(_: ?*anyopaque, _: ?*anyopaque, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+        Log.note(.kept) catch return gpu.abi.error_not_ready;
+        return 0;
+    }
+    fn malloc(p: *?*anyopaque, _: usize) callconv(.c) gpu.abi.Result {
+        p.* = @ptrFromInt(0x50000000);
+        return 0;
+    }
+    fn free(_: ?*anyopaque) callconv(.c) gpu.abi.Result {
+        return 0;
+    }
+
+    // rank 0's messages on the card's link, as rank 1 finds them
+    const Msg = struct { site: slab.Site, len: usize, head: [32]u8 };
+    var wire: std.ArrayList(Msg) = .empty;
+    /// The end of the control link where rank 1 reads: the frame must be in it before the first message.
+    var control: std.c.fd_t = -1;
+
+    fn push(_: *anyopaque, site: slab.Site, bytes: []const u8) coll.Error!void {
+        var b: [1]u8 = undefined;
+        std.debug.assert(std.c.recv(control, &b, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT) == 1);
+        Log.note(.push) catch return error.PeerLost;
+        var m: Msg = .{ .site = site, .len = bytes.len, .head = @splat(0) };
+        @memcpy(m.head[0..@min(32, bytes.len)], bytes[0..@min(32, bytes.len)]);
+        wire.append(gpa, m) catch return error.CollectiveFailed;
+    }
+    fn pull(_: *anyopaque, site: slab.Site, out: []u8) coll.Error!void {
+        Log.note(.pull) catch return error.PeerLost;
+        if (wire.items.len == 0) return error.Timeout;
+        const m = wire.orderedRemove(0);
+        if (m.site != site or m.len != out.len) return error.Mismatch;
+        @memcpy(out[0..@min(32, out.len)], m.head[0..@min(32, out.len)]);
+    }
 
     fn verify(r: *Rig, rows: round.Rows, head: round.HeadMode) !void {
         return r.m.verify(rows, &.{ false, false }, .none, head);
@@ -452,6 +490,175 @@ test "verify failing between the round and its end leaves nothing of the round r
     try t.expectError(error.NotReady, r.verify(Two.rows(), .argmax));
     try Log.expect(rank0_order[0 .. rank0_order.len - 1]);
     try t.expect(!r.j.live and !r.j.side.mem.failed());
+}
+
+/// Both ranks after a first round, slot 3 a reply past its prompt of 100, the control link a socket pair.
+const Chat = struct {
+    r: [2]Rig,
+    sv: [2]std.c.fd_t,
+    ln: lanes.Lanes,
+    s: Stream,
+
+    fn init(x: *Chat) !void {
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &x.sv));
+        Rig.control = x.sv[1];
+        Rig.wire = .empty;
+        for (&x.r, 0..) |*r, rank| {
+            try r.init(@intCast(rank));
+            try r.verify(Two.rows(), .argmax);
+            const m = &r.m;
+            m.io = t.io;
+            m.cfg = r.c;
+            m.world = 2;
+            m.fan = .{};
+            m.fan.links[0] = .{ .fd = x.sv[rank] };
+            m.pool_cap = cap;
+            m.snap_spare = null;
+            m.snap_reuse = false;
+            m.short = null;
+            m.ahead = null;
+            m.ahead_planned = false;
+            m.fill_seq = &.{};
+        }
+        x.ln = .{ .gpa = gpa, .m = &x.r[0].m, .peer = x.r[0].m.fan.links[0] };
+        x.s = try Stream.init(gpa, .{ .id = "chat", .prompt = &@as([100]u32, @splat(5)), .max_new = 1000 });
+        try x.s.context.appendNTimes(gpa, 6, 400);
+        try x.ln.streams.put(gpa, &x.s, .{ .slot = 3, .base = 8192, .end = 10240 });
+        x.on(0);
+    }
+
+    fn deinit(x: *Chat) void {
+        for (x.ln.snaps.items) |sn| {
+            sn.buf.free();
+            gpa.destroy(sn);
+        }
+        x.ln.snaps.deinit(gpa);
+        x.ln.streams.deinit(gpa);
+        x.ln.wire.deinit(gpa);
+        x.s.deinit(gpa);
+        Rig.wire.deinit(gpa);
+        for ([_]usize{ 1, 0 }) |i| x.r[i].deinit();
+        for (x.sv) |fd| _ = std.c.close(fd);
+    }
+
+    fn on(x: *Chat, rank: usize) void {
+        Rig.now = &x.r[rank];
+        Log.reset();
+    }
+
+    /// The reply reached cache_len, and the lane core keeps its state at `at`.
+    fn save(x: *Chat, cache_len: usize, at: u32) !void {
+        x.s.cache_len = cache_len;
+        _ = try lanes.Lanes.snapSave(&x.ln, &x.s, at);
+    }
+
+    /// Rank 1 takes what rank 0 sent so far, by its own loop, and stops.
+    fn follow(x: *Chat) !void {
+        var done: [9]u8 = undefined;
+        done[0] = 9;
+        std.mem.writeInt(u64, done[1..], x.ln.step, .little);
+        try x.r[0].m.fan.links[0].?.send(&done);
+        x.on(1);
+        try lanes.follow(gpa, &x.r[1].m);
+    }
+
+    fn move(i: usize) api.state.Move {
+        return std.mem.bytesToValue(api.state.Move, &Rig.wire.items[i].head);
+    }
+};
+
+test "a state kept inside a reply: the card's rows since the last one reach both ranks' HIP before it is copied" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var x: Chat = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.save(130, 128);
+    // (push checks that rank 1 has the frame already)
+    try Log.expect(&.{ .push, .image_back, .push, .pool_back, .push, .kept });
+    try t.expectEqual(3, Rig.wire.items.len);
+    try t.expectEqual(api.state.Move{ .slot = 3, .base = 8192, .from = 100, .to = 128 }, Chat.move(0));
+    Log.reset();
+    try x.save(258, 256);
+    try Log.expect(&.{ .push, .image_back, .push, .pool_back, .push, .kept });
+    try t.expectEqual(api.state.Move{ .slot = 3, .base = 8192, .from = 128, .to = 256 }, Chat.move(3));
+    try x.follow();
+    try Log.expect(&.{ .pull, .kept, .pull, .kept, .sync }); // each state's bytes first, then its copy
+    try t.expectEqual(0, Rig.wire.items.len);
+    for (&x.r) |*r| try t.expect(r.j.side.slots[3].owner == .card and r.j.side.slots[3].hip_to == 256 and !r.j.side.mem.failed());
+}
+
+test "a state of a prompt, or with the card off, is copied as ever: no byte on the card's link" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |card| {
+        var x: Chat = undefined;
+        try x.init();
+        defer x.deinit();
+        for (&x.r) |*r| if (card) try r.m.fillBegin(3, 8192) else {
+            r.m.card = null;
+        };
+        x.on(0);
+        try x.save(130, 128);
+        try Log.expect(&.{.kept});
+        try x.follow();
+        try t.expectEqual(0, Rig.wire.items.len);
+        try t.expect(Log.got[0] == .kept);
+    }
+}
+
+test "a move that fails while a reply's state is kept ends the pair: nothing copied, nothing kept, no drop sent" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var x: Chat = undefined;
+    try x.init();
+    defer x.deinit();
+    Log.fail = .image_back;
+    try t.expectError(error.CollectiveFailed, x.save(130, 128));
+    try t.expect(x.ln.snaps.items.len == 0 and x.r[0].j.side.mem.failed());
+    for (Log.got[0..Log.n]) |e| try t.expect(e != .kept);
+    try t.expectEqual(1, x.ln.step); // the snap_save frame alone
+    try t.expectEqual(1, Rig.wire.items.len); // rank 1 gets the Move and no more
+    try t.expectError(error.CollectiveFailed, x.follow());
+    for (Log.got[0..Log.n]) |e| try t.expect(e != .kept);
+}
+
+test "land's limit: Engram reads that do not come end the round at the slab's limit" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.init(0);
+    defer r.deinit();
+    // a batch that waits for one read more than were sent: as a drive that never answers
+    const Stuck = struct {
+        fn queueRound(_: *anyopaque, _: *const slab.Desc) anyerror!void {
+            var it = Rig.now.j.aio.?.batches.valueIterator();
+            while (it.next()) |b| b.left += 1;
+        }
+    };
+    var vt = r.j.side.card.?.vtable.*;
+    vt.queueRound = Stuck.queueRound;
+    r.j.side.card.?.vtable = &vt;
+    const t0 = std.Io.Timestamp.now(t.io, .awake);
+    try t.expectError(error.CollectiveFailed, r.verify(Two.rows(), .argmax));
+    const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds, std.time.ns_per_ms);
+    try t.expect(ms >= 50 and ms < 5000);
+    const f = r.j.side.mem.fault(.host).?;
+    try t.expect(f.why == .timeout and f.at == .engram and f.layer == r.c.engram_layers.slice()[0]);
+    var it = r.j.aio.?.batches.valueIterator();
+    while (it.next()) |b| b.left -= 1; // (deinit waits for the rest)
+}
+
+test "while the ranks open, a rank whose peer ends hears it at once; a frame of another length is refused" {
+    var sv: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    const a: link.Link = .{ .fd = sv[0] };
+    const b: link.Link = .{ .fd = sv[1] };
+    var out: [9]u8 = undefined;
+    try a.send("card open");
+    try forward.peerFrame(b, &out, "a test");
+    try t.expectEqualStrings("card open", &out);
+    try a.send("card");
+    try t.expectError(error.Mismatch, forward.peerFrame(b, &out, "a test"));
+    _ = std.c.close(sv[0]);
+    try t.expectError(error.PeerDown, forward.peerFrame(b, &out, "a test"));
+    _ = std.c.close(sv[1]);
 }
 
 const c_env = struct {

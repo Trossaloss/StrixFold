@@ -143,12 +143,22 @@ fn startReads(eh: *prompt.EngramHost, c: *const @import("../config.zig").Config,
 /// Layer li's rows in, decoded to bf16 straight into the slab, their flag raised.
 fn land(s: *Side, eh: *prompt.EngramHost, reads: *const [slab.engram_layers]u64, li: u16, j: usize, d: *const slab.Desc) !void {
     const t = eh.tables.layers.get(li).?;
-    try eh.aio.?.wait(reads[j]);
+    const until = nowNs() + s.mem.at(slab.Head, slab.head_off).wait_ns;
+    while (!try eh.aio.?.done(reads[j])) {
+        if (s.mem.failed()) return error.CollectiveFailed; // (another writer gave up: its line says why)
+        if (nowNs() > until) return error.Timeout;
+    }
     const cols = eh.hi - eh.lo;
     const f0 = firstRow(j) * cols;
     const out = std.mem.bytesAsSlice(u16, s.mem.span(.{ .off = slab.engram_off + j * slab.engram_step, .len = d.rows * slab.engram_row }));
     for (0..d.rows * cols) |i| engram.decodeRow(eh.w[(f0 + i) * t.row_w ..][0..t.row_w], eh.s[(f0 + i) * t.row_s ..][0..t.row_s], @alignCast(out[i * t.row_w ..][0..t.row_w]));
     s.mem.raise(slab.flagAt(.engram, 0, j), d.epoch);
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 // ---- a failed round ----
@@ -278,7 +288,8 @@ pub const Join = struct {
     /// A round is queued and settle has not run.
     live: bool = false,
 
-    /// The last step of Model.open, on both ranks at once: rank 1 waits in the link's connect while rank 0 opens the card.
+    /// The last step of Model.open, on both ranks at once: rank 1 waits for rank 0's word that the card is open. A rank 0
+    /// that fails closes the control link, which ends that wait at once.
     pub fn open(m: *Model, o: *const model.Options, x: *const Settings) !*Join {
         if (gpu.backend != .hip) return error.NoCard;
         for (m.w.layers) |l| if (l.shared) |sh| if (sh.w2.dense != 0) return refused("layer {d} has a dense shared expert, which the card has no kernel for", .{l.idx});
@@ -307,7 +318,7 @@ pub const Join = struct {
         if (o.rank == 0) {
             var key: [40]u8 = undefined;
             key[0..20].* = own;
-            try peerKey(control, key[20..40], limits.gpu_wait_ns);
+            try peerFrame(control, key[20..40], "rank 1's cache key");
             try j.mapEmbedding(m);
             const eh = &(m.eh orelse return error.NoEngramTables);
             j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
@@ -329,7 +340,13 @@ pub const Join = struct {
         }
         errdefer if (j.side.card) |k| k.close();
         // after the card: its start checks run rounds of their own in the slab
-        j.side.link = try o.open_link.?(gpa, m.io, mem, &.{ .rank = o.rank, .ip = o.master, .port = x.port, .open_s = fan.link_wait_s, .progress_ns = limits.opt.progress_ns, .send_cpu = x.send_cpu, .recv_cpu = x.recv_cpu });
+        var word = card_open;
+        if (o.rank == 0) try control.send(&word) else {
+            try peerFrame(control, &word, "rank 0's card");
+            if (!std.mem.eql(u8, &word, &card_open)) return error.Mismatch;
+        }
+        const identity = try std.fmt.allocPrint(m.host.allocator(), "kit_sha256={s} {s}", .{ m.kit.manifest_sha256, m.plan_text });
+        j.side.link = try o.open_link.?(gpa, m.io, mem, &.{ .rank = o.rank, .ip = o.master, .port = x.port, .identity = identity, .progress_ns = limits.opt.progress_ns, .send_cpu = x.send_cpu, .recv_cpu = x.recv_cpu });
         errdefer j.side.link.close();
         if (x.check) {
             j.check = .{ .hip = if (o.rank == 0) try gpa.alloc(f32, slab.max_rows * slab.vocab) else &.{} };
@@ -407,19 +424,24 @@ pub const Join = struct {
     }
 };
 
-/// Rank 1's cache key, its first frame after the handshake.
-fn peerKey(l: @import("../link.zig").Link, out: *[20]u8, wait_ns: u64) !void {
+/// Rank 0's frame to rank 1 once the card is open.
+const card_open = "card open".*;
+
+/// The peer's next frame on the control link, while the ranks open: exactly out.len bytes.
+pub fn peerFrame(l: @import("../link.zig").Link, out: []u8, what: []const u8) !void {
     var p = [1]std.c.pollfd{.{ .fd = l.fd, .events = std.c.POLL.IN, .revents = 0 }};
-    // (rank 1 may still be opening its kernels and tables)
-    const ms: c_int = @intCast(@max(wait_ns / std.time.ns_per_ms, fan.link_wait_s * std.time.ms_per_s));
     while (true) {
-        const r = std.c.poll(&p, 1, ms);
+        const r = std.c.poll(&p, 1, fan.link_wait_s * std.time.ms_per_s);
         if (r > 0) break;
         if (r < 0 and std.c.errno(r) == .INTR) continue;
-        std.log.err("dsv41: CARD=1: rank 1 did not send its rank cache's key within {d} s", .{@divTrunc(ms, 1000)});
+        std.log.err("dsv41: CARD=1: waited {d} s for {s}", .{ fan.link_wait_s, what });
         return error.Timeout;
     }
-    if ((try l.recv(out)).len != out.len) return error.Mismatch;
+    const got = l.recv(out) catch |err| {
+        std.log.err("dsv41: CARD=1: the other rank ended while this one waited for {s} ({s}): its log says why", .{ what, @errorName(err) });
+        return err;
+    };
+    if (got.len != out.len) return error.Mismatch;
 }
 
 /// TF_DS_CARD_CHECK: a round on today's path from the card's own state, then the card's, and rank 0 compares their
