@@ -15,6 +15,9 @@ FAULTS = {
     "keys kept for a row that sees more of them": ("if (have != base || upto < min(lim, (int64_t)(T + 1) * TILE))", "if (have != base)", "scores"),
     "pool rows past 1 M wrap": ("(base + t[i]) * (ID / 2)", "((base + t[i]) & 0xFFFFF) * (ID / 2)", "far"),
     "a head pair swapped": ("__fmul_rn(d[2][e], w[2][y])", "__fmul_rn(d[3][e], w[2][y])", "scores"),
+    "a visible key's score is NaN": ("const float v = t[i] < lim ? sc[i] :", "const float v = t[i] < lim ? (t[i] == 3 ? __uint_as_float(0x7FC00000u) : sc[i]) :", "scores"),
+    "small query blocks dropped": ("const float inv = __int_as_float((257 - E) << 23);", "const float inv = E > 8 ? __int_as_float((257 - E) << 23) : 0.f;", "tiny"),
+    "tmax not padded": ("for (int x = T + 1; x & 3; ++x) tm[x] = DEAD;", ";", "scores"),
     "a sum that depends on the grid": ("sc[2 * o + x] = __fadd_rn(p[0], p[1]);", "sc[2 * o + x] = __fadd_rn(p[0], p[1]) * (1.f + 1e-7f * (gridDim.x & 1));", "rows"),
 }
 
@@ -25,7 +28,7 @@ def one(i):
     assert s.count(a) == 1, (name, s.count(a))
     f = f"{BUILD}/broken{i}"
     open(f + ".cu", "w").write(s.replace(a, b))
-    subprocess.run(["nvcc", "-O3", "-std=c++17", "--fmad=false", "--ftz=false", "-gencode", "arch=compute_89,code=sm_89", "-I", D, "-fatbin", f + ".cu", "-o", f + ".fatbin"], check=True)
+    subprocess.run(["nvcc", "-O3", "-std=c++17", "--fmad=false", "--ftz=false", "-gencode", "arch=compute_86,code=sm_86", "-gencode", "arch=compute_89,code=sm_89", "-I", D, "-fatbin", f + ".cu", "-o", f + ".fatbin"], check=True)
     r = subprocess.run([sys.executable, HERE + "/t_index.py", part, f + ".fatbin"], capture_output=True, text=True)
     fails = r.stdout.count("FAIL ")
     first = next((x for x in r.stdout.splitlines() if x.startswith("FAIL ")), r.stderr[-300:])

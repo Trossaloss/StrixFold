@@ -1,6 +1,6 @@
-"""index.cu against fp64 scores, gfx1151's arithmetic (ref.cu) and numpy's selection. t_index.py [scores|rows|select|far|sets|wts|all] [fatbin]
+"""index.cu against fp64 scores, gfx1151's arithmetic (ref.cu) and numpy's selection. t_index.py [scores|rows|select|far|tiny|sets|wts|all] [fatbin]
 Build into $INDEX_BUILD first: nvcc -O3 -std=c++17 --fmad=false --ftz=false -gencode arch=compute_86,code=sm_86
--gencode arch=compute_89,code=sm_89 -fatbin index.cu -o index.fatbin, and ref.cu (sm_89 alone is enough) as ref.fatbin."""
+-gencode arch=compute_89,code=sm_89 -fatbin index.cu -o index.fatbin, and ref.cu, the same flags, as ref.fatbin. The real weights: $TF_CARD_WEIGHTS."""
 import contextlib
 import io
 import sys
@@ -43,7 +43,9 @@ def grade(r, what, cand=False):
         m = live[i]
         keys += m.sum()
         got, ref = s[i, :slots][m], e[i][m]
-        top = np.abs(ref).max() if m.any() else 1.0
+        if not check(np.isfinite(got).all(), what + f" row {i}: {(~np.isfinite(got)).sum()} scores of visible keys are not finite"):
+            continue
+        top = (np.abs(ref).max() if m.any() else 0) or 1.0
         if m.any():
             eo, eh, b = np.abs(got - ref), np.abs(h[i, m, 0] - ref), np.maximum(bnd[i][m], 1e-300)
             worst, worst_h, over, over_h = max(worst, eo.max() / top), max(worst_h, eh.max() / top), max(over, (eo / b).max()), max(over_h, (eh / b).max())
@@ -74,6 +76,10 @@ def full(k, r, what, rb=0, pool=False, t4=None, sms=128):
     cu.launch(f, g, blk, a)
     r.select(k, pool=pool)
     s, ids = grade(r, what)
+    tm = r.b["tmax"].down((r.rows, (r.nt + 3) & ~3), np.int32)
+    for i in range(r.rows):
+        last = cdiv(int(min(r.vis[i], r.n)), 64)
+        check((tm[i, last:(last + 3) & ~3] == -(1 << 31)).all(), what + f" row {i}: tmax after its last tile")
     if pool:
         p = r.b["pool"].down((r.rows, 2048), np.int32)
         for i in range(r.rows):
@@ -83,6 +89,7 @@ def full(k, r, what, rb=0, pool=False, t4=None, sms=128):
         cu.launch(f, g, blk, a)
         r.select(k, cand=True)
         grade(r, what + " cand", cand=True)
+    return s, ids
 
 
 def three(rows, vis, n, gap=7):
@@ -136,7 +143,7 @@ def rows_(k):
             return out
 
         def same(x, pick, y):
-            return all((np.nan_to_num(p[pick]) == np.nan_to_num(q)).all() for p, q in zip(x, y))
+            return all(p[pick].tobytes() == q.tobytes() for p, q in zip(x, y))   # raw bits: a NaN differs from a zero
 
         ref = run(list(range(16)))
         runs = 0
@@ -189,6 +196,45 @@ def select(k):
     print(f"select: {done} made rows", flush=True)
 
 
+def tiny(k):
+    """Queries at every scale fp4_qd can give from its least, 2^-126, against keys scaled back up, one block or all four; then a block
+    past the range, which must set err."""
+    g = np.random.default_rng(21)
+    d = Data("normal", 9, npool=4096, distinct=4096)
+    codes = d.k.down((4096, 64), np.uint8)
+    for lift in (True, False):
+        for e in (*range(-131, -112), -60, 0, 60, 100):
+            up = np.exp2(e) * (1 if lift else np.where(np.arange(128) < 32, 1, 0))            # False: the other blocks are zeros
+            q, _, _ = refs.fp4_quant_rows(g.standard_normal((64, 128)) * up, 32, False)
+            d.q[:2] = bf16(q).reshape(2, 32, 128)
+            d.w[:2] = bf16(np.float32(g.standard_normal((2, 32))))
+            d.k.up(codes)
+            d.ks.up(np.clip(127 - e + g.integers(-2, 3, (4096, 4)), 1, 250).astype(np.uint8))
+            r = Round(d, 2, 4096, [4000, 4096], [0, 0])
+            with contextlib.redirect_stdout(io.StringIO()):
+                s, _ = full(k, r, f"tiny 2^{e} lift={lift}")
+            live = (d.q[0] & 0x7FFF).any()                             # fp4_qd rounds what is below 2^-128 to zeros
+            check((s[0, :4000] != 0).mean() > 0.99 if live else not s[0, :4000].any(), f"tiny 2^{e} lift={lift}: scores are {'' if live else 'not '}zero")
+    # the reviewer's case: 2^-119 against 2^120 at weight 1 is 2
+    d.q[0], d.w[0] = 0, 0
+    d.q[0, 0, 0], d.w[0, 0] = bf16(2.0 ** -119), bf16(1.0)
+    one = np.zeros((4096, 64), np.uint8)
+    one[:, 0] = 2
+    d.k.up(one)
+    d.ks.up(np.full((4096, 4), 247, np.uint8))
+    r = Round(d, 1, 512, [300], [0])
+    with contextlib.redirect_stdout(io.StringIO()):
+        s, _ = full(k, r, "2^-119 by 2^120")
+    check((s[0, :300] == 2).all(), f"2^-119 by 2^120 is {s[0, 0]}, not 2")
+    check(d.err.down(1, np.int32)[0] == 0, "err set by an fp4_qd scale")
+    for big, want in ((2.0 ** 108, 0), (2.0 ** 109, 1)):
+        d.q[0, 0, 0] = bf16(big)
+        f, gr, blk, a = k.score_launch(Round(d, 1, 512, [300], [0]).score_args())
+        cu.launch(f, gr, blk, a)
+        check(d.err.down(1, np.int32)[0] == want, f"err at 2^{np.log2(big):.0f} is not {want}")
+    print("tiny: 46 query scales from 2^-131, the reviewer's case, the range's top", flush=True)
+
+
 def sets(k, seeds=12):
     """How often a selection's ids differ from gfx1151's: many queries over 131,072 keys, full scans and the pool's."""
     for kind in ("normal", "spread"):
@@ -206,7 +252,7 @@ def sets(k, seeds=12):
 def wts(k):
     """index_wts with layers 2 and 20's real projection (fp16) against fp64: bf16 values and their distance."""
     import json
-    W = os.path.dirname(BUILD) + "/../weights/rank0"
+    W = WEIGHTS + "/rank0"
     meta = {m[0]: m for m in json.load(open(W + ".json"))}
     g = np.random.default_rng(3)
     x = bf16(np.float32(g.standard_normal((16, 5120)) * np.exp(g.uniform(-3, 3, 5120))))
@@ -234,7 +280,7 @@ if __name__ == "__main__":
     KS = Kernels(sys.argv[2] if len(sys.argv) > 2 else None)
     RM = cu.Module(BUILD + "/ref.fatbin")
     REF = RM.fn("ref_scores")
-    for name, f in dict(scores=scores, far=far, rows=rows_, select=select, sets=sets, wts=wts).items():
+    for name, f in dict(scores=scores, far=far, rows=rows_, select=select, tiny=tiny, sets=sets, wts=wts).items():
         if what in (name, "all"):
             t = time.time()
             f(KS)

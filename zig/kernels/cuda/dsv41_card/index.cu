@@ -74,10 +74,10 @@ __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h
 #pragma unroll
     for (int i = 0; i < 32; ++i) top = max(top, (int)(v[i >> 2][i & 3] & 0x7FFFu));
     // the largest value is 1, 1.5, ... times 2^(E - 127): in units of 2^(E - 130) every value of the block is an integer
-    // below 16. A block whose largest is below 2^-118 counts as zero (its products are below fp32's normal range).
-    const int E = top >> 7, s = h >> 3, c = h & 7;
-    const bool live = E > 8;
-    const float inv = live ? __int_as_float((257 - E) << 23) : 0.f;
+    // below 16. fp4_qd's least scale is 2^-126, whose least value is 2^-127: E = 3 serves every block below (zeros too). The
+    // unit times 1.5 * 2^23 is a normal fp32 for every E here, and its integer multiples are exact, subnormal ones too.
+    const int E = max(top >> 7, 3), s = h >> 3, c = h & 7;
+    const float inv = __int_as_float((257 - E) << 23);
     bool ok = E < 236;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {                                // e0 e4 e1 e5 | e2 e6 e3 e7 of eight elements, as a key's words
@@ -92,7 +92,7 @@ __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h
         }
         out.q[s][g][c * 8 + i] = word;
     }
-    out.zero[s][g][c] = MAGIC + ((live ? E - 131 : 0) << 23);     // u = 2^(E - 130) times k's 1/2
+    out.zero[s][g][c] = MAGIC + (E - 131) * (1 << 23);            // u = 2^(E - 130) times k's 1/2
     return ok;
 }
 
@@ -123,7 +123,7 @@ template <int RBM, bool CAND> __device__ __forceinline__ void index_score(const 
         ok = query_words(gp<const uint16_t>(a.q) + ((int64_t)(r0 + r) * IH + h) * ID + g * 32, qs[r], h, g) && ok;
         if (g == 0) qs[r].w[h >> 3][h & 7] = __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[(int64_t)(r0 + r) * IH + h] << 16);
     }
-    if (!ok && a.err) *gp<volatile int>(a.err) = 1;
+    if (!ok && a.err) atomicOr(gp<int>(a.err), 1);
     __syncthreads();
 
     for (int T = blockIdx.x * warps + (tid >> 5); T < tiles; T += gridDim.x * warps) {
@@ -256,7 +256,12 @@ template <int RBM, bool CAND> __device__ __forceinline__ void index_score(const 
             for (int i = 1; i < 8; ++i) m = max(m, best[i]);
 #pragma unroll
             for (int x = 4; x < 32; x <<= 1) m = max(m, __shfl_xor_sync(~0u, m, x));
-            if (lane == 0) gp<int>(a.tmax)[R * ((nt + 3) & ~3) + T] = m;
+            if (lane == 0) {
+                int* tm = gp<int>(a.tmax) + R * ((nt + 3) & ~3);
+                tm[T] = m;
+                if ((int64_t)(T + 1) * TILE >= lim)               // the row's last: index_select reads tmax by fours
+                    for (int x = T + 1; x & 3; ++x) tm[x] = DEAD;
+            }
         }
     }
 }
