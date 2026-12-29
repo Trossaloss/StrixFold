@@ -16,9 +16,9 @@ const dsv41 = @import("dsv41");
 const api = dsv41.card;
 const cache = dsv41.card_cache;
 const slab = api.slab;
-const glue = @import("glue.zig");
-const sched = @import("sched.zig");
-const cardz = @import("card.zig");
+const cardz = dsv41.card_cuda;
+const glue = cardz.glue;
+const sched = cardz.sched;
 const Io = std.Io;
 
 const D = slab.hidden;
@@ -163,8 +163,8 @@ const Host = struct {
         const own = try std.mem.concat(a, u8, &.{ &f.header.keys[0], &f.header.keys[1] });
         const print = f.header.prints[0];
         f.close(io);
-        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10) };
-        const c = try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .tables = o.tables, .print = print, .selftest = selftest });
+        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print };
+        const c = try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .selftest = selftest });
         return .{ .a = a, .io = io, .mem = mem, .c = c, .card = c.card(), .case = case };
     }
 

@@ -2,9 +2,11 @@
 //! size and every field's place as the C compiler lays them out (glue_test.c), and every limit, grid and builder called
 //! beside the header's own on random arguments, most of them near the limits. No GPU.
 const std = @import("std");
-const slab = @import("dsv41").card.slab;
-const glue = @import("glue.zig");
-const sched = @import("sched.zig");
+const dsv41 = @import("dsv41");
+const slab = dsv41.card.slab;
+const cardz = dsv41.card_cuda;
+const glue = cardz.glue;
+const sched = cardz.sched;
 const C = @import("glue_h");
 const t = std.testing;
 
@@ -327,7 +329,7 @@ fn same(c: anytype, z: anytype) !void {
 
 test "the scheduler and the card compile" {
     std.testing.refAllDecls(sched.Sched);
-    std.testing.refAllDecls(@import("card.zig"));
-    std.testing.refAllDecls(@import("card.zig").Impl);
+    std.testing.refAllDecls(cardz);
+    std.testing.refAllDecls(cardz.Impl);
     std.testing.refAllDecls(@import("round_main.zig"));
 }

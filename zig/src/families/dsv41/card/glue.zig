@@ -2,7 +2,7 @@
 //! (attn.h, dense.h, index_abi.h, mix_abi.h, route.h, link.h) and the HIP kit's abi.h say. Pure layout and rules, no GPU call.
 //! glue_test.zig compares every struct, constant and function here with the headers as a C compiler reads them. The reasons
 //! for a limit are in the headers; a struct's field has the header's name.
-const slab = @import("dsv41").card.slab;
+const slab = @import("slab.zig");
 
 pub const Dt = enum(i32) { f16 = 0, bf16 = 1, f32 = 2 };
 pub const Grid = extern struct { x: u32, y: u32, z: u32, threads: u32 };

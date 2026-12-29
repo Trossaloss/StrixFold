@@ -1,8 +1,8 @@
 //! The card of api.zig over CUDA: its context, two streams, modules, weights, pools, rings, scratch and the slab's
 //! registration, the checks of a start, and the calls between rounds. sched.zig has the round's launches.
 //!
-//! This file and sched.zig name CUDA, so they are a module of their own (imports `cuda` and `dsv41`): dsv41.zig never
-//! imports them, and a binary without the card has none of it.
+//! This file and sched.zig name CUDA: dsv41.zig imports them (card_cuda) only in a build with card_build.on, which also has
+//! the modules `cuda` and `card_kernels`. A binary without the card has none of it.
 //!
 //! Failures. Before the first round: one line `dsv41: CARD=1 needs ...`, everything freed. In a round: the slab's fault line
 //! of the card, so that every waiter returns; check() then logs and returns CollectiveFailed. close() returns also when the
@@ -10,27 +10,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cuda = @import("cuda");
-const dsv41 = @import("dsv41");
-const api = dsv41.card;
-const cache = dsv41.card_cache;
-const slab = api.slab;
-const coll = dsv41.coll;
-const glue = @import("glue.zig");
-const sched = @import("sched.zig");
+const api = @import("api.zig");
+const cache = @import("cache.zig");
+const slab = @import("slab.zig");
+const coll = @import("../coll.zig");
+pub const glue = @import("glue.zig");
+pub const sched = @import("sched.zig");
 const Sched = sched.Sched;
 const Io = std.Io;
 
 /// The kernels' code, a cubin or fatbin each (8-byte aligned).
 pub const Images = std.EnumArray(sched.Kernel.Mod, []const u8);
 
-/// What open needs besides api.CardOptions, which has no field for it yet.
+/// What a test changes.
 pub const Setup = struct {
-    images: *const Images,
-    /// The directory of rope-{plain,compressed}-{cos,sin}.f32 (Options.kit_dir).
-    tables: []const u8,
-    /// cache.fingerprint of rank 0's open cache; null: not compared (a test without the caches).
-    print: ?u64,
-    /// false: a test that wants the state and the epochs untouched by the start's rounds.
+    images: *const Images, // open: the build's own
+    /// false: the state and the epochs untouched by the start's rounds.
     selftest: bool = true,
 };
 
@@ -198,9 +193,15 @@ fn need(comptime fmt: []const u8, args: anytype, err: anyerror) anyerror {
 
 const mib = 1 << 20;
 
-/// api.OpenCard's work; the server's root calls it with its images and tables.
-pub fn open(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.CardOptions, setup: *const Setup) anyerror!api.Card {
-    return (try openImpl(gpa, io, mem, o, setup)).card();
+/// api.OpenCard, with the kernels built into this binary.
+pub fn open(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.CardOptions) anyerror!api.Card {
+    const kernels = @import("card_kernels");
+    var images: Images = undefined;
+    inline for (comptime std.enums.values(sched.Kernel.Mod)) |m| images.set(m, &@field(kernels, @tagName(m)));
+    return (try openImpl(gpa, io, mem, o, &.{ .images = &images })).card();
+}
+comptime {
+    if (@as(?api.OpenCard, open) == null) unreachable; // its type is the interface's
 }
 
 pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.CardOptions, setup: *const Setup) !*Impl {
@@ -232,7 +233,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     var why: cache.Why = .{};
     var file = cache.File.open(gpa, io, o.weights, .{ .keys = .{ o.key[0..20].*, o.key[20..40].* } }, &why) catch |err| return need("the weight file {s}: {s}", .{ o.weights, why.text() }, err);
     defer file.close(io);
-    if (setup.print) |p| if (p != file.header.prints[0]) return need("a weight file made from this rank cache's bytes: {s} was made from others (its fingerprint differs), write it again", .{o.weights}, error.CardFileOtherSource);
+    if (o.print) |p| if (p != file.header.prints[0]) return need("a weight file made from this rank cache's bytes: {s} was made from others (its fingerprint differs), write it again", .{o.weights}, error.CardFileOtherSource);
 
     // memory
     const keys = @max(o.context, 1024);
@@ -272,7 +273,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
 
     c.rope = try .alloc(d, 4 * rope_len);
     errdefer c.rope.free();
-    try loadTables(gpa, io, setup.tables, &c.rope, rope_rows, rope_len);
+    try loadTables(gpa, io, o.tables, &c.rope, rope_rows, rope_len);
     c.store = try .alloc(d, store_len);
     errdefer c.store.free();
     c.scratch = try .alloc(d, scratch_len);

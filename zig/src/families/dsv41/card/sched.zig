@@ -10,7 +10,7 @@
 //! queue() makes launches, event calls and copies from pinned memory only: it never allocates, loads or waits.
 const std = @import("std");
 const cuda = @import("cuda");
-const slab = @import("dsv41").card.slab;
+const slab = @import("slab.zig");
 const glue = @import("glue.zig");
 const Lin = glue.Lin;
 const Desc = slab.Desc;

@@ -48,6 +48,8 @@ pub const round = @import("round.zig");
 pub const capture = @import("capture.zig");
 pub const card = @import("card/api.zig");
 pub const card_cache = @import("card/cache.zig");
+/// The card itself over CUDA (its `open` is Options.open_card), in a build that has its kernels.
+pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
 pub const card_state = @import("card/state.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
@@ -113,6 +115,7 @@ test {
     refAll(capture);
     refAll(card);
     refAll(card_cache);
+    refAll(card_cuda);
     refAll(card_state);
     _ = @import("card/state_test.zig");
     refAll(round2d);

@@ -35,7 +35,7 @@ const kernels = [_]Kernel{
 
 /// The kernels of the decode rounds' card (zig/kernels/cuda/dsv41_card), with the flags their tests build them with
 /// (tools/dsv41-cuda/chain/build.py): none of torch's defines.
-const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route" };
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link" };
 const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
@@ -88,6 +88,16 @@ pub fn cardOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         step.dependOn(&b.addInstallFile(image, b.fmt("card-fatbins/{s}", .{file})).step);
     }
     return .{ .cuda = runtime(b, target, optimize, &.{}), .kernels = b.createModule(.{ .root_source_file = files.add("card_kernels.zig", root) }) };
+}
+
+/// The CUDA family's module with card/card.zig in it, for the tests of the card: its kernels are empty (tf-dsv41-card-round reads
+/// them from files).
+fn withCard(b: *std.Build, dsv41: *std.Build.Module) *std.Build.Module {
+    var root: []const u8 = "";
+    for (card_kernels) |name| root = b.fmt("{s}pub const {s} align(16) = [0]u8{{}};\n", .{ root, name });
+    dsv41.addImport("card_build", cardBuild(b, true));
+    dsv41.addImport("card_kernels", b.createModule(.{ .root_source_file = b.addWriteFiles().add("card_kernels.zig", root) }));
+    return dsv41;
 }
 
 /// `card_build` of a dsv41 module: whether it has `cuda` and `card_kernels` for card/card.zig (rank 1 and the tools: no).
@@ -216,7 +226,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
     // the NVIDIA card of a decode round (card/card.zig) with a host thread in the iGPU's place, against rounds.cpp
     const ds_card = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/round_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_card.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_card.addImport("dsv41", withCard(b, engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
     ds_card.addImport("cuda", cuda);
     b.step("tf-dsv41-card-round", "Whole rounds through the card's scheduler: against rounds.cpp, captured rounds, faults, times").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = ds_card }), .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
@@ -316,7 +326,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     step.dependOn(&slab_tests.step);
     // the card scheduler's argument structs and limits against the kernels' C headers, sizes and offsets by the C compiler
     const glue = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
-    glue.addImport("dsv41", eng.dsv41);
+    glue.addImport("dsv41", withCard(b, engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
     glue.addImport("cuda", cuda);
     glue.addImport("glue_h", b.addTranslateC(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.h"), .target = host, .optimize = .debug }).createModule());
     glue.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/card/glue_test.c"), .flags = &.{"-std=c11"} });
