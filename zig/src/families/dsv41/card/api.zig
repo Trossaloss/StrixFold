@@ -216,7 +216,7 @@ pub const igpu = struct {
         give: gpu.Function,
         /// (slab, group, layer, own): rank 1: part 1 = own, raises R1
         give1: gpu.Function,
-        /// (slab, group, taps, tok, cand): waits TAPS and, on rank 0, HEAD; copies the group's rows
+        /// (slab, group, taps, tok, cand, logits): waits TAPS and, on rank 0, HEAD; copies the group's rows
         tail: gpu.Function,
     };
 

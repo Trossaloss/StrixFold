@@ -263,6 +263,17 @@
     ]
    },
    {
+   "source": "card.hip",
+   "owner": "the card's rounds (CARD=1)",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "card.take", "symbol": "tf_ds_card_take", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "card.give", "symbol": "tf_ds_card_give", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "card.give1", "symbol": "tf_ds_card_give1", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "card.tail", "symbol": "tf_ds_card_tail", "block": [256, 1, 1], "numerics": "exact"}
+   ]
+  },
+   {
    "source": "coll.hip",
    "owner": "w-link",
    "kit": "dsv41",
