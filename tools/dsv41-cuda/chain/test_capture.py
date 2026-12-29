@@ -46,6 +46,8 @@ assert run("synth", T / "c", "--rounds", "1,2")[0] == 0
 part = ("--no-free", "--rounds", "1", "--layers", "19-21")
 case("two whole rounds, files only", T / "c", 0, "round 2: 3 rows", args=("files",))
 case("layers 19-21 as captured", T / "c", 0, "VERDICT: GOOD", extra=part)
+assert run("synth", T / "far", "--pos", "140001")[0] == 0
+case("past 128K positions: each rank holds the pool of its own rows only", T / "far", 0, "VERDICT: GOOD", extra=("--no-free", "--layers", "20-24"))
 flip = lambda v: v ^ np.uint16(1)
 case("a changed byte", edit("xA", 5, flip, (0, 1), False), 3, "not the")
 case("the ranks disagree", edit("xA", 5, flip, (1,)), 3, "xA.5")

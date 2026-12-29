@@ -122,6 +122,12 @@ class Round:
             if n_ in HALVES:
                 s.t[n_, l] = np.concatenate(p, HALVES[n_])
                 continue
+            own = [head[k]["own"] for k in (0, 1)]
+            if n_ == "cblk" and own[0] != [0, s.R]:                   # a rank makes and keeps the pool of the rows it scores only
+                if sorted(i for a, b in own for i in range(a, b)) != list(range(s.R)):
+                    raise Broken(f"round {n}: the ranks' index rows {own} are not the round's")
+                s.t[n_, l] = np.concatenate([p[k][own[k][0]:own[k][1]] for k in sorted((0, 1), key=lambda k: own[k][0])])
+                continue
             s.t[n_, l] = p[0]
             if check and p[0].tobytes() != p[1].tobytes():
                 s.differ.append(f"{n_}.{l}")
@@ -138,10 +144,15 @@ def write(d, n, pos, ids, get):
     """A round's four files; get(name, layer, rank) gives the arrays."""
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
+    split = pos[-1] >= 131072                                   # round.zig indexSplit: 3 rows are split past 128K positions
+    own = [[0, 2], [2, 3]] if split else [[0, len(pos)]] * 2
     for k in (0, 1):
         buf, ix = bytearray(), []
         for nm, l, dt, sh in plan(pos):
             a = np.ascontiguousarray(get(nm, l, k))
+            if nm == "cblk" and split:                                          # as on the pair: the rows the other rank scored are stale
+                a = a.copy()
+                a[[i for i in range(len(pos)) if not own[k][0] <= i < own[k][1]]] = 0x55555555
             assert a.dtype == DT[dt] and a.shape == tuple(sh), (nm, l, a.dtype, a.shape, sh)
             buf += bytes(-len(buf) % 64)
             ix.append([nm, l, dt, list(sh), len(buf), a.nbytes])
@@ -149,7 +160,7 @@ def write(d, n, pos, ids, get):
         with open(d / f"r{n}.rank{k}.bin", "xb") as f:
             f.write(buf)
         with open(d / f"r{n}.rank{k}.json", "x") as f:
-            json.dump(dict(schema=SCHEMA, rank=k, round=n, ids=[int(i) for i in ids], pos=[int(p) for p in pos], slot=0, base=0, bucket=65536, split_rows=True, split_keys=True, bytes=len(buf),
+            json.dump(dict(schema=SCHEMA, rank=k, round=n, ids=[int(i) for i in ids], pos=[int(p) for p in pos], slot=0, base=0, bucket=65536, own=own[k], split_keys=split, bytes=len(buf),
                            sha256=hashlib.sha256(buf).hexdigest(), tensors=ix), f)
 
 

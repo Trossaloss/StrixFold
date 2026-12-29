@@ -11,7 +11,8 @@
 //! The round's logits digests against the other passes' show that nothing changed.
 //!
 //! Files, created exclusively: r<n>.rank<k>.bin, the tensors at 64-byte steps, then r<n>.rank<k>.json: the round's rows
-//! and [name, layer, dtype, shape, offset, bytes] a tensor, the .bin's sha256. A failure stops the capture, not the round.
+//! and [name, layer, dtype, shape, offset, bytes] a tensor, the .bin's sha256, the rows whose index work this rank did
+//! (own; the other rows of its cblk are stale: only a rank's own rows of the pool are made or read there). A failure stops the capture, not the round.
 const std = @import("std");
 const gpu = @import("gpu");
 const prompt = @import("prompt.zig");
@@ -267,8 +268,8 @@ pub const Capture = struct {
         std.crypto.hash.sha2.Sha256.hash(c.bytes.items, &dg, .{});
         var j: std.ArrayList(u8) = .empty;
         defer j.deinit(c.gpa);
-        try j.print(c.gpa, "{{\"schema\": \"dsv41-capture/1\", \"rank\": {d}, \"round\": {d}, \"ids\": {f}, \"pos\": {f}, \"slot\": {d}, \"base\": {d}, \"bucket\": {d}, \"split_rows\": {}, \"split_keys\": {},\n\"bytes\": {d}, \"sha256\": \"{s}\",\n\"tensors\": [\n{s}\n]}}\n", .{
-            rank, c.n, std.json.fmt(c.rows.ids, .{}), std.json.fmt(c.rows.pos, .{}), c.slot(), base, c.rd.bucket, c.rd.own != null, c.rd.by_keys, c.bytes.items.len, std.fmt.bytesToHex(dg, .lower), c.index.items,
+        try j.print(c.gpa, "{{\"schema\": \"dsv41-capture/1\", \"rank\": {d}, \"round\": {d}, \"ids\": {f}, \"pos\": {f}, \"slot\": {d}, \"base\": {d}, \"bucket\": {d}, \"own\": [{d}, {d}], \"split_keys\": {},\n\"bytes\": {d}, \"sha256\": \"{s}\",\n\"tensors\": [\n{s}\n]}}\n", .{
+            rank, c.n, std.json.fmt(c.rows.ids, .{}), std.json.fmt(c.rows.pos, .{}), c.slot(), base, c.rd.bucket, if (c.rd.own) |o| o.first else 0, if (c.rd.own) |o| o.end else c.rows.ids.len, c.rd.by_keys, c.bytes.items.len, std.fmt.bytesToHex(dg, .lower), c.index.items,
         });
         const cwd = std.Io.Dir.cwd();
         var nb: [1024]u8 = undefined;
