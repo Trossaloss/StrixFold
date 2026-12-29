@@ -410,7 +410,11 @@ test "ranks of different builds, settings or limits refuse each other" {
     }
 }
 
-/// Rank 0 raises nothing (seed 1), closes in the round (2) or has a fault of the card's (3); rank 1 plays on.
+const first_fault: slab.Fault = .{ .why = .data, .at = .engram, .group = 1, .layer = 9 };
+var host_fault: ?slab.Fault = null;
+
+/// Rank 0 raises nothing (seed 1), closes in the round (2), has another writer's fault (3), or that with the
+/// link's line already taken (4); rank 1 plays on.
 fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
     const d = play.desc(1, 4, true);
     if (r.rank == 1) return play.round(1, .{ .mem = mem, .link = l }, &d, .{});
@@ -420,14 +424,18 @@ fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
         core.sleepNs(20 * ms);
         return; // close() while both threads are in the round
     }
-    if (r.seed == 3) mem.fail(.host, .{ .why = .driver });
+    if (r.seed == 4) mem.fail(.link, first_fault);
+    if (r.seed >= 3) mem.fail(.host, .{ .why = .driver });
+    defer if (r.seed >= 3) {
+        host_fault = mem.fault(.host);
+    };
     return l.finish();
 }
 
 test "a flag that never comes, a close in the round and another writer's fault end both ranks" {
     const level = quiet();
     defer t.log_level = level;
-    for (1..4) |k| {
+    for (1..5) |k| {
         const port = ports();
         var a: Rank = .{ .rank = 0, .port = port, .job = hold, .seed = k, .wait_ns = 150 * ms, .progress_ns = 100 * ms };
         var b = a;
@@ -448,7 +456,13 @@ test "a flag that never comes, a close in the round and another writer's fault e
             2 => try a.result,
             else => {
                 try t.expectError(error.CollectiveFailed, a.result);
-                try t.expectEqual(null, a.fault); // the card's line has the cause; the link adds none
+                try t.expectEqual(slab.Fault{ .why = .driver }, host_fault.?); // the cause, untouched
+                if (k == 4) {
+                    try t.expectEqual(first_fault, a.fault.?);
+                } else { // (the sender or the receiver, whichever saw it first)
+                    try t.expect(a.fault.?.why == .stopped and a.fault.?.group == 0 and a.fault.?.layer == 0);
+                    try t.expect(a.fault.?.at == .pub_x or a.fault.?.at == .r1);
+                }
             },
         }
         try t.expect(a.close_ns < 100 * ms and b.close_ns < 100 * ms and b.took_ns < 400 * ms);

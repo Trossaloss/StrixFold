@@ -504,10 +504,8 @@ pub const Core = struct {
     fn turnOver(l: *Core, k: usize, w: *Wait, comptime every: u32, limit_ns: u64, site: slab.Site) Error!void {
         if (w.turns % every == 0) {
             if (l.down.load(.acquire)) return error.Aborted;
-            if (l.mem.failed()) { // another writer gave up: the peer must hear of it
-                l.hangUp();
-                return error.CollectiveFailed;
-            }
+            // another writer gave up: its line has the cause, the link's says what it waited for, and the peer must hear of it
+            if (l.mem.failed()) return l.fail(k, .stopped, site);
             const now = monotonicNs();
             if (w.t0 == 0) w.t0 = now;
             if (now - w.t0 > limit_ns) return l.fail(k, .timeout, site);
@@ -521,7 +519,7 @@ pub const Core = struct {
         return error.CollectiveFailed;
     }
 
-    /// The link's fault, unless this side already shut down, and the end of all sockets. (The fault word has no room for
+    /// The link's fault, unless this side already shut down or its line has one, and the end of all sockets. (The fault word has no room for
     /// the cable: the line here names it.)
     fn giveUp(l: *Core, k: usize, why: slab.Why, site: slab.Site) void {
         if (l.down.load(.acquire)) return;
@@ -533,7 +531,7 @@ pub const Core = struct {
             else => .none,
         };
         l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
-        if (why != .closed) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), @tagName(at), site.group, site.layer });
+        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), @tagName(at), site.group, site.layer });
         l.hangUp();
     }
 
