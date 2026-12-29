@@ -78,10 +78,12 @@ pub const Card = struct {
 pub const CardOptions = struct {
     lib: [:0]const u8, // TF_DS_CARD_LIB: libcuda
     weights: []const u8, // TF_DS_CARD_WEIGHTS: the joined card file (cache.zig)
-    key: []const u8, // the key that file must carry (both rank caches' content keys)
+    key: []const u8, // the 40 characters that file must carry: rank 0's cache's content key, then rank 1's
     streams: usize, // slots of rings and raw stores
     pool: usize, // positions of the pool
-    context: usize, // the most positions a stream reaches (the RoPE tables, the index's buckets)
+    context: usize, // the most positions a stream reaches (the RoPE tables, which need 17 rows more; the index's buckets)
+    tables: []const u8, // the directory of rope-{plain,compressed}-{cos,sin}.f32 (Options.kit_dir)
+    print: ?u64, // cache.fingerprint of rank 0's open cache, which the file must name; null: a test without the caches
     engram: bool = true, // false: a test without the Engram layers' weights
 };
 /// card.zig's `open`, given to the model by the server's root (as Options.open_coll). It registers `mem` with CUDA, loads every
