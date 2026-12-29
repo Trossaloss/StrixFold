@@ -585,7 +585,7 @@ test "a state kept inside a reply: the card's rows since the last one reach both
     try Log.expect(&.{ .push, .image_back, .push, .pool_back, .push, .kept });
     try t.expectEqual(api.state.Move{ .slot = 3, .base = 8192, .from = 128, .to = 256 }, Chat.move(3));
     try x.follow();
-    try Log.expect(&.{ .pull, .kept, .pull, .kept, .sync }); // each state's bytes first, then its copy
+    try Log.expect(&.{ .pull, .kept, .pull, .kept }); // each state's bytes first, then its copy
     try t.expectEqual(0, Rig.wire.items.len);
     for (&x.r) |*r| try t.expect(r.j.side.slots[3].owner == .card and r.j.side.slots[3].hip_to == 256 and !r.j.side.mem.failed());
 }

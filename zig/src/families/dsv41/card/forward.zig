@@ -168,6 +168,7 @@ fn why(err: anyerror) slab.Why {
         error.Timeout => .timeout,
         error.PeerLost => .peer,
         error.Mismatch => .mismatch,
+        error.CollectiveFailed => .stopped, // (whoever raised it has its own line)
         error.ReadFailed, error.RowOutOfRange => .data,
         else => .driver,
     };
