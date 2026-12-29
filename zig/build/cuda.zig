@@ -257,6 +257,15 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     const slab_tests = b.addRunArtifact(b.addTest(.{ .root_module = slab }));
     b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)").dependOn(&slab_tests.step);
     step.dependOn(&slab_tests.step);
+    // the card scheduler's argument structs and limits against the kernels' C headers, sizes and offsets by the C compiler
+    const glue = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    glue.addImport("dsv41", eng.dsv41);
+    glue.addImport("cuda", cuda);
+    glue.addImport("glue_h", b.addTranslateC(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.h"), .target = host, .optimize = .debug }).createModule());
+    glue.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/card/glue_test.c"), .flags = &.{"-std=c11"} });
+    const glue_tests = b.addRunArtifact(b.addTest(.{ .root_module = glue }));
+    b.step("test-dsv41-card-glue", "The card scheduler's structs, limits and builders against the kernels' C headers (no GPU work)").dependOn(&glue_tests.step);
+    step.dependOn(&glue_tests.step);
     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
     cli.addImport("cuda", cuda);
     cli.addImport("core", mods.core);
