@@ -64,6 +64,7 @@ test {
     _ = @import("draft.zig");
     _ = @import("short_vocab.zig");
     _ = @import("round.zig");
+    _ = @import("card/api.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");
