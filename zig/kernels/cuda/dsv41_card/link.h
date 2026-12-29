@@ -8,9 +8,10 @@
  *                        stream before it touches the staging buffer again
  *
  * Waits. A poll ends after wait_ns of %globaltimer from its own start, or when any writer's fault line is set (seen at the latest
- * TF_DS_CARD_POLL_TURNS loads of the flag later). An expiry writes the card's fault line. Either way the card's `failed` word
- * (link state, below) is set: every later poll and publish of both streams returns at once and touches neither data nor flags,
- * so a queued round runs out in its compute time. `failed` is final, as the slab's faults are.
+ * TF_DS_CARD_POLL_TURNS loads of the flag later). Either way it writes the card's fault line, unless that is taken: TIMEOUT or
+ * STOPPED, and the flag it had not got; and it sets the card's `failed` word (link state, below): every later poll and publish of
+ * both streams returns at once and touches neither data nor flags, so a queued round runs out in its compute time. `failed` is
+ * final, as the slab's faults are.
  *
  * Link state: TF_DS_CARD_LINK_STATE_BYTES on the card, one for both streams, zeroed when allocated. Two streams may expire at the
  * same time: the one that takes `failed` (an atomic in the card's own memory) writes the line. No atomic goes to the slab.
@@ -51,7 +52,7 @@ typedef struct {
     uint64_t wait_ns;      /* the slab head's */
     uint32_t src, bytes;   /* in the slab; both multiples of 16 */
     uint32_t flag, epoch;  /* the flag's offset; it is up when tf_ds_card_reached(flag, epoch) */
-    uint32_t fault, pad0;  /* what an expiry writes: tf_ds_card_fault(TIMEOUT, at, group, layer) */
+    uint32_t fault, pad0;  /* what an expiry writes: tf_ds_card_fault(TIMEOUT, at, group, layer); STOPPED in TIMEOUT's place after another's fault */
 } tf_ds_card_poll_args; /* 56 B */
 
 typedef struct {

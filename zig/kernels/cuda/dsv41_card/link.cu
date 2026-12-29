@@ -16,10 +16,20 @@ static __device__ __forceinline__ bool any_fault(uint64_t slab) {
     return w != 0;
 }
 
-// thread 0's: whether the flag came up in time. Otherwise `failed` is set and, on an expiry, the card's line written
+// `failed` and the card's line, by the first poll that ends without its flag; a fault the host put on that line stays
+static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t state, uint32_t why) {
+    if (atomicCAS(&gp<tf_ds_card_link_state>(a.state)->failed, 0u, state) != 0) return;
+    const uint64_t line = a.slab + TF_DS_CARD_FAULT_OFF + 64 * (TF_DS_CARD_BY_CARD - 1);
+    if (peek(line + offsetof(tf_ds_card_slab_fault, why))) return;
+    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = a.epoch;
+    __threadfence_system();
+    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, why)) = (a.fault & ~255u) | why;
+    __threadfence_system();
+}
+
+// thread 0's: whether the flag came up in time
 static __device__ bool wait_flag(const tf_ds_card_poll_args& a) {
-    tf_ds_card_link_state* st = gp<tf_ds_card_link_state>(a.state);
-    if (*(volatile uint32_t*)&st->failed) return false;
+    if (*(volatile uint32_t*)&gp<tf_ds_card_link_state>(a.state)->failed) return false;
     const uint64_t t0 = clock_ns();
     for (uint32_t turn = 1;; ++turn) {
         if (tf_ds_card_reached(peek(a.slab + a.flag), a.epoch)) {
@@ -27,18 +37,12 @@ static __device__ bool wait_flag(const tf_ds_card_poll_args& a) {
             return true;
         }
         if (turn % TF_DS_CARD_POLL_TURNS == 0 && any_fault(a.slab)) {
-            atomicCAS(&st->failed, 0u, 2u);
+            give_up(a, 2, TF_DS_CARD_WHY_STOPPED);
             return false;
         }
         if (clock_ns() - t0 > a.wait_ns) break;
     }
-    if (atomicCAS(&st->failed, 0u, 1u) == 0) {
-        const uint64_t line = a.slab + TF_DS_CARD_FAULT_OFF + 64 * (TF_DS_CARD_BY_CARD - 1);
-        *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = a.epoch;
-        __threadfence_system();
-        *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, why)) = a.fault;
-        __threadfence_system();
-    }
+    give_up(a, 1, TF_DS_CARD_WHY_TIMEOUT);
     return false;
 }
 
