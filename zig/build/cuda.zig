@@ -164,6 +164,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("lanes", mods.lanes);
     ds_lanes.addImport("log_time", logTime(b, target, optimize));
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    // the NVIDIA card of a decode round (card/card.zig) with a host thread in the iGPU's place, against rounds.cpp
+    const ds_card = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/round_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_card.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_card.addImport("cuda", cuda);
+    b.step("tf-dsv41-card-round", "Whole rounds through the card's scheduler: against rounds.cpp, captured rounds, faults, times").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = ds_card }), .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 

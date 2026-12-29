@@ -329,4 +329,5 @@ test "the scheduler and the card compile" {
     std.testing.refAllDecls(sched.Sched);
     std.testing.refAllDecls(@import("card.zig"));
     std.testing.refAllDecls(@import("card.zig").Impl);
+    std.testing.refAllDecls(@import("round_main.zig"));
 }

@@ -235,7 +235,8 @@ pub const Group = struct {
     logits: u64,
     tok: u64,
     cand: u64,
-    sel: u64,
+    amax: u64, // the head kernels' scratch, each its own: zero at rest
+    topk: u64,
     eg: u64,
     xeg: u64,
     yeg: u64,
@@ -299,7 +300,8 @@ pub const Group = struct {
             .logits = r * slab.logits_row,
             .tok = r * 4,
             .cand = r * slab.cand_stride,
-            .sel = @max(glue.argmaxScratch(r), glue.topkScratch(r, vocab)),
+            .amax = glue.argmaxScratch(r),
+            .topk = glue.topkScratch(r, vocab),
             .eg = e * r * slab.engram_row,
             .xeg = e * r * slab.engram_row,
             .yeg = e * r * 5 * D * 2,
@@ -340,7 +342,7 @@ pub const Sched = struct {
     keys: usize, // the most positions the scratch holds scores for
     engram: bool,
     launches: usize = 0, // of the last round
-    /// The last round's streams after its last layer, a group (a test reads them).
+    /// The last round's streams before the last post, a group (a test reads them).
     last: [slab.max_groups]u64 = @splat(0),
     /// Where queue is, for the message of a refused or failed launch.
     where: struct { kernel: Kernel = .poll, layer: usize = 0, group: usize = 0 } = .{},
@@ -390,11 +392,11 @@ pub const Sched = struct {
         for (0..n) |k| {
             s.where = .{ .layer = layers, .group = k };
             try s.poll(k, glue.pollSum(s.place(d, k), layers - 1, s.grp[k].G));
-            try s.headLaunches(d, k, &cur[k], head);
+            s.last[k] = cur[k];
+            try s.headLaunches(d, k, cur[k], head);
             const g = &s.streams[k];
             try g.d.check(g.d.api.cuMemcpyDtoHAsync_v2(&s.back[k], s.status, @sizeOf(Status), g.handle), "cuMemcpyDtoHAsync");
         }
-        s.last = cur;
     }
 
     fn place(s: *const Sched, d: *const Desc, k: usize) glue.At {
@@ -713,12 +715,12 @@ pub const Sched = struct {
     }
 
     /// The last post, collapse, norm, both vocabulary halves, and what the round's head mode asks of the logits.
-    fn headLaunches(s: *Sched, d: *const Desc, k: usize, cur: *u64, mode: slab.HeadOut) Error!void {
+    fn headLaunches(s: *Sched, d: *const Desc, k: usize, cur: u64, mode: slab.HeadOut) Error!void {
         const a = &s.grp[k];
         const R: i32 = @intCast(d.count[k]);
         var h = hc(a, R, s.w.norm, a.xN);
-        h.x = cur.*;
-        h.xo = a.other(cur.*);
+        h.x = cur;
+        h.xo = a.other(cur);
         h.np = 2;
         h.g = .{ a.G, a.G + @as(u64, d.count[k]) * D * 4, 0, 0 };
         h.pre_in = a.pre[0];
@@ -726,19 +728,18 @@ pub const Sched = struct {
         h.rot_o[0] = a.xh;
         if (!glue.hcOk(&h)) return s.refuse(.hc_row);
         try s.go(.hc_row, k, .{ .x = glue.hcRowGrid(R) }, glue.mix_block, 0, .{h});
-        cur.* = h.xo;
         try s.linears(k, R, &.{.{ .w = &s.w.head, .xh = a.xh, .ldx = D, .y = a.logits, .ldy = vocab, .dt = .f32 }});
         const tiles: cuda.Dim3 = .{ .x = glue.headTiles(vocab), .y = @intCast(R) };
         const out = switch (mode) {
             .full => a.logits,
             .argmax => out: {
-                const t: glue.HeadArgmaxArgs = .{ .logits = a.logits, .out = a.tok, .scratch = a.sel, .ld = vocab, .n = vocab, .rows = R };
+                const t: glue.HeadArgmaxArgs = .{ .logits = a.logits, .out = a.tok, .scratch = a.amax, .ld = vocab, .n = vocab, .rows = R };
                 if (!glue.headArgmaxOk(&t)) return s.refuse(.head_argmax);
                 try s.go(.head_argmax, k, tiles, glue.argmax_block, 0, .{t});
                 break :out a.tok;
             },
             .candidates => out: {
-                const t: glue.HeadTopkArgs = .{ .logits = a.logits, .out = a.cand, .scratch = a.sel, .ld = vocab, .stride = slab.cand_stride, .n = vocab, .rows = R, .want = @intCast(d.want), .first = 1 };
+                const t: glue.HeadTopkArgs = .{ .logits = a.logits, .out = a.cand, .scratch = a.topk, .ld = vocab, .stride = slab.cand_stride, .n = vocab, .rows = R, .want = @intCast(d.want), .first = 1 };
                 if (!glue.headTopkOk(&t)) return s.refuse(.head_topk);
                 try s.go(.head_topk, k, tiles, glue.topk_block, 0, .{t});
                 break :out a.cand;
