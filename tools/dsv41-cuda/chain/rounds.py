@@ -210,7 +210,7 @@ def check(a):
     bad += bool(d) or not fin
     print(f"4 rows, 40 layers and the head: rounds.cpp against chain.py's launches: {'bits equal in ' + str(len(one)) + ' results' if not d else 'DIFFER in ' + ' '.join(d)}; finite: {fin}; "
           f"rms of the streams {np.sqrt((bf(f(one['h'], np.uint16)) ** 2).mean()):.3g}, tokens {f(one['tok'], np.uint32).tolist()}", flush=True)
-    for eng in (0, 1):
+    for eng in (0, 7):
         r.so.rl_opt(eng, 0, 0, 1)
         for R in a.rows:
             ref = r.run(R)
@@ -247,7 +247,7 @@ def check(a):
 
 def mix(a):
     r = Rounds(a.arch, 1 if a.one_copy else 2)
-    r.so.rl_opt(int(a.engram), 0, 0, 0 if a.one_copy else 1)
+    r.so.rl_opt(7 * int(a.engram), 0, 0, 0 if a.one_copy else 1)
     for i, v in enumerate(a.esc):
         esc, *more = v.replace(",", ":").split(":")
         os.environ.update(ESC=esc, JIT=".04", REP=str(a.rep), **{"HS": "0", "GSC": "1", "PCIE": "6.6"}, **dict(m.split("=") for m in more if m.split("=")[0] not in ("HS", "GSC", "PCIE")))

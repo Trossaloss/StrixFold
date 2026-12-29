@@ -2,7 +2,7 @@
 // mode) with its kernels replaced. The iGPU stand-in (tables, jitter, transfer terms), the row splits, the repetitions, the two
 // streams, the second copy of the weights for the second group and the output lines are gate 1's, copied.
 // What differs besides the kernels: real weights; the compressor's and the index keys' stores (gate 1 left them out); layer 0 has
-// no post; with ENGRAM=1 also the Engram projection and gate of layers 1 and 14. Host-only C++ on the driver API; rounds.py loads
+// no post; with rl_opt(7, ..) also the Engram projection and gate of layers 1 and 14. Host-only C++ on the driver API; rounds.py loads
 // the weights and calls this. Every module is loaded in rl_init, before any launch can wait behind a poll.
 #include <cuda.h>
 #include <immintrin.h>
@@ -111,8 +111,8 @@ static void layer(Grp& a, int k, int l, P& cur, uint32_t e, CUstream s, bool mul
     // the attention site: the pending post, collapse, norm, rotations and the next coefficients
     bool post = l > 0;
     if (ENGRAM && w.eng.T) {
-        rot(a, s, a.eg, BF16, w.eng, a.xeg);
-        glin(a, s, {{&w.eng, a.xeg, 6144, a.yeg, 25600, BF16, 0, 0}});
+        if (ENGRAM & 2) rot(a, s, a.eg, BF16, w.eng, a.xeg);
+        if (ENGRAM & 4) glin(a, s, {{&w.eng, a.xeg, 6144, a.yeg, 25600, BF16, 0, 0}});
         tf_ds_card_engram_args g; memset(&g, 0, sizeof g);
         g.h = g.out = cur; g.kv = a.yeg; g.qk = w.qk; g.g[0] = a.G; g.g[1] = a.G + rd * 4; g.post = a.post; g.comb = a.comb; g.eps = EPS; g.rows = R; g.np = 2;
         OK(tf_ds_card_engram_ok(&g));
@@ -333,6 +333,8 @@ uint64_t rl_ptr(int k, const char* n) {
          : s == "cblk" ? a.cblk : s == "pick" ? a.pick : s == "wts" ? a.wts : s == "err" ? a.err : s == "xN" ? a.xN : s == "xF" ? a.xF : 0;
 }
 static Res med(std::function<Res()> f, int n) { std::vector<Res> v; f(); for (int i = 0; i < n; i++) v.push_back(f()); std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.us < b.us; }); return v[n / 2]; }
+// the card's own time of a round of R rows, us, median of 25
+double rl_free(int R) { env(); rows(0, R, 0); std::vector<Grp*> g{&G2[0]}; return med([&] { return round_(g, false, true); }, 25).us; }
 // gate 1's "mix" mode: every row count of the traffic histograms, unsplit and split: "M R a b live_ms card_free_ms head_us stage_us"
 // and a "#" line with what gate 1 prints in its "chain" mode (iGPU waits, launches, submit), and the head at all R rows
 void rl_mix(const char* path) {
