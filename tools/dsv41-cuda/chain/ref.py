@@ -143,15 +143,20 @@ def rmsnorm(x, w_bits, dx=None):
     return out(e, b, "bf16")
 
 
+def moe_sum(parts):
+    p = np.stack([np.asarray(q, np.float64) for q in parts])
+    return out(p.sum(0), gamma(len(parts)) * np.abs(p).sum(0), "bf16")
+
+
 def post(h, parts, pst, comb):
-    """The pending partials (np [R, D] fp32, summed in order in fp32, to bf16) into the four streams."""
-    s = R.f32(parts[0])
-    for p in parts[1:]:
-        s = R.f32(s + np.asarray(p, np.float64))
-    y = R.bf16(s)
+    """The pending partials' sum (exact, then bf16) into the four streams. No order of the additions is assumed: where the exact
+    sum is so close to a rounding boundary that fp32 additions may land on its other side, the bound is one bf16 step wider."""
+    s = moe_sum(parts)
+    y = s.value
+    dy = np.where(np.abs(np.abs(s.exact - y) - ulp_bf16(s.exact) / 2) <= s.bound, ulp_bf16(s.exact), 0)
     a = np.asarray(pst, np.float64)[:, :, None] * y[:, None]
     t = np.asarray(comb, np.float64)[:, :, :, None] * h[:, :, None]
-    return out(a + t.sum(1), gamma(5) * (np.abs(a) + np.abs(t).sum(1)), "bf16")
+    return out(a + t.sum(1), gamma(5) * (np.abs(a) + np.abs(t).sum(1)) + np.abs(np.asarray(pst, np.float64))[:, :, None] * dy[:, None], "bf16")
 
 
 def coef(h, fn, scale, base):
@@ -178,7 +183,7 @@ def collapse_norm(h, pre, w_bits):
     e = t.sum(1)
     d = gamma(4) * np.abs(t).sum(1)
     near = np.abs(np.abs(e - R.bf16(e)) - ulp_bf16(e) / 2) <= d + 1e-9 * ulp_bf16(e)       # c may round the other way
-    return rmsnorm(R.bf16(e), w_bits, np.where(near, ulp_bf16(e), 0))
+    return rmsnorm(R.bf16(e), w_bits, np.where(near, ulp_bf16(np.abs(e) + d) + d, 0))      # + d: a sum that cancels
 
 
 # ---- q / kv, the compressor ---------------------------------------------------------------------------------------
@@ -211,11 +216,18 @@ def fp4_row(x, block, e4m3):
 
 
 # ---- the index ----------------------------------------------------------------------------------------------------
+def fp4_out(r, bl, e4m3):
+    """FP4 of roped rows (Out) as Out: exact, but for values whose FP4 code the rope's own fp32 error could move."""
+    v = fp4_row(r.value, bl, e4m3)[0]
+    d = [np.abs(fp4_row(R.bf16(r.exact + s * r.bound), bl, e4m3)[0] - v) for s in (-1, 1)]
+    return Out(v, v, np.maximum(*d), "step")
+
+
 def rope_qd(iq, cs, sn):
     """iq [R, 32, 128]: RoPE, then FP4 quantize-dequantize in blocks of 32 with a power-of-two scale."""
     r = rope(iq, cs[:, None], sn[:, None])
-    v, _, _, step = fp4_row(r.value.reshape(-1, 128), 32, False)
-    return Out(v.reshape(iq.shape), v.reshape(iq.shape), step.reshape(iq.shape) * 1.001, "step")
+    o = fp4_out(Out(*(np.reshape(a, (-1, 128)) for a in (r.exact, r.value, r.bound)), "bf16"), 32, False)
+    return Out(*(a.reshape(iq.shape) for a in (o.exact, o.value, o.bound)), "step")
 
 
 def idx_weights(x, wp):
