@@ -46,6 +46,7 @@ pub const ring2d = @import("ring2d.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
 pub const capture = @import("capture.zig");
+pub const card = @import("card/api.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
@@ -108,6 +109,7 @@ test {
     refAll(text);
     refAll(round);
     refAll(capture);
+    refAll(card);
     refAll(round2d);
     refAll(draft2d);
     refAll(markov_tokens);
