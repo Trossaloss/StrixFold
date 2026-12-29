@@ -35,5 +35,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("engine_test.zig");
     _ = @import("copy_tail_test.zig");
+    _ = @import("draft_rules_test.zig");
     _ = @import("gpu_full_test.zig");
 }

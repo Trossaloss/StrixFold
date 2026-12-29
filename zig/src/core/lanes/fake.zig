@@ -60,6 +60,7 @@ pub const Fake = struct {
     chance_ctx: ?*anyopaque = null,
     head_list: ?*const fn (token: u32) bool = null, // the head drafts these tokens only (null: any)
     capture_rounds: bool = false, // every round captures a graph
+    uneven_chances: bool = false, // the head gives its drafts' chances, uneven by position (false: it has none)
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
 
     pub fn deinit(x: *Fake) void {
@@ -290,11 +291,18 @@ pub const Fake = struct {
     }
 
     fn probabilities(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
-        if (self(ptr).chance) |f| {
-            f(self(ptr).chance_ctx.?, s, out);
+        const x = self(ptr);
+        if (x.chance) |f| {
+            f(x.chance_ctx.?, s, out);
             return true;
         }
-        return false;
+        if (!x.uneven_chances) return false;
+        var run: f64 = if (s.cache_len % 5 < 2) 0.35 else 0.98; // poor and good stretches
+        for (out) |*o| {
+            o.* = run;
+            run *= 0.95;
+        }
+        return true;
     }
 
     fn captured(ptr: *anyopaque) u64 {

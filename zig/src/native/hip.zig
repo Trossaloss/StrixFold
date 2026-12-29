@@ -203,6 +203,9 @@ pub const Host = struct {
                 std.log.warn("lanes: TF_LANES_COPY_TAIL needs a head of five drafts with their chances: off", .{});
             } else if (h.cfg.copy_tail > 0) std.log.info("lanes: TF_LANES_COPY_TAIL={s}: copied rows behind five drafts that go on with an earlier text, no copy windows", .{v});
         }
+        // TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computed; no reply changes
+        if (!h.cfg.setKeepDrafts(try lanes.config.switchSetting(getenv("TF_LANES_KEEP_DRAFTS")))) std.log.warn("lanes: TF_LANES_KEEP_DRAFTS needs shared rounds with batched drafts and their chances: off", .{});
+        if (h.cfg.keep_drafts) std.log.info("lanes: TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computes", .{});
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();

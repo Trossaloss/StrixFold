@@ -304,6 +304,12 @@ both. The measurements are from two Minisforum MS-S1 MAXes with a DeepSeek-V4.1-
   at a time; for ordinary traffic that works out to +1.2% to +1.8%, derived and not timed. The first round of each new
   size after a start is slower, so warm the pair up before you time it. A reply's `speculative.proposer` counts the
   tails: `tail_found`, `tail_rounds`, `tail_rows` and `tail_kept`.
+- `KEEP_DRAFTS=1` acts when several chats are answering. The drafter runs one pass for all of them, as many steps as the
+  chat that drafts deepest needs, and each other chat drops the steps past its own depth: two more than its last round
+  was given. With the key set, a chat that drafts keeps all of them, as far as its reply has room, and the round then
+  picks the likeliest. The pass costs the same. The gain is modelled, not measured: +0.15% tokens per second, replayed
+  over recorded draft confidences on a mix of one and several chats. It has not been timed on its own on a pair. A pair
+  that only ever has one chat answering is not affected.
 
 ## Prompt reading and the drive
 
