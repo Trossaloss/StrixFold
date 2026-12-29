@@ -274,6 +274,7 @@ pub const Model = struct {
     engram_readahead: bool = false, // TF_DS_ENGRAM_READAHEAD: an Engram row's scale page asked for before its weight is read
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; same bits, not in the plan)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
+    dense_kernel: bool = false, // TF_DS_DENSE_KERNEL: the dense linears on kernels of fewer registers (HIP)
     dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: that split by keys in the layers before the candidate source (index_keys.zig)
@@ -509,6 +510,14 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs TF_DS_ROUND_INDEX_ROWS, whose split the other rounds and layers keep", .{});
             return error.BadSetting;
         }
+        m.dense_kernel = exl3_linear.denseKernelSetting(if (std.c.getenv("TF_DS_DENSE_KERNEL")) |v| std.mem.span(v) else null) catch |e| {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL must be 0 or 1", .{});
+            return e;
+        };
+        if (m.dense_kernel and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL needs a HIP build", .{});
+            return error.BadSetting;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         _ = try resolveCollFoldHcPre2();
@@ -640,7 +649,7 @@ pub const Model = struct {
             m.ops = try hip_load.ops(m.kit, caps.wall_clock_hz);
             m.ex = try hip_load.exact(m.kit);
             m.pf = try hip_load.exl3Prefill(m.kit);
-            m.lg = try hip_load.exl3Linear(m.kit);
+            try m.bindDense();
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
             if (m.split_keys != .off and !tri_index.keySplitTakes(.{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, index_keys.width(index_keys.min_keys), c.index_topk)) {
@@ -1020,6 +1029,17 @@ pub const Model = struct {
     fn resolveCollFoldHcPre2() error{BadSetting}!bool {
         tri_hc.coll_fold_hcpre2 = try tri_hc.collFoldHcPre2Setting(if (std.c.getenv(tri_hc.coll_fold_hcpre2_env)) |v| std.mem.span(v) else null);
         return tri_hc.coll_fold_hcpre2;
+    }
+
+    /// The dense linears' kernels from the kit, as TF_DS_DENSE_KERNEL says; logs how many layers take the new ones.
+    pub fn bindDense(m: *Model) !void {
+        m.lg = hip_load.exl3Linear(m.kit, m.dense_kernel) catch |e| {
+            if (e == error.NoDenseForm) std.log.err("dsv41: TF_DS_DENSE_KERNEL=1: the kit has not all of its exl3.glinear_r, _rp and exl3.glinear_pair_r, _rp: rebuild it", .{});
+            return e;
+        };
+        if (!m.dense_kernel) return;
+        const n = hip_load.denseForms(&m.w);
+        std.log.info("dsv41: TF_DS_DENSE_KERNEL=1: {d} dense linears of {d} of the {d} layers (the drafter's too){s} on exl3.glinear_rp up to {d} rows and exl3.glinear_r above", .{ n.linears, n.layers, n.of, if (n.head) " and the head" else "", exl3_linear.low_rows });
     }
 
     pub const PlanParts = struct {
