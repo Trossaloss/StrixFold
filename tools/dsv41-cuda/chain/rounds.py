@@ -566,7 +566,7 @@ def faults(a):
     ref = r.ref(d)
     BY = ("host", "igpu", "card", "link")
     NAME = {v: k for k, v in AT.items()}
-    text = lambda f: f"waits for {NAME.get(f >> 8 & 255, '?')} {'AB'[f >> 16 & 255]} layer {f >> 24}"
+    text = lambda f: f"{'stopped at' if f & 255 == 7 else 'timeout at'} {NAME.get(f >> 8 & 255, '?')} {'AB'[f >> 16 & 255]} layer {f >> 24}"
     cells = [(k, l, g) for k in ("pub", "ret", "r1") for l in (0, 20, 39) for g in (0, 1)] + [("engram", j, 0) for j in (0, 1)] + [(k, 0, g) for k in ("taps", "head") for g in (0, 1)]
     OFF = {1: 0x3000, 2: 0x5000, 3: 0x7000, 4: 0x9000, 5: 0xB000, 6: 0xD000}
     with open(LOCK, "w") as f:
@@ -587,7 +587,7 @@ def faults(a):
                 up = lambda f: C.c_int32(int(r.slab[OFF[f >> 8 & 255] + (0 if f >> 8 & 255 == 6 else f >> 16 & 255) * 4096 + 64 * (f >> 24 if f >> 8 & 255 < 4 else int(f >> 24 == 14)):][:4].view(np.uint32)[0]) - r.res.round).value >= 0
                 named = any(f >> 8 & 255 == AT[k] and f >> 24 == layer and (f >> 16 & 255 == g or k == "engram") for f in why.values())
                 direct += named
-                ok = rc and why and all(f & 255 == 1 and not up(f) for f in why.values()) and all(r.res.epoch[i] == r.res.round for i in range(4) if r.res.why[i]) and ms < a.wait_ms + 100
+                ok = rc and why and any(f & 255 == 1 for f in why.values()) and all(f & 255 in (1, 7) and not up(f) for f in why.values()) and all(r.res.epoch[i] == r.res.round for i in range(4) if r.res.why[i]) and ms < a.wait_ms + 100
                 worst = max(worst, ms)
                 say(bool(ok), f"no {k:6s} {'AB'[g] if k != 'engram' else ' '} layer {layer:2d}{', landed after the launches' if after else ''}: ended after {ms:4.0f} ms: " + "; ".join(f"{b} {text(f)}" for b, f in why.items()) + ("" if named else "  (the withheld flag is not named)"))
                 r.so.rl_reset()

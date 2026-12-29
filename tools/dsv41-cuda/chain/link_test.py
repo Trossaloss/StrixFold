@@ -221,7 +221,12 @@ def main():
         L.go("poll", poll(3000))
         H.sync()
         t = time.time() - t
-        say(.04 < t < .1 and L.fault()[0] == 0 and L.state.down((1,), np.uint32)[0] == 2, f"the iGPU's line set after 50 ms: a wait of 3 s returned after {t * 1e3:.1f} ms, no line of its own")
+        say(.04 < t < .1 and L.fault()[:2] == [7 | 2 << 8 | 1 << 16 | 9 << 24, 77] and L.state.down((1,), np.uint32)[0] == 2, f"the iGPU's line set after 50 ms: a wait of 3 s returned after {t * 1e3:.1f} ms, its own line STOPPED with the flag")
+        L.reset()
+        L.word(K["FAULT_OFF"] + 128)[0] = 2
+        L.go("poll", poll(3000))
+        H.sync()
+        say(L.fault()[0] == 2 and L.state.down((1,), np.uint32)[0] == 2, "a fault the host put on the card's line stays")
         L.reset()
         ends = []
         for k in range(20):                                          # two streams expire together: one line, whole
