@@ -86,6 +86,9 @@ pub const PassFake = struct {
             if (T == u64) @field(f.dr, name) = somewhere;
             if (@typeInfo(T) == .optional) @field(f.dr, name) = null;
         }
+        f.dr.on_list = false;
+        f.dr.late = false;
+        f.dr.pf_wo = false;
         f.dr.ds.blocks = &.{};
         f.dr.ds.norm = somewhere;
         f.dr.ds.markov_embed = somewhere;

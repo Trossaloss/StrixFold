@@ -1264,6 +1264,7 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     rd.pf = null;
     rd.pf_out = false;
     rd.pf_pending = null;
+    rd.owed = null;
     var dr: Drafter = undefined;
     dr.owed = null;
     dr.late = false;

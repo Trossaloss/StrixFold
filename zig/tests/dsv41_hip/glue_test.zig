@@ -2774,6 +2774,7 @@ fn collLate(r: *Receipt, e: *const Env) !void {
                 rd.pf_join = f.join;
                 rd.pf_out = false;
                 rd.pf_pending = null;
+                dr.pf = null;
                 inline for (.{ &rd, &dr }) |x| {
                     x.owed = null;
                     x.x = f.at(.x);
