@@ -266,6 +266,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .short_head5 = try optional(kit, "aux.short_head5", p.AuxShortHead),
         .short_head10 = try optional(kit, "aux.short_head10", p.AuxShortHead),
         .short_race_part = try optional(kit, "aux.short_race_part", p.AuxShortRace),
+        .markov_race_finish_top2 = if (try optional(kit, "aux.short_race_part", p.AuxShortRace) != null) try optional(kit, "aux.markov_race_finish_top2", p.AuxMarkovRaceTop2) else null,
     };
 }
 

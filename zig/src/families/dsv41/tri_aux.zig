@@ -241,6 +241,7 @@ pub const Aux = struct {
     short_head5: ?gpu.Function = null,
     short_head10: ?gpu.Function = null,
     short_race_part: ?gpu.Function = null,
+    markov_race_finish_top2: ?gpu.Function = null, // the race's finish that keeps the runner-up: a list's race ends with it
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.
