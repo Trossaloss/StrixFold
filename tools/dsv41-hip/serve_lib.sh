@@ -155,6 +155,14 @@ serve_load() {
     [ "$WORLD" = 2 ] || die "INDEX_SPLIT_KEYS runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
     case ",${AUX:-hip}," in ,hip,|*,index,*) ;; *) die "INDEX_SPLIT_KEYS needs the HIP index kernels: AUX must be hip or list index, not $AUX";; esac
   fi
+  COLL_FOLD_LATE=${COLL_FOLD_LATE:-0}
+  [[ $COLL_FOLD_LATE =~ ^(0|[1-9][0-9]?)$ ]] && [ "$COLL_FOLD_LATE" -le 64 ] || die "COLL_FOLD_LATE must be 0 or a row count from 1 to 64, not $COLL_FOLD_LATE"
+  if [ "$COLL_FOLD_LATE" != 0 ]; then
+    [ "$HC_INLINE" = 1 ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs HC_INLINE=1"
+    [ "$COLL_FOLD_HCPRE2" != 0 ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_FOLD_HCPRE2 empty or 1"
+    case "${COLL_TIME:-}" in ""|0) ;; *) die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_TIME empty or 0 (rank 0 alone would time its gathers, and a timed one is not folded)";; esac
+    [ "$COLL_KIND" != host ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_KIND=proxy or TRANSPORT=rdma"
+  fi
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -385,6 +393,8 @@ serve_env() {
   [ -n "${ROUND_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_INDEX_ROWS="$ROUND_INDEX_ROWS")
   # the index layers' split by keys, both ranks alike; nothing at all when off
   if [ "$INDEX_SPLIT_KEYS" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_SPLIT_KEYS="$INDEX_SPLIT_KEYS"); fi
+  # the least rows whose mixes leave their coefficients to the next gather, both ranks alike; nothing at all when off
+  if [ "$COLL_FOLD_LATE" != 0 ]; then SERVE_ENV+=(TF_COLL_FOLD_LATE="$COLL_FOLD_LATE"); fi
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's

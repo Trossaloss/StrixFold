@@ -553,6 +553,9 @@ pub const Model = struct {
         errdefer if (gpu.backend == .hip) m.kit.deinit();
         logPhase(io, t_kit, "kit and code objects", 0);
 
+        // before identity, which carries it, and before the transport opens, which binds its kernel only when it is on
+        try resolveCollFoldLate(gpu.backend == .hip and m.kit.find("coll.collect_hc_row", &.{}) != null);
+
         // the weights (and the DSpark blocks) from the lane's rank cache
         const t_cache = std.Io.Timestamp.now(io, .awake);
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
@@ -605,6 +608,10 @@ pub const Model = struct {
         errdefer m.coll.close();
         logPhase(io, t_coll, "collectives bootstrap and handshake", 0);
         if (o.graphs and !m.coll.capturable) return error.GraphsNeedCapturableCollective;
+        if (tri_hc.late_rows != 0 and !m.coll.canHcRow()) {
+            std.log.err("dsv41: " ++ tri_hc.late_env ++ "={d} needs a device proxy (TF_COLL_KIND=proxy or rdma)", .{tri_hc.late_rows});
+            return error.BadSetting;
+        }
         // TF_DS_COLL_TIME (coll.Timer): every rank checks the value, rank 0 times its calls (lanes logs them)
         if (try coll.Timer.parseMode(if (std.c.getenv("TF_DS_COLL_TIME")) |v| std.mem.span(v) else null)) |mode| {
             if (o.graphs) return error.CollTimeNeedsEagerRounds; // a replayed graph makes no host call to time
@@ -1003,6 +1010,7 @@ pub const Model = struct {
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .coll_fold_hcpre2 = tri_hc.coll_fold_hcpre2,
+            .coll_fold_late = tri_hc.late_rows,
             .image_rows = o.image_rows,
             .moe_atomic = m.moe_atomic,
             .index_rows = m.index_rows,
@@ -1040,6 +1048,16 @@ pub const Model = struct {
         if (!m.dense_kernel) return;
         const n = hip_load.denseForms(&m.w);
         std.log.info("dsv41: TF_DS_DENSE_KERNEL=1: {d} dense linears of {d} of the {d} layers (the drafter's too){s} on exl3.glinear_rp up to {d} rows and exl3.glinear_r above", .{ n.linears, n.layers, n.of, if (n.head) " and the head" else "", exl3_linear.low_rows });
+    /// TF_COLL_FOLD_LATE into tri_hc.late_rows, after the two settings it needs; refused beside TF_DS_COLL_TIME.
+    fn resolveCollFoldLate(has_kernel: bool) error{BadSetting}!void {
+        tri_hc.late_rows = 0;
+        // rank 0 alone would time its gathers, and a timed gather is not folded
+        const timed = try coll.Timer.parseMode(if (std.c.getenv("TF_DS_COLL_TIME")) |v| std.mem.span(v) else null) != null;
+        tri_hc.late_rows = tri_hc.lateSetting(if (std.c.getenv(tri_hc.late_env)) |v| std.mem.span(v) else null, has_kernel, timed) catch |err| {
+            std.log.warn("dsv41: " ++ tri_hc.late_env ++ " takes 0 or a row count from 1 to 64, and needs " ++ tri_hc.inline_env ++ "=1, " ++ tri_hc.coll_fold_hcpre2_env ++ " on, a kit with coll.collect_hc_row and TF_DS_COLL_TIME off", .{});
+            return err;
+        };
+        if (tri_hc.late_rows != 0) std.log.info("dsv41: " ++ tri_hc.late_env ++ "={d}: from that many rows on a mix's coefficients are computed during the next gather", .{tri_hc.late_rows});
     }
 
     pub const PlanParts = struct {
@@ -1074,6 +1092,7 @@ pub const Model = struct {
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
         round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after it, only when on
         split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: " index_split_keys=1|check" last, only when on
+        coll_fold_late: usize = 0, // TF_COLL_FOLD_LATE (tri_hc.late_rows): " coll_fold_late=N" last, only when on
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1089,6 +1108,8 @@ pub const Model = struct {
             try std.fmt.bufPrint(&mk_buf, " prefill_index_min_keys={d}", .{p.index_min_keys})
         else
             "";
+        var fb: [32]u8 = undefined;
+        const late = if (p.coll_fold_late != 0) try std.fmt.bufPrint(&fb, " coll_fold_late={d}", .{p.coll_fold_late}) else "";
         const ha = switch (p.head_argmax) {
             .on => "",
             .off => " head_argmax=0",
@@ -1112,7 +1133,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1125,6 +1146,7 @@ pub const Model = struct {
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
             sk,
+            late,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -2300,6 +2322,33 @@ test "TF_DS_COLL_FOLD_HCPRE2: unset/empty/1 keeps stock plan, 0 changes handshak
     try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
     p.coll_fold_hcpre2 = false;
     try std.testing.expectEqualStrings(stock ++ " coll_fold_hcpre2=0", try Model.planText(&buf, p));
+    // TF_COLL_FOLD_LATE: ranks that differ in the row count, or in whether they have one, differ in the text
+    p.coll_fold_hcpre2 = true;
+    for ([_]usize{ 3, 4, 64 }, [_][]const u8{ "3", "4", "64" }) |n, s| {
+        p.coll_fold_late = n;
+        var want: [512]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s} coll_fold_late={s}", .{ stock, s }), try Model.planText(&buf, p));
+    }
+}
+
+test "TF_COLL_FOLD_LATE beside TF_DS_COLL_TIME is refused on whichever rank has both, before the ranks meet" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const was = .{ tri_hc.coll_fold_hcpre2, tri_hc.inline_mix, tri_hc.late_rows };
+    defer tri_hc.coll_fold_hcpre2, tri_hc.inline_mix, tri_hc.late_rows = was;
+    defer _ = env.unsetenv(tri_hc.late_env);
+    defer _ = env.unsetenv("TF_DS_COLL_TIME");
+    tri_hc.coll_fold_hcpre2 = true;
+    tri_hc.inline_mix = true;
+    for ([_][*:0]const u8{ "", "0", "1", "sync" }, 0..) |time, i| for ([_][*:0]const u8{ "0", "3" }, [_]usize{ 0, 3 }) |late, n| {
+        _ = env.setenv("TF_DS_COLL_TIME", time, 1);
+        _ = env.setenv(tri_hc.late_env, late, 1);
+        const refused = i >= 2 and n != 0;
+        if (refused) try std.testing.expectError(error.BadSetting, Model.resolveCollFoldLate(true)) else try Model.resolveCollFoldLate(true);
+        try std.testing.expectEqual(if (refused) 0 else n, tri_hc.late_rows);
+    };
 }
 
 test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
@@ -2421,8 +2470,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .coll_fold_hcpre2 = false,
         .round_index = .check,
         .split_keys = .check,
+        .coll_fold_late = 64,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
