@@ -14,7 +14,7 @@ serve_load() {
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   unset CAPTURE_DIR CAPTURE   # test keys (below): only the config sets them, never the shell that starts the rank
   # the same
-  unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_IP2 CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -256,6 +256,12 @@ serve_load() {
 serve_card_load() {
   CARD=${CARD:-0}
   case $CARD in 0|1) ;; *) die "CARD must be 0 or 1, not $CARD";; esac
+  # CARD_CHECK=1: every round runs on the iGPUs too and the logits are compared: a test, never where people are served
+  case ${CARD_CHECK:-} in ""|0) CARD_CHECK=;; 1) ;; *) die "CARD_CHECK must be 1 or empty, not $CARD_CHECK";; esac
+  if [ -n "$CARD_CHECK" ]; then
+    [ "$CARD" = 1 ] || die "CARD_CHECK=1 needs CARD=1"
+    [ "$SERVE_PORT" != 8731 ] || die "CARD_CHECK is a test setting: refused on port $SERVE_PORT"
+  fi
   [ "$CARD" = 1 ] || return 0
   local v
   [ "$WORLD" = 2 ] || die "CARD=1 runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
@@ -272,9 +278,6 @@ serve_card_load() {
   for v in CAPTURE_DIR ROUND_LOGITS_SHA WINDOW_LOGITS; do
     case ${!v:-} in ""|0) ;; *) die "CARD=1 cannot run $v (it reads the iGPUs' rounds): empty $v, or CARD=0";; esac
   done
-  # CARD_CHECK=1: every round runs on the iGPUs too and the logits are compared: never where people are served
-  case ${CARD_CHECK:-} in ""|0) CARD_CHECK=;; 1) ;; *) die "CARD_CHECK must be 1 or empty, not $CARD_CHECK";; esac
-  [ -z "$CARD_CHECK" ] || [ "$SERVE_PORT" != 8731 ] || die "CARD_CHECK is a test setting: refused on port $SERVE_PORT"
   # libcuda and the joined weight file, on rank 0's box
   CARD_LIB=${CARD_LIB:-/usr/local/lib/strixfold-card/driver/lib/libcuda.so.1}
   CARD_WEIGHTS=${CARD_WEIGHTS:-'$HOME/models/tf-port/card-nixlab1214-31507125/card2.bin'}
@@ -282,17 +285,12 @@ serve_card_load() {
     eval "$v=\"${!v}\""
     [[ ${!v} = /* ]] || die "$v must be an absolute path, not ${!v}"
   done
-  # the ranks' second connection, on both: rank 0's address on the second cable (empty: one cable), the ports (two a cable;
-  # the transport's own are TP_PORT + 16 and on), two spinning threads a cable with a core each, and the engine off them
-  CARD_IP2=${CARD_IP2-$TP_STRIPE}
-  [ -z "$CARD_IP2" ] || [[ $CARD_IP2 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "CARD_IP2 must be an IPv4 address or empty, not $CARD_IP2"
+  # the ranks' second connection, on both: four ports from CARD_PORT (two a cable; the transport's own are TP_PORT + 16 and
+  # on; the second cable is TP_STRIPE's), its four spinning threads with a core each, and the engine off them
   CARD_PORT=${CARD_PORT:-$((TP_PORT + 32))} CARD_SEND_CPU=${CARD_SEND_CPU:-2} CARD_RECV_CPU=${CARD_RECV_CPU:-3}
-  local cpus=(CARD_SEND_CPU CARD_RECV_CPU) last seen=" "
-  if [ -n "$CARD_IP2" ]; then
-    CARD_SEND_CPU2=${CARD_SEND_CPU2:-4} CARD_RECV_CPU2=${CARD_RECV_CPU2:-5}
-    cpus+=(CARD_SEND_CPU2 CARD_RECV_CPU2)
-  fi
-  [[ $CARD_PORT =~ ^[1-9][0-9]{3,4}$ ]] && last=$((CARD_PORT + ${#cpus[@]} - 1)) && [ "$last" -le 65535 ] || die "CARD_PORT must be a port from 1000 to 65532, not $CARD_PORT"
+  CARD_SEND_CPU2=${CARD_SEND_CPU2:-4} CARD_RECV_CPU2=${CARD_RECV_CPU2:-5}
+  local cpus=(CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2) last seen=" "
+  [[ $CARD_PORT =~ ^[1-9][0-9]{3,4}$ ]] && last=$((CARD_PORT + 3)) && [ "$last" -le 65535 ] || die "CARD_PORT must be a port from 1000 to 65532, not $CARD_PORT"
   [ "$last" -lt "$TP_PORT" ] || [ "$CARD_PORT" -ge $((${TP_DATA_PORT:-$((TP_PORT + 16))} + 16)) ] ||
     die "CARD_PORT $CARD_PORT to $last is among the transport's ports (TP_PORT $TP_PORT, data from ${TP_DATA_PORT:-$((TP_PORT + 16))})"
   [ "$SERVE_PORT" -lt "$CARD_PORT" ] || [ "$SERVE_PORT" -gt "$last" ] || die "CARD_PORT $CARD_PORT to $last holds SERVE_PORT $SERVE_PORT"
@@ -551,7 +549,7 @@ serve_env() {
   # the decode rounds on rank 0's card, both ranks alike (the handshake's plan says card=1); nothing at all when off
   if [ "$CARD" = 1 ]; then
     SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
-    [ -z "$CARD_IP2" ] || SERVE_ENV+=(TF_DS_CARD_IP2="$CARD_IP2" TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
+    SERVE_ENV+=(TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
     [ -z "$CARD_CHECK" ] || SERVE_ENV+=(TF_DS_CARD_CHECK=1)
     [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS")
   fi
