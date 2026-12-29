@@ -1,8 +1,8 @@
 //! A decode round's launches on the card, in the order tools/dsv41-cuda/chain/rounds.cpp fixed and measured: two row groups,
 //! a stream each. A layer of a group: wait for the layer before's routed sum, the attention site (which posts it), the
 //! attention, the ffn site's critical path, the router, publish; then what the experts' time covers: the next coefficients
-//! and the shared expert. Group B's rows of a layer wait for A's KV rows of it (an event): a stream cut by the boundary has
-//! its later positions in B. Each group has every scratch buffer of its own.
+//! and the shared expert, and before an Engram layer its rows' projection. Group B's rows of a layer wait for A's KV rows of
+//! it (an event): a stream cut by the boundary has its later positions in B. Each group has every scratch buffer of its own.
 //!
 //! What differs from rounds.cpp: positions, slots and extents come from the round's descriptor; a short context's index
 //! (index_abi.h's cases); the embedding, the taps and the three heads; the router publishes the six routed experts alone.
@@ -395,6 +395,8 @@ pub const Sched = struct {
         }
         for (0..layers) |l| for (0..n) |k| {
             s.where = .{ .layer = l, .group = k };
+            // before the wait for the last layer's sum: the projection reads nothing of the round
+            if (d.engram != 0 and s.w.layers[l].eng.T != 0) try s.engramRows(d, k, l);
             if (l > 0) try s.poll(k, glue.pollSum(s.place(d, k), l - 1, s.grp[k].G));
             try s.layer(d, k, l, &cur[k]);
         };
@@ -520,6 +522,17 @@ pub const Sched = struct {
         return .{ .post = a.post, .comb = a.comb, .nw = norm, .out = out, .eps = eps, .hc_eps = hc_eps, .rows = rows, .iters = 20, .part = a.part, .cnt = a.cnt };
     }
 
+    /// The rows' Engram projection, once they are there.
+    fn engramRows(s: *Sched, d: *const Desc, k: usize, l: usize) Error!void {
+        const a = &s.grp[k];
+        const w = &s.w.layers[l].eng;
+        const R: i32 = @intCast(d.count[k]);
+        const j = std.mem.indexOfScalar(usize, &engram_at, l) orelse return s.refuse(.poll);
+        try s.poll(k, glue.pollEngram(s.place(d, k), l, j, a.eg));
+        try s.rotate(k, R, a.eg, .bf16, w, a.xeg);
+        try s.linears(k, R, &.{.{ .w = w, .xh = a.xeg, .ldx = slab.engram_k, .y = a.yeg, .ldy = 5 * D, .dt = .bf16 }});
+    }
+
     fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, cur: *u64) Error!void {
         const w = &s.w.layers[l];
         const a = &s.grp[k];
@@ -536,10 +549,6 @@ pub const Sched = struct {
         // the attention site: the pending post, collapse, norm, rotations and the next coefficients
         var post = l > 0;
         if (d.engram != 0 and w.eng.T != 0) {
-            const j = std.mem.indexOfScalar(usize, &engram_at, l) orelse return s.refuse(.engram_gate);
-            try s.poll(k, glue.pollEngram(s.place(d, k), l, j, a.eg));
-            try s.rotate(k, R, a.eg, .bf16, &w.eng, a.xeg);
-            try s.linears(k, R, &.{.{ .w = &w.eng, .xh = a.xeg, .ldx = slab.engram_k, .y = a.yeg, .ldy = 5 * D, .dt = .bf16 }});
             const e: glue.EngramArgs = .{ .h = cur.*, .out = cur.*, .kv = a.yeg, .qk = w.qk, .g = .{ a.G, a.G + rd * 4, 0, 0 }, .post = a.post, .comb = a.comb, .eps = eps, .rows = R, .np = 2 };
             if (!glue.engramOk(&e)) return s.refuse(.engram_gate);
             try s.go(.engram_gate, k, .{ .x = @intCast(R) }, glue.mix_block, 0, .{e});

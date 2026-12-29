@@ -7,7 +7,7 @@
 //!   time    --case DIR     the host's time to queue a round, the round's own time
 //!   memory                 opens with the start's checks, prints the card memory in use, closes
 //!   weights N              reads the weights and tables back from the card N times, against their files
-//!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index, nan, inf: each must end in check()'s error, then close()
+//!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index, nan, inf, engram0, engram1: each must end in check()'s error, then close()
 //! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K, --print HEX, --print1 HEX (default: the file's own).
 //! The cubins: DIR/<mix|dense|attn|index|route|link>.<arch>.cubin.
 const std = @import("std");
@@ -162,6 +162,8 @@ const Host = struct {
     round_us: f64 = 0,
     /// false: the thread gives no answer (the fault tests).
     answer: bool = true,
+    /// The Engram layer (0, 1) whose rows never come (a fault test).
+    withheld: ?usize = null,
     returned: std.atomic.Value(bool) = .init(false),
 
     fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, o: *const Opts, case: *const Case, selftest: bool) !Host {
@@ -337,7 +339,7 @@ const Host = struct {
         var engram: usize = if (d.engram != 0) 0 else slab.engram_layers;
         while (next[0] < slab.layers or (d.groups > 1 and next[1] < slab.layers)) {
             if (m.failed()) return;
-            if (engram < slab.engram_layers) {
+            if (engram < slab.engram_layers and h.withheld != engram) {
                 if (r.jitter > 0) h.pause(rng.random().uintLessThan(u32, r.jitter));
                 for (0..d.rows) |i| @memcpy(m.span(.{ .off = slab.engram_off + engram * slab.engram_step + i * slab.engram_row, .len = slab.engram_row }), h.case.eg[(engram * h.case.rows + caseRow(r, i)) * slab.engram_row ..][0..slab.engram_row]);
                 m.raise(slab.flagAt(.engram, 0, engram), d.epoch);
@@ -954,6 +956,8 @@ fn fault(h: *Host, kind: []const u8) !bool {
     const t = h.now();
     const want_ms: f64 = @floatFromInt(h.c.s.wait_ns / 1_000_000);
     if (eql(u8, kind, "timeout") or eql(u8, kind, "peer")) h.answer = false;
+    const rows: ?usize = if (eql(u8, kind, "engram0")) 0 else if (eql(u8, kind, "engram1")) 1 else null;
+    h.withheld = rows;
     var other: ?std.Thread = null;
     if (eql(u8, kind, "peer")) other = try std.Thread.spawn(.{}, struct {
         fn f(x: *Host) void {
@@ -987,10 +991,17 @@ fn fault(h: *Host, kind: []const u8) !bool {
         return false;
     } else |err| std.debug.print("fault {s}: {t} after {d:.0} ms (wait limit {d:.0} ms)\n", .{ kind, err, ms, want_ms });
     // what the host saw is on the host's line, what a kernel saw on the card's
-    const by_host = !eql(u8, kind, "timeout") and !eql(u8, kind, "peer");
+    const by_host = rows == null and !eql(u8, kind, "timeout") and !eql(u8, kind, "peer");
     if (by_host != (h.mem.fault(.host) != null) or (by_host and !eql(u8, kind, "gpu") and if (h.mem.fault(.card)) |f| f.why != .stopped else false)) {
         std.debug.print("fault {s}: on the wrong line\n", .{kind});
         return false;
+    }
+    if (rows) |j| {
+        const f = h.mem.fault(.card) orelse return false;
+        if (f.at != .engram or f.layer != sched.engram_at[j]) {
+            std.debug.print("fault {s}: the card's line names {t}, layer {d}\n", .{ kind, f.at, f.layer });
+            return false;
+        }
     }
     const again = h.card.check();
     const next = h.runOnly(&.{ .parts = parts }, null);
