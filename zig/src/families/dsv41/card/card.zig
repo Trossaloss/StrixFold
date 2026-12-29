@@ -456,13 +456,26 @@ const Plan = struct {
     }
 };
 
+/// std.mem.eql, whose code for zen 5 is ten times slower (1 GB/s): the start reads 5 GB back.
+pub fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    const block = 4096;
+    var i: usize = 0;
+    while (a.len - i >= block) : (i += block) {
+        var x: u64 = 0;
+        for (std.mem.bytesAsSlice(u64, a[i..][0..block]), std.mem.bytesAsSlice(u64, b[i..][0..block])) |p, q| x |= p ^ q;
+        if (x != 0) return false;
+    }
+    return std.mem.eql(u8, a[i..], b[i..]);
+}
+
 /// The bytes at `at` of a buffer, read back in pieces of `room`, are `want`.
 fn sameOnCard(b: *cuda.DeviceBuffer, at: usize, want: []const u8, room: []u8, name: []const u8) !void {
     var i: usize = 0;
     while (i < want.len) {
         const n = @min(room.len, want.len - i);
         try b.download(at + i, room[0..n]);
-        if (!std.mem.eql(u8, room[0..n], want[i..][0..n])) return need("memory that keeps its bits: {s} read back from the card is not what was sent (its bytes {d} to {d})", .{ name, i, i + n }, error.CardUploadDiffers);
+        if (!same(room[0..n], want[i..][0..n])) return need("memory that keeps its bits: {s} read back from the card is not what was sent (its bytes {d} to {d})", .{ name, i, i + n }, error.CardUploadDiffers);
         i += n;
     }
 }

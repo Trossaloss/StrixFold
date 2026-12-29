@@ -1,5 +1,5 @@
-//! The ranks' second connection, without the engine's types: std, slab.zig and ../link.zig only, so its tests and
-//! ../card_link_main.zig build without a GPU module. link.zig hands it out as api.Link.
+//! The ranks' second connection, without the engine's types: std and slab.zig only, so its tests and ../card_link_main.zig
+//! build without a GPU module. link.zig hands it out as api.Link.
 //!
 //! CABLES. A message moves on one thread at each end, and there the packets' and copies' work on that core is the limit,
 //! not the cable. So with a second cable (ip2) every message of a round is cut in two halves by bytes, each with its own
@@ -20,11 +20,11 @@
 //! a receiver on its socket with SO_BUSY_POLL.
 //!
 //! LIMITS. A flag, and a message's first byte: head.wait_ns + progress_ns, so that the GPU's wait for the same thing, on
-//! either rank, ends first and names the cause. A message begun: progress_ns without a byte moved, and as long for a half
-//! once the other is whole. Whoever gives up shuts all sockets down, which ends the peer at once.
+//! either rank, ends first and names the cause. A message begun (at either end): progress_ns without a byte moved, and as
+//! long for a half once the other is whole. Whoever gives up shuts all sockets down, which ends the peer at once.
+//! Opening: open_s for all of it. It succeeds only with the peer's word that it, too, took every cable.
 const std = @import("std");
 const slab = @import("slab.zig");
-const net = @import("../link.zig");
 const c = std.c;
 const linux = std.os.linux;
 
@@ -41,6 +41,7 @@ pub const Options = struct {
     ip: [4]u8,
     ip2: ?[4]u8 = null,
     port: u16, // the first of two a cable
+    /// for the whole opening
     open_s: u32 = 60,
     progress_ns: u64,
     /// sender, receiver; the second cable's
@@ -63,7 +64,10 @@ pub const Hello = extern struct {
     len: u32 = 0,
     text: [4080]u8 = @splat(0),
 };
-const hello_version: u32 = 1;
+const hello_version: u32 = 2;
+
+/// What each rank sends on cable 1 once every cable's hello was right and its threads run.
+pub const Accepted = extern struct { magic: u32 = slab.magic, rank: u32, word: u64 = 0x6465747065636361 };
 
 /// Every message of every round shape: where its bytes and flag are. Two builds that lay the slab out differently differ
 /// here even with the same slab.version.
@@ -112,7 +116,7 @@ pub fn listen(ip: [4]u8, port: u16, fds: []c.fd_t) !void {
         errdefer for (fds[0..i]) |x| {
             _ = c.close(x);
         };
-        fd.* = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        fd.* = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0);
         if (fd.* < 0) return error.SocketFailed;
         errdefer _ = c.close(fd.*);
         const one: c_int = 1;
@@ -123,15 +127,46 @@ pub fn listen(ip: [4]u8, port: u16, fds: []c.fd_t) !void {
     }
 }
 
-pub fn accept(fd: c.fd_t, seconds: u32) !c.fd_t {
-    const end = monotonicNs() + @as(u64, seconds) * std.time.ns_per_s;
+/// Whether `events` (or an error) came to the socket before `end`.
+fn ready(fd: c.fd_t, events: i16, end: u64) bool {
     while (true) {
         const now = monotonicNs();
-        if (now >= end) return error.PeerNeverLinked;
-        var p = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-        if (c.poll(&p, 1, @intCast((end - now) / std.time.ns_per_ms + 1)) <= 0) continue;
+        if (now >= end) return false;
+        var p = [1]c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        if (c.poll(&p, 1, @intCast((end - now) / std.time.ns_per_ms + 1)) > 0) return true;
+    }
+}
+
+/// A connection of a socket of listen(), before `end` (monotonicNs).
+pub fn accept(fd: c.fd_t, end: u64) !c.fd_t {
+    while (ready(fd, c.POLL.IN, end)) {
         const peer = c.accept(fd, null, null);
-        return if (peer < 0) error.AcceptFailed else peer;
+        if (peer >= 0) return peer;
+        switch (c.errno(peer)) {
+            .AGAIN, .INTR, .CONNABORTED => {}, // (it went away again: the next one)
+            else => return error.AcceptFailed,
+        }
+    }
+    return error.PeerNeverLinked;
+}
+
+/// Rank 1: connects before `end`, again while rank 0 does not listen yet.
+fn connect(io: std.Io, ip: [4]u8, port: u16, end: u64) !c.fd_t {
+    const a: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(ip) };
+    while (true) {
+        const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0);
+        if (fd < 0) return error.SocketFailed;
+        const r = c.connect(fd, @ptrCast(&a), @sizeOf(c.sockaddr.in));
+        if (r == 0) return fd;
+        if (c.errno(r) == .INPROGRESS and ready(fd, c.POLL.OUT, end)) {
+            var e: c_int = -1;
+            var len: c.socklen_t = @sizeOf(c_int);
+            if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &e, &len) == 0 and e == 0) return fd;
+        }
+        _ = c.close(fd);
+        const now = monotonicNs();
+        if (now >= end) return error.ConnectFailed;
+        std.Io.sleep(io, .fromNanoseconds(@min(end - now, 250 * std.time.ns_per_ms)), .awake) catch {};
     }
 }
 
@@ -215,15 +250,18 @@ pub const Core = struct {
     stop: std.atomic.Value(bool) = .init(false),
     /// the sockets are shut down: set before they are, so an end of stream after it is this side's own doing
     down: std.atomic.Value(bool) = .init(false),
+    /// a thread has taken it on itself to write the link's fault
+    gave_up: std.atomic.Value(bool) = .init(false),
     begun: u64 = 0,
     /// begin() to each thread's first look at the last round; read after finish
     woke_ns: [2 * max_cables]u64 = @splat(0),
 
-    /// Both ranks: the sockets, each cable's hellos compared, the threads. mem.init has run (its head holds the GPU
-    /// waits' limit).
+    /// Both ranks: the sockets, each cable's hellos compared, the threads, the peer's word. mem.init has
+    /// run (its head holds the GPU waits' limit).
     pub fn open(gpa: std.mem.Allocator, io: std.Io, mem: slab.Slab, o: Options) !*Core {
         for (o.cpus) |cpu| if (cpu) |n| if (n >= @bitSizeOf(linux.cpu_set_t)) return error.BadSetting;
         if (o.rank > 1 or o.port > std.math.maxInt(u16) - 3 or o.progress_ns == 0) return error.BadSetting;
+        const end_ns = monotonicNs() + @as(u64, o.open_s) * std.time.ns_per_s;
         const ips = [max_cables][4]u8{ o.ip, o.ip2 orelse undefined };
         const n: usize = if (o.ip2 == null) 1 else 2;
         const l = try gpa.create(Core);
@@ -246,13 +284,13 @@ pub const Core = struct {
                 errdefer if (i == 1) {
                     _ = c.close(s[0]);
                 };
-                s[i] = if (o.rank == 0) try accept(ears[2 * k + i], o.open_s) else (try net.Link.connect(io, ips[k], o.port + @as(u16, @intCast(2 * k + i)), o.open_s)).fd;
+                s[i] = if (o.rank == 0) try accept(ears[2 * k + i], end_ns) else try connect(io, ips[k], o.port + @as(u16, @intCast(2 * k + i)), end_ns);
                 tune(s[i]);
             }
             l.out[k] = s[o.rank];
             l.in[k] = s[1 - o.rank];
             l.cables = k + 1;
-            try l.greet(k, n, o.identity);
+            try l.greet(k, n, o.identity, end_ns);
         }
         var made: usize = 0;
         errdefer {
@@ -260,6 +298,14 @@ pub const Core = struct {
             for (l.threads[0..made]) |t| t.join();
         }
         while (made < 2 * n) : (made += 1) l.threads[made] = try std.Thread.spawn(.{}, loop, .{ l, made });
+        // (last: until here either rank may still refuse, which the other then sees as an end of stream)
+        const mine: Accepted = .{ .rank = o.rank };
+        var theirs: Accepted = undefined;
+        try l.exchange(0, std.mem.asBytes(&mine), std.mem.asBytes(&theirs), end_ns);
+        if (!std.meta.eql(theirs, Accepted{ .rank = 1 - o.rank })) {
+            std.log.warn("dsv41: card link refused: rank {d} sent no acceptance after its hellos", .{1 - o.rank});
+            return error.Mismatch;
+        }
         return l;
     }
 
@@ -270,38 +316,41 @@ pub const Core = struct {
         }
     }
 
-    fn greet(l: *Core, k: usize, cables: usize, identity: []const u8) !void {
+    fn greet(l: *Core, k: usize, cables: usize, identity: []const u8, end_ns: u64) !void {
         const head = l.mem.at(slab.Head, slab.head_off);
         var mine: Hello = .{ .rank = l.o.rank };
         mine.len = @intCast((try std.fmt.bufPrint(&mine.text, "cables={d} cable={d} slab={d} slab_bytes={d} layout={x:0>16} wait_ms={d} progress_ms={d} {s}", .{ cables, k + 1, head.version, head.bytes, layoutHash(), head.wait_ns / std.time.ns_per_ms, l.o.progress_ns / std.time.ns_per_ms, identity })).len);
         var theirs: Hello = undefined;
-        // (slab faults are for rounds: a refused open only returns its error)
-        const t0 = monotonicNs();
-        const limit = @as(u64, l.o.open_s) * std.time.ns_per_s;
-        var out: Bytes = .{};
-        out.add(std.mem.asBytes(&mine));
-        var in: Bytes = .{};
-        in.add(std.mem.asBytes(&theirs));
-        while (!out.done() or !in.done()) {
-            const sent = if (out.done()) Step.idle else sendSome(l.out[k], &out);
-            const got = if (in.done()) Step.idle else recvSome(l.in[k], &in);
-            if (sent == .closed or got == .closed) {
-                std.log.warn("dsv41: card link: rank {d} closed the connection in the handshake", .{1 - l.o.rank});
-                return error.PeerLost;
-            }
-            if (sent == .failed or got == .failed) return error.CollectiveFailed;
-            if (sent == .moved or got == .moved) continue;
-            if (monotonicNs() - t0 > limit) {
-                std.log.warn("dsv41: card link: no hello from rank {d} within {d} s", .{ 1 - l.o.rank, l.o.open_s });
-                return error.Timeout;
-            }
-            sleepNs(100 * std.time.ns_per_us);
-        }
+        try l.exchange(k, std.mem.asBytes(&mine), std.mem.asBytes(&theirs), end_ns);
         if (theirs.magic != slab.magic or theirs.version != hello_version or theirs.rank != 1 - l.o.rank or theirs.len > theirs.text.len) {
             std.log.warn("dsv41: card link refused: what answered on cable {d} is not rank {d} of this build (magic {x}, version {d}, rank {d})", .{ k + 1, 1 - l.o.rank, theirs.magic, theirs.version, theirs.rank });
             return error.Mismatch;
         }
         if (!sameText(l.o.rank, mine.text[0..mine.len], theirs.text[0..theirs.len])) return error.Mismatch;
+    }
+
+    /// Opening: sends `mine` and reads `theirs` on cable k, before `end_ns`. (Slab faults are for rounds: a refused open
+    /// only returns its error.)
+    fn exchange(l: *Core, k: usize, mine: []const u8, theirs: []u8, end_ns: u64) !void {
+        var out: Bytes = .{};
+        out.add(@constCast(mine)); // (only read)
+        var in: Bytes = .{};
+        in.add(theirs);
+        while (!out.done() or !in.done()) {
+            const sent = if (out.done()) Step.idle else sendSome(l.out[k], &out);
+            const got = if (in.done()) Step.idle else recvSome(l.in[k], &in);
+            if (sent == .closed or got == .closed) {
+                std.log.warn("dsv41: card link: rank {d} closed cable {d} in the handshake", .{ 1 - l.o.rank, k + 1 });
+                return error.PeerLost;
+            }
+            if (sent == .failed or got == .failed) return error.CollectiveFailed;
+            if (sent == .moved or got == .moved) continue;
+            if (monotonicNs() >= end_ns) {
+                std.log.warn("dsv41: card link: rank {d} did not finish the handshake on cable {d} within {d} s", .{ 1 - l.o.rank, k + 1, l.o.open_s });
+                return error.Timeout;
+            }
+            sleepNs(100 * std.time.ns_per_us);
+        }
     }
 
     // ---- the host thread's calls ----
@@ -346,7 +395,7 @@ pub const Core = struct {
     }
 
     pub fn close(l: *Core) void {
-        if (l.running.load(.acquire) != 0) l.giveUp(0, .closed, .{ .kind = @fromBackingInt(0) });
+        if (l.running.load(.acquire) != 0) _ = l.giveUp(0, .closed, .{ .kind = @fromBackingInt(0) });
         l.end();
         for (l.threads[0 .. 2 * l.cables]) |t| t.join();
         l.closeSockets();
@@ -433,7 +482,7 @@ pub const Core = struct {
         v[0] = .{ .base = std.mem.asBytes(&wire), .len = @sizeOf(slab.Wire) };
         @memcpy(v[1..][0..parts.n], parts.v[0..parts.n]);
         // a peer that has not begun this round yet reads nothing: layer 0's and a state's messages may wait for it
-        const limit = if (site.kind == .state or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
+        var limit = if (site.kind == .state or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
         var head: usize = @sizeOf(slab.Wire);
         var w: Wait = .{};
         while (head > 0 or !parts.done()) {
@@ -450,6 +499,7 @@ pub const Core = struct {
                     const of_head = @min(head, n);
                     head -= of_head;
                     parts.moved(n - of_head);
+                    limit = l.o.progress_ns;
                     w = .{};
                 },
                 .idle => try l.turnOver(k, &w, 64, limit, site),
@@ -468,10 +518,10 @@ pub const Core = struct {
         try l.fill(k, &head, l.late_ns, site, other);
         if (!std.meta.eql(wire, want)) {
             const got: slab.Site = @bitCast(wire.site);
-            if (!l.down.load(.acquire)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round {d}, {d} bytes (magic {x})", .{
+            if (l.giveUp(k, .mismatch, site)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round {d}, {d} bytes (magic {x})", .{
                 l.o.rank, k + 1, @backingInt(site.kind), site.group, site.layer, epoch, len, @backingInt(got.kind), got.group, got.layer, wire.epoch, wire.len, wire.magic,
             });
-            return l.fail(k, .mismatch, site);
+            return error.CollectiveFailed;
         }
         return l.fill(k, parts, l.o.progress_ns, site, null);
     }
@@ -515,14 +565,18 @@ pub const Core = struct {
     }
 
     fn fail(l: *Core, k: usize, why: slab.Why, site: slab.Site) Error {
-        l.giveUp(k, why, site);
+        _ = l.giveUp(k, why, site);
         return error.CollectiveFailed;
     }
 
-    /// The link's fault, unless this side already shut down or its line has one, and the end of all sockets. (The fault word has no room for
-    /// the cable: the line here names it.)
-    fn giveUp(l: *Core, k: usize, why: slab.Why, site: slab.Site) void {
-        if (l.down.load(.acquire)) return;
+    /// The link's fault, by the first thread that gets here, and the end of all sockets. True if this call wrote it: only
+    /// then its reason may be logged. (The fault word has no room for the cable: the line here names it.)
+    pub fn giveUp(l: *Core, k: usize, cause: slab.Why, site: slab.Site) bool {
+        if (l.gave_up.swap(true, .acq_rel)) return false;
+        defer l.hangUp();
+        if (l.mem.fault(.link) != null) return false;
+        // a socket that ends after another writer's fault is not the cause
+        const why = if ((cause == .peer or cause == .driver) and l.mem.failed()) .stopped else cause;
         const at: slab.At = switch (site.kind) {
             .x => .pub_x,
             .part1 => .r1,
@@ -532,7 +586,7 @@ pub const Core = struct {
         };
         l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
         if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), @tagName(at), site.group, site.layer });
-        l.hangUp();
+        return true;
     }
 
     fn hangUp(l: *Core) void {
