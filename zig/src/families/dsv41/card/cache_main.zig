@@ -1,6 +1,7 @@
 //! tf-dsv41-card-cache RANK0_CACHE RANK1_CACHE OUT_FILE [--rate MB_S] [--no-read-back]: the card's weight file (cache.zig)
 //! from both ranks' cache files (rank{r}of2-<key>.bin). A good OUT_FILE of the same sources is checked and kept, a damaged
-//! one replaced, anything else refused.
+//! one or one of an older format replaced, anything else refused. That it is of the same sources is told by a sample of
+//! each source tensor: only --verify with the rank caches proves every byte.
 //! tf-dsv41-card-cache --verify FILE [RANK0_CACHE RANK1_CACHE] [--rate MB_S]: every byte of FILE against its checksums;
 //! with the rank caches, every tensor made again from them and compared, nothing written.
 //! --rate: a limit on the megabytes read and written a second, together. No GPU; some tens of MB of memory for the data,
@@ -12,6 +13,8 @@ const cache = dsv41.card_cache;
 const usage =
     \\usage: tf-dsv41-card-cache RANK0_CACHE RANK1_CACHE OUT_FILE [--rate MB_S] [--no-read-back]
     \\       tf-dsv41-card-cache --verify FILE [RANK0_CACHE RANK1_CACHE] [--rate MB_S]
+    \\A run and an engine's start compare a sample of each source tensor. Only --verify proves every byte: FILE against its
+    \\own checksums, and with the rank caches also against the weights in them.
     \\
 ;
 
