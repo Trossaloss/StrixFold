@@ -233,8 +233,12 @@ int main(int c, char** v) {
         init(0, 5'000'000'000, 0); ok = round(0, 16, 1, 1).good; say(ok, "a good round after those (the block counter is back at zero)");
         for (uint32_t by : {TF_DS_CARD_BY_HOST, TF_DS_CARD_BY_CARD, TF_DS_CARD_BY_LINK}) {  // another writer's fault, 50 ms into a wait of 5 s
             init(0, 5'000'000'000, 0); publish(1, 16, 1); const uint32_t n = queue(0); std::this_thread::sleep_for(std::chrono::milliseconds(50)); const double a = now(); raise(&line(by)->why, tf_ds_card_fault(TF_DS_CARD_WHY_PEER, 0, 0, 0)); HC(hipStreamSynchronize(st));
-            const double ms = (now() - a) * 1e3; ok = ms < 200 && line(TF_DS_CARD_BY_IGPU)->why == 0; for (uint32_t l = 0; l < L; ++l) ok &= *flag(RET, 0, l) == 0 && *flag(RET, 1, l) == 0;
+            const double ms = (now() - a) * 1e3; const auto* f = line(TF_DS_CARD_BY_IGPU); ok = ms < 200 && f->why == tf_ds_card_fault(TF_DS_CARD_WHY_STOPPED, TF_DS_CARD_AT_PUB, 0, 0) && f->epoch == 1; for (uint32_t l = 0; l < L; ++l) ok &= *flag(RET, 0, l) == 0 && *flag(RET, 1, l) == 0;
             say(ok, "another's fault ends the round's waits", fmt("writer %.0f, %.1f ms for all %.0f launches", by, ms, n));
+        }
+        {   // the fault there before the round's first launch: the same line
+            init(0, 5'000'000'000, 0); publish(1, 16, 1); raise(&line(TF_DS_CARD_BY_CARD)->why, tf_ds_card_fault(TF_DS_CARD_WHY_DRIVER, 0, 0, 0)); queue(0); HC(hipStreamSynchronize(st));
+            say(line(TF_DS_CARD_BY_IGPU)->why == tf_ds_card_fault(TF_DS_CARD_WHY_STOPPED, TF_DS_CARD_AT_PUB, 0, 0), "a round queued after a fault says where it stopped");
         }
         {   // a waiting round must not hold up the iGPU's other streams
             auto busy = [&] { uint32_t it = 200000; void* a[] = {&d_busy, &it}; const double t1 = now(); for (int k = 0; k < 20; ++k) launch(f_busy, 64, a, st2); HC(hipStreamSynchronize(st2)); return (now() - t1) * 1e3; };

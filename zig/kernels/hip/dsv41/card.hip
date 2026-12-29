@@ -8,8 +8,8 @@
  *   tail   waits for TAPS and, on rank 0, HEAD; copies the group's rows to where a HIP round leaves them.
  * The epoch, the rows and the wait's limit come from the slab, so a launch's arguments are the same every round. The waits
  * are coll.hip's: one guard load a block, acquire at system scope, then the block's barrier; a flag is a release store
- * after every block's __threadfence_system(). A wait that expires writes the iGPU's fault line; with any line set a
- * kernel returns without touching its data. A block a row, 256 threads. */
+ * after every block's __threadfence_system(). A wait that expires writes the iGPU's fault line, and so does one
+ * that another's fault ends (STOPPED); with any line set a kernel returns without touching its data. A block a row, 256 threads. */
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "../../dsv41_card_slab.h"
@@ -34,23 +34,30 @@ __device__ __forceinline__ bool card_faulted(const uint8_t* slab) {
 }
 
 // The iGPU's line; its first fault stays. The blocks of one launch may write it together: the same words.
-__device__ __forceinline__ void card_timeout(uint8_t* slab, uint32_t epoch, uint32_t at, uint32_t group, uint32_t layer) {
+__device__ __forceinline__ void card_fault(uint8_t* slab, uint32_t why, uint32_t epoch, uint32_t at, uint32_t group, uint32_t layer) {
     tf_ds_card_slab_fault* f = reinterpret_cast<tf_ds_card_slab_fault*>(slab + TF_DS_CARD_FAULT_OFF) + (TF_DS_CARD_BY_IGPU - 1);
     if (CARD_RELAXED(&f->why) != 0) return;
     __hip_atomic_store(&f->epoch, epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    __hip_atomic_store(&f->why, tf_ds_card_fault(TF_DS_CARD_WHY_TIMEOUT, at, group, layer), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&f->why, tf_ds_card_fault(why, at, group, layer), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// One thread a block: whether the flag reached the epoch, before the limit and before any fault.
+// One thread a block: whether the flag reached the epoch, before the limit and before any fault; if not, the line says so.
 __device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t layer) {
     const uint32_t* flag = reinterpret_cast<const uint32_t*>(slab + tf_ds_card_flag_at(off, group, layer));
+    if (card_faulted(slab)) {
+        if (!tf_ds_card_reached(CARD_RELAXED(flag), epoch)) card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, layer);
+        return false;
+    }
     const uint64_t ticks = CARD_RELAXED(&reinterpret_cast<const tf_ds_card_slab_head*>(slab)->wait_ns) / 10;
     const uint64_t start = wall_clock64();
     for (uint32_t n = 1;; ++n) {
         if (tf_ds_card_reached(__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM), epoch)) return true;
-        if (n % 16 == 0 && card_faulted(slab)) return false;
+        if (n % 16 == 0 && card_faulted(slab)) {
+            card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, layer);
+            return false;
+        }
         if (wall_clock64() - start >= ticks) {
-            card_timeout(slab, epoch, at, group, layer);
+            card_fault(slab, TF_DS_CARD_WHY_TIMEOUT, epoch, at, group, layer);
             return false;
         }
         __builtin_amdgcn_s_sleep(1);
@@ -83,7 +90,7 @@ __device__ __forceinline__ void card_copy(void* dst, const void* src, uint32_t b
 extern "C" __global__ void __launch_bounds__(256) tf_ds_card_take(uint8_t* slab, uint32_t group, uint32_t layer, uint2* x, int32_t* pick, float* wts) {
     __shared__ int go;
     const uint32_t r = blockIdx.x, t = threadIdx.x;
-    if (t == 0) go = !card_faulted(slab) && card_wait(slab, CARD_RELAXED(&card_desc(slab)->epoch), TF_DS_CARD_PUB_OFF, TF_DS_CARD_AT_PUB, group, layer);
+    if (t == 0) go = card_wait(slab, CARD_RELAXED(&card_desc(slab)->epoch), TF_DS_CARD_PUB_OFF, TF_DS_CARD_AT_PUB, group, layer);
     __syncthreads();
     if (!go) return;
     const uint8_t* s = slab + (uint64_t)group * TF_DS_CARD_X_STEP;
@@ -112,7 +119,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give(uint8_t* slab,
     for (uint32_t c = 0; c < C; ++c) a[c] = own[at + c * T]; // (before the wait: it hides their latency)
     if (t == 0) {
         epoch = CARD_RELAXED(&card_desc(slab)->epoch);
-        go = !card_faulted(slab) && card_wait(slab, epoch, TF_DS_CARD_R1_OFF, TF_DS_CARD_AT_R1, group, layer);
+        go = card_wait(slab, epoch, TF_DS_CARD_R1_OFF, TF_DS_CARD_AT_R1, group, layer);
     }
     __syncthreads();
     if (go) {
@@ -155,7 +162,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_tail(uint8_t* slab,
         head = CARD_RELAXED(&d->head);
         want_taps = CARD_RELAXED(&d->taps);
         rank = CARD_RELAXED(&reinterpret_cast<const tf_ds_card_slab_head*>(slab)->rank);
-        go = !card_faulted(slab) && (want_taps == 0 || card_wait(slab, epoch, TF_DS_CARD_TAPSF_OFF, TF_DS_CARD_AT_TAPS, group, 0)) &&
+        go = (want_taps == 0 ? !card_faulted(slab) : card_wait(slab, epoch, TF_DS_CARD_TAPSF_OFF, TF_DS_CARD_AT_TAPS, group, 0)) &&
              (rank != 0 || card_wait(slab, epoch, TF_DS_CARD_HEADF_OFF, TF_DS_CARD_AT_HEAD, group, 0));
     }
     __syncthreads();
