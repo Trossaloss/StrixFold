@@ -20,6 +20,9 @@ namespace tf_ds_card_dense {
 
 #define TF_FI __device__ __forceinline__
 
+template <bool B>
+struct Bool { static constexpr bool value = B; };
+
 constexpr float HAD_SCALE = 0.08838834764831845f; /* 1 / sqrt(128) */
 constexpr int F16 = TF_DS_CARD_F16, BF16 = TF_DS_CARD_BF16, F32 = TF_DS_CARD_F32;
 
@@ -146,8 +149,7 @@ TF_FI LaneWords lane_words(int lane) {
     return l;
 }
 template <int K2>
-TF_FI void lane_states(const uint32_t* tile, const LaneWords& l, uint32_t (&s)[8]) {
-    const uint32_t a = tile[l.w0], b = tile[l.w1], c = tile[l.w2];
+TF_FI void lane_states(uint32_t a, uint32_t b, uint32_t c, const LaneWords& l, uint32_t (&s)[8]) {
     const uint32_t hi = __funnelshift_l(b, a, l.off), mid = __funnelshift_l(c, b, l.off), lo = c << l.off;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -158,8 +160,13 @@ TF_FI void lane_states(const uint32_t* tile, const LaneWords& l, uint32_t (&s)[8
                          : __funnelshift_l(lo, mid, d - 32) >> 16;
     }
 }
+TF_FI uint32_t lds(uint32_t at) {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(at) : "memory");
+    return v;
+}
 /* Two mul1 values as fp16 x 2: fp16(1024 + the byte sum of s * 0x83DCD12D) * 0x1EEE + 0xC931, one rounding. */
-#ifndef TF_DS_CARD_DENSE_BREAK /* tests only: 1 a wrong codebook step, 2 a sum that depends on the launch's rows */
+#ifndef TF_DS_CARD_DENSE_BREAK /* tests only: 1 a wrong codebook step, 2 a sum that depends on the launch's rows, 3 a pair whose reader does not wait */
 #define TF_DS_CARD_DENSE_BREAK 0
 #endif
 TF_FI uint32_t decode2(uint32_t s0, uint32_t s1) {
@@ -179,59 +186,97 @@ TF_FI void mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t* b) {
 }
 
 /* Block b of layer L: 128 columns (b % (N / 128)) of K split b / (N / 128). red: M x 128 floats, dynamic. */
-template <int K2>
-TF_FI void glinear_block(const tf_ds_exl3_gargs& args) {
-    constexpr int TW = 4 * K2, PW = 2 * TW, RING = 8; /* a warp's words a k tile; k tiles in flight or in use */
+/* PAIR (glinear_pair): the last layer's xh is what the others' rotation folds write (rxh, whole: their roff + N cover its
+ * K). Blocks take tickets, so every writer runs before any reader waits, and a writer never waits. ctl, int32
+ * [TF_DS_CARD_PAIR_CTL], zero between launches: [0] tickets, [1] readers past their wait, [2 + split] column blocks ready. */
+template <int K2, bool PAIR, typename Args>
+TF_FI void glinear_block(const Args& args, int* ctl) {
+    constexpr int TW = 4 * K2, PW = 2 * TW, RING = 4; /* a warp's words a k tile; k tiles in flight or in use */
     __shared__ __align__(16) uint32_t ring[4][RING][PW];
     __shared__ int last;
     extern __shared__ __align__(16) float red[];
 
+    int task = blockIdx.x;
+    if constexpr (PAIR) {
+        if (threadIdx.x == 0) last = atomicAdd(ctl, 1);
+        __syncthreads();
+        task = last;
+        __syncthreads();
+    }
     int li = 0;
 #pragma unroll
-    for (int q = 1; q < TF_DS_EXL3_GMAX; ++q)
-        if (q < args.n && (int)blockIdx.x >= args.l[q].first) li = q;
+    for (int q = 1; q < (int)(sizeof(args.l) / sizeof(args.l[0])); ++q)
+        if (q < args.n && task >= args.l[q].first) li = q;
     const tf_ds_exl3_glayer& L = args.l[li];
     const int M = args.M, N = L.N, SK = L.SK, NB = N >> 7;
-    const int b = (int)blockIdx.x - L.first, nb = b % NB, split = b / NB, col0 = nb * 128;
+    const int b = task - L.first, nb = b % NB, split = b / NB, col0 = nb * 128;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int steps = (L.K >> 4) / SK, kt0 = split * steps;
     const int64_t stride_k = L.stride_k;
     const uint32_t* words = (const uint32_t*)L.T + nb * L.stride_nb + (int64_t)kt0 * stride_k + warp * PW + lane * 4;
-    uint32_t(&st)[RING][PW] = ring[warp];
+    if (threadIdx.x < 2 && split == SK - 1) { /* the epilogue's scales, read last, into L2 now */
+        asm volatile("prefetch.global.L2 [%0];" :: "l"((const uint16_t*)L.svh + col0 + threadIdx.x * 64));
+        if (L.rsuh) asm volatile("prefetch.global.L2 [%0];" :: "l"((const uint16_t*)L.rsuh + L.roff + col0 + threadIdx.x * 64));
+    }
     const LaneWords lw = lane_words<K2>(lane);
-
-    const auto fetch = [&](int j) {
-        if (j < steps && lane < PW / 4)
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
-                         :: "r"((uint32_t)__cvta_generic_to_shared(&st[j & (RING - 1)][lane * 4])),
-                         "l"(words + (int64_t)j * stride_k) : "memory");
+    /* shared addresses as numbers: the warp's ring, a slot of it, this lane's 16 bytes and three words of the slot */
+    const uint32_t ring0 = (uint32_t)__cvta_generic_to_shared(ring[warp]), put0 = ring0 + lane * 16;
+    const uint32_t get0 = ring0 + lw.w0 * 4, get1 = ring0 + lw.w1 * 4, get2 = ring0 + lw.w2 * 4;
+    const int64_t step_bytes = stride_k * 4;
+    const bool loads = lane < PW / 4;
+    const auto slot = [](int j) { return (uint32_t)(j & (RING - 1)) * (PW * 4); };
+    const auto fetch = [&](int j) { /* the next k tile's words, in order */
+        if (loads && j < steps)
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(put0 + slot(j)), "l"(words) : "memory");
+        words = (const uint32_t*)((const char*)words + step_bytes);
         asm volatile("cp.async.commit_group;");
     };
 #pragma unroll
     for (int j = 0; j < RING - 1; ++j) fetch(j);
 
-    /* this lane's A words: rows g and g + 8, k = 2 t4, + 1 and 2 t4 + 8, + 9 of the k tile */
+    if constexpr (PAIR) {
+        if (li == args.n - 1) { /* the weights are on their way; now the rows */
+            if (threadIdx.x == 0) {
+                const int need = (L.K / SK) >> 7;
+                while (TF_DS_CARD_DENSE_BREAK != 3 && *(volatile int*)(ctl + 2 + split) < need) {}
+                if (atomicAdd(ctl + 1, 1) == NB * SK - 1)
+                    for (int q = 0; q < TF_DS_CARD_PAIR_CTL; ++q) ((volatile int*)ctl)[q] = 0;
+            }
+            __syncthreads();
+            __threadfence();
+        }
+    }
+
+    /* this lane's A words: rows g and g + 8, k = 2 t4, + 1 and 2 t4 + 8, + 9 of the k tile. Up to 8 rows the product's
+     * rows 8-15 are never stored: they repeat rows 0-7 instead of loading their own words */
     const uint16_t* xh = (const uint16_t*)L.xh + kt0 * 16;
     const uint32_t* x0 = (const uint32_t*)(xh + (size_t)min(g, M - 1) * L.ldx) + t4;
     const uint32_t* x1 = (const uint32_t*)(xh + (size_t)min(g + 8, M - 1) * L.ldx) + t4;
     float acc[2][2][4] = {};
-    for (int j = 0; j < steps; ++j) {
-        const uint32_t a[4] = {x0[j * 8], x1[j * 8], x0[j * 8 + 4], x1[j * 8 + 4]};
-        asm volatile("cp.async.wait_group %0;" :: "n"(RING - 2) : "memory");
-        __syncwarp();
-        const uint32_t* s = st[j & (RING - 1)];
+    const auto walk = [&](auto wide) {
+        for (int j = 0; j < steps; ++j) {
+            uint32_t a[4];
+            a[0] = *x0; a[2] = x0[4]; x0 += 8;
+            if constexpr (decltype(wide)::value) { a[1] = *x1; a[3] = x1[4]; x1 += 8; }
+            else { a[1] = a[0]; a[3] = a[2]; }
+            asm volatile("cp.async.wait_group %0;" :: "n"(RING - 2) : "memory");
+            __syncwarp();
+            const uint32_t at = slot(j);
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            uint32_t v[8], w[4];
-            lane_states<K2>(s + t * TW, lw, v);
+            for (int t = 0; t < 2; ++t) {
+                uint32_t v[8], w[4];
+                lane_states<K2>(lds(get0 + at + t * TW * 4), lds(get1 + at + t * TW * 4), lds(get2 + at + t * TW * 4), lw, v);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) w[q] = decode2(v[2 * q], v[2 * q + 1]);
-            mma16816(acc[t][0], a, w);
-            mma16816(acc[t][1], a, w + 2);
+                for (int q = 0; q < 4; ++q) w[q] = decode2(v[2 * q], v[2 * q + 1]);
+                mma16816(acc[t][0], a, w);
+                mma16816(acc[t][1], a, w + 2);
+            }
+            __syncwarp(); /* every lane has read this slot: the next k tile may land in it */
+            fetch(j + RING - 1);
         }
-        __syncwarp(); /* every lane has read this slot: the next k tile may land in it */
-        fetch(j + RING - 1);
-    }
+    };
+    if (M > 8) walk(Bool<true>{});
+    else walk(Bool<false>{});
 #pragma unroll
     for (int t = 0; t < 2; ++t)
 #pragma unroll
@@ -285,6 +330,14 @@ TF_FI void glinear_block(const tf_ds_exl3_gargs& args) {
         }
     }
     if (threadIdx.x == 0) counters[nb] = 0; /* every block of the column block has arrived */
+    if constexpr (PAIR) {
+        if (li != args.n - 1) { /* its 128 columns are in rxh: count them for the split that reads them */
+            __threadfence();
+            __syncthreads();
+            const tf_ds_exl3_glayer& R = args.l[args.n - 1];
+            if (threadIdx.x == 0) atomicAdd(ctl + 2 + (L.roff + col0) / (R.K / R.SK), 1);
+        }
+    }
 }
 
 }  // namespace tf_ds_card_dense

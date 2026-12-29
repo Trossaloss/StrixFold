@@ -1,8 +1,8 @@
-"""The card's dense linears on the packs' real tensors. test_dense.py FATBIN [decode|full|folds|broken ...] (default: all but broken)
+"""The card's dense linears on the packs' real tensors. test_dense.py FATBIN [decode|full|folds|quick ...] (default: the first three; quick: one tensor; part=0/3: a third of them)
 decode  every weight of the tensors read back through the production kernel (one-hot rows, the K split's partials) = the CPU decode, bit for bit
 full    error against float64; a row's bits for 1..16 rows, any place, any neighbours; 20 repeats
 folds   RoPE, the next layer's rotation, bias, output types, row strides, a group of 8 (wo_a 0-7) into wo_b
-broken  the same checks must fail (a fatbin built with TF_DS_CARD_DENSE_BREAK=1 or 2)"""
+broken  the same checks must fail (a fatbin built with TF_DS_CARD_DENSE_BREAK=1, 2 or 3)"""
 import sys, time
 from common import *
 
@@ -26,7 +26,7 @@ NAMES = ["layers.12.attn.wq_a", "layers.0.attn.wq_a", "layers.12.attn.wkv", "lay
          "layers.12.attn.wo_a.slice.0", "layers.0.attn.wo_a.slice.3", ("layers.12.attn.wo_a.slice.4", 1), ("layers.39.attn.wo_a.slice.7", 1),
          "layers.12.attn.wo_b", "layers.39.attn.wo_b", "layers.8.attn.compressor.wkv", "layers.8.attn.compressor.wgate", "layers.20.attn.indexer.wq_b",
          "layers.20.attn.indexer.wk", "layers.12.ffn.shared_experts.w1", "layers.12.ffn.shared_experts.w3", "layers.12.ffn.shared_experts.w2",
-         "layers.14.engram.wkv", ("head", 0), ("head", 1)]
+         "layers.14.engram.wkv", ("head", 0), ("head", 1), "head"]
 
 
 class Lin:
@@ -147,7 +147,7 @@ def t_folds():
     xf = xv.astype(np.float16)
     check("fp16 input", np.array_equal(L.run(xf, xdt=F16), L.run(xf.astype(np.float32), xdt=F32)))
     bias = rng.standard_normal(L.N).astype(np.float16)
-    yb = L.run(x, bias=L.buf(0x40000) if False else cu.up(bias))
+    yb = L.run(x, bias=cu.up(bias))
     check("bias", np.allclose(yb, plain.astype(np.float64) + bias, rtol=1e-6, atol=1e-5) and not np.array_equal(yb, plain))
     L.close()
     # wo_a's eight slices in one launch into u [M, 8192] and wo_b's rotated input, then wo_b; against rot_many of u, and one launch a slice
@@ -164,21 +164,33 @@ def t_folds():
         kit.rot_many(M, [(u, 8192, BF16, B.gsuh, xb2, 8192)])
         for src, dst in ((xb, y), (xb2, y2)):
             kit.glinear(B.k2, M, [dict(xh=src, T=B.gT, svh=B.gsvh, y=dst, y_dtype=F32, counters=B.cnt, K=8192, N=5120)], z)
+        check(f"wo_b, {M}", np.array_equal(cu.get(y, (M, 5120), np.uint32), cu.get(y2, (M, 5120), np.uint32)))
+        # wo_a and wo_b in one launch: the same bits, whatever order its blocks run in; the rows start poisoned each time
+        ctl, want, bad = cu.up(np.zeros(66, np.int32)), cu.get(y, (M, 5120), np.uint32), 0
+        for _ in range(40):
+            cu.fill(xb2, 0x7E, M * 8192 * 2)
+            cu.fill(y2, 0xFF, M * 5120 * 4)
+            kit.glinear(B.k2, M, [dict(xh=xh[i], T=a.gT, svh=a.gsvh, y=u + i * 2048, ldy=8192, y_dtype=BF16, counters=a.cnt, K=4096, N=1024,
+                                       rsuh=B.gsuh, rxh=xb2, ldr=8192, roff=1024 * i) for i, a in enumerate(A)]
+                        + [dict(xh=xb2, T=B.gT, svh=B.gsvh, y=y2, y_dtype=F32, counters=B.cnt, K=8192, N=5120)], z, ctl=ctl)
+            bad += not np.array_equal(cu.get(y2, (M, 5120), np.uint32), want)
+        check(f"pair = two launches, {M}", bad == 0 and not cu.get(ctl, (66,), np.int32).any(), f"{bad} of 40")
+        cu.free(ctl)
         U = cu.get(u, (M, 8192), np.uint16)
         one = np.concatenate([a.run(x[i], ydt=BF16) for i, a in enumerate(A)], 1)
         check(f"group of 8 = one launch each, {M}", np.array_equal(U, one))
         check(f"fold = rot_many, {M}", np.array_equal(cu.get(xb, (M, 8192), np.uint16), cu.get(xb2, (M, 8192), np.uint16)))
-        check(f"wo_b, {M}", np.array_equal(cu.get(y, (M, 5120), np.uint32), cu.get(y2, (M, 5120), np.uint32)))
         for p in [u, xb, xb2, y, y2, z] + xh + gx:
             cu.free(p)
     for a in A + [B]:
         a.close()
-    print("folds  RoPE, output and input types, bias, wo_a 0-7 -> wo_b: done", flush=True)
+    print("folds  RoPE, output and input types, bias, wo_a 0-7 -> wo_b in two launches and in one (40 times at 1, 2, 3, 4, 16 rows): done", flush=True)
 
 
 t0 = time.time()
 if "decode" in what or "full" in what:
-    for n in (NAMES if "quick" not in what else NAMES[:1]):
+    part, parts = next((map(int, w[5:].split("/")) for w in what if w.startswith("part=")), (0, 1))
+    for n in (NAMES[part::parts] if "quick" not in what else NAMES[:1]):
         L = Lin(n)
         if "decode" in what:
             t_decode(L)

@@ -24,9 +24,17 @@ extern "C" __global__ void __launch_bounds__(128) tf_ds_card_rot_many(const __gr
 #define TF_DS_CARD_GLINEAR(K2)                                                                                        \
     extern "C" __global__ void __launch_bounds__(TF_DS_CARD_DENSE_BLOCK)                                              \
         tf_ds_card_glinear_k##K2(const __grid_constant__ tf_ds_exl3_gargs args) {                                     \
-        tf_ds_card_dense::glinear_block<K2>(args);                                                                    \
+        tf_ds_card_dense::glinear_block<K2, false>(args, nullptr);                                                                    \
     }
 TF_DS_CARD_GLINEAR(8)
 TF_DS_CARD_GLINEAR(10)
 TF_DS_CARD_GLINEAR(12)
 TF_DS_CARD_GLINEAR(16)
+
+#define TF_DS_CARD_GLINEAR_PAIR(K2)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(TF_DS_CARD_DENSE_BLOCK)                                              \
+        tf_ds_card_glinear_pair_k##K2(const __grid_constant__ tf_ds_card_pair_args args, int* ctl) {                      \
+        tf_ds_card_dense::glinear_block<K2, true>(args, ctl);                                                         \
+    }
+TF_DS_CARD_GLINEAR_PAIR(10)
+TF_DS_CARD_GLINEAR_PAIR(12)

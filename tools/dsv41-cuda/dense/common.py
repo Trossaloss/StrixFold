@@ -1,5 +1,5 @@
 """What the dense tests share: a small CUDA driver binding, the argument structs, the packs' tensors, an independent CPU decode."""
-import ctypes as C, json, os, sys
+import ctypes as C, functools, json, os
 import numpy as np
 
 F16, BF16, F32 = 0, 1, 2
@@ -14,6 +14,10 @@ class GLayer(C.Structure):
 
 class GArgs(C.Structure):
     _fields_ = [("l", GLayer * 8), ("n", i32), ("M", i32), ("discard", i32), ("pad0", i32)]
+
+
+class PairArgs(C.Structure):  # dense.h tf_ds_card_pair_args
+    _fields_ = [("l", GLayer * 9), ("n", i32), ("M", i32), ("discard", i32), ("pad0", i32)]
 
 
 class RLayer(C.Structure):
@@ -86,10 +90,11 @@ class Cuda:
 
 def sk_of(K, N):  # dense.h tf_ds_card_dense_sk
     sk, nb, kt = 1, N // 128, K // 16
-    while nb * sk < 384 and sk < 64:
-        sk *= 2
-    while sk > 1 and (kt % sk or kt // sk < 10):
-        sk //= 2
+    while sk < 16:
+        n = 2 * sk
+        if kt % n or not (kt // n >= 16 and nb * n <= 2048 or kt // n >= 8 and n <= 8 and nb * n <= 256):
+            break
+        sk = n
     return sk
 
 
@@ -132,6 +137,7 @@ def strips(tr):
 
 
 # ---- the CPU reference: written from the format's definition alone (bit string, window, table), sharing no code with the kernels
+@functools.lru_cache
 def codebook():
     """fp16 of every state by exact integers: (1774 h - 2721792) 2^-18, h = 1024 + the bytes of s * 0x83DCD12D."""
     out = np.empty(65536, np.float16)
@@ -143,18 +149,17 @@ def codebook():
 
 
 def decode(tr):
-    """W [K, N] fp16 of a trellis by bit strings."""
+    """W [K, N] fp16 of a trellis: each window cut from the tile's bytes in stream order (MSB first in a 32-bit word)."""
     kt, nt, w16 = tr.shape
     k2 = w16 // 8
+    assert k2 % 2 == 0
     nbits = 128 * k2
-    words = tr.reshape(kt * nt, w16).view(np.uint32).byteswap().view(np.uint8)  # MSB first within a 32-bit word
-    bits = np.unpackbits(words.reshape(kt * nt, -1), axis=1)
+    by = np.asfortranarray(tr.reshape(kt * nt, w16).view(np.uint32).byteswap().view(np.uint8))
     table, W = codebook(), np.empty((kt * nt, 16, 16), np.float16)
     for p in range(256):
-        end = (p + 1) * k2 // 2 if k2 % 2 == 0 else None
-        s = np.zeros(kt * nt, np.uint32)
-        for i in range(16):
-            s = s << 1 | bits[:, (end - 16 + i) % nbits]
+        first = ((p + 1) * k2 // 2 - 16) % nbits
+        b0, b1, b2 = (by[:, (first // 8 + i) % (nbits // 8)].astype(np.uint32) for i in range(3))
+        s = (b0 << 16 | b1 << 8 | b2) >> (8 - first % 8) & 0xFFFF
         lane, j = divmod(p, 8)
         W[:, 2 * (lane % 4) + j % 2 + 8 * (j // 2 % 2), lane // 4 + 8 * (j // 4)] = table[s]
     return W.reshape(kt, nt, 16, 16).transpose(0, 2, 1, 3).reshape(kt * 16, nt * 16)
@@ -194,6 +199,7 @@ class Kit:
         self.cu, self.m = cu, cu.module(fatbin)
         self.rot = cu.fn(self.m, "tf_ds_card_rot_many")
         self.lin = {k: cu.fn(self.m, f"tf_ds_card_glinear_k{k}") for k in (8, 10, 12, 16)}
+        self.pair = {k: cu.fn(self.m, f"tf_ds_card_glinear_pair_k{k}") for k in (10, 12)}
 
     def rot_many(self, M, layers):
         a, warps = RArgs(), 0
@@ -203,9 +209,9 @@ class Kit:
             warps += M * (K // 128)
         self.cu.launch(self.rot, (warps + 3) // 4, 128, 0, a)
 
-    def glinear(self, k2, M, layers, z, discard=1):
+    def glinear(self, k2, M, layers, z, discard=1, ctl=None):
         """layers: dicts of GLayer fields (xh T svh y counters K N y_dtype; ldx ldy SK and the folds optional)."""
-        a, grid = GArgs(), 0
+        a, grid = GArgs() if ctl is None else PairArgs(), 0
         a.M, a.n, a.discard = M, len(layers), discard
         for i, d in enumerate(layers):
             l = a.l[i]
@@ -218,7 +224,10 @@ class Kit:
             if l.SK > 1:
                 l.Z = z
                 z += l.SK * M * l.N * 4
-        self.cu.launch(self.lin[k2], grid, 128, M * 512, a)
+        if ctl is None:
+            self.cu.launch(self.lin[k2], grid, 128, M * 512, a)
+        else:
+            self.cu.launch(self.pair[k2], grid, 128, M * 512, a, u64(ctl))
 
 
 def rows_of(rng, M, K):

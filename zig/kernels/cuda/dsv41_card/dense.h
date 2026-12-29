@@ -10,6 +10,11 @@
  *   tf_ds_card_glinear_k<K2>(tf_ds_exl3_gargs)   xh -> y, with svh, bias, RoPE and the next layer's rotation folded in as
  *                                                in HIP; K2 = half bits a weight: 8, 10, 12, 16. Every layer of a launch
  *                                                has the kernel's K2; at most TF_DS_EXL3_GMAX (8) layers, M = 1..16 rows.
+ *   tf_ds_card_glinear_pair_k<K2>(tf_ds_card_pair_args, int32_t* ctl)   K2 10, 12: a group and, last in the args, the linear
+ *                                                that reads the rows its folds rotate (wo_a 0-7 then wo_b), one launch.
+ *                                                Every layer of it needs K splits (tf_ds_card_dense_sk > 1); same grid,
+ *                                                block, shared memory and Z as glinear. ctl: int32 [TF_DS_CARD_PAIR_CTL],
+ *                                                zero before the first launch, left zero; not shared by overlapping launches.
  * Trellis words are weights.zig's strips layout: int32 [N / 128][K / 16][8 tiles][4 K2 words].
  *
  * Both ranks' halves: concatenate a split tensor again before strips(), and run ONE layer of the whole shape (wq_b
@@ -28,7 +33,19 @@
 #define TF_DS_CARD_F16 0
 #define TF_DS_CARD_BF16 1
 #define TF_DS_CARD_F32 2
+#define TF_DS_CARD_PAIR_CTL 66
 #define TF_DS_CARD_DENSE_ROWS 16 /* the most rows a launch takes */
+
+/* glinear_pair's args: tf_ds_exl3_gargs with room for wo_a's eight slices and wo_b. */
+#define TF_DS_CARD_PAIR_MAX 9
+typedef struct {
+    tf_ds_exl3_glayer l[TF_DS_CARD_PAIR_MAX];
+    int32_t n;
+    int32_t M;
+    int32_t discard;
+    int32_t pad0;
+} tf_ds_card_pair_args;
+TF_DS_ASSERT(sizeof(tf_ds_card_pair_args) == 1600, "tf_ds_card_pair_args size");
 
 #if defined(__CUDACC__)
 #define TF_DS_CARD_FN static inline __host__ __device__
@@ -36,13 +53,17 @@
 #define TF_DS_CARD_FN static inline
 #endif
 
-/* K splits of a layer: a function of its shape alone (a row's bits depend on the split, so never on the rows). Enough
- * blocks to fill the card, at least 10 k tiles a split. */
+/* K splits of a layer: a function of its shape alone (a row's bits depend on the split, so never on the rows). Powers of
+ * two measured best on a 4090 held to 37 % of its cores: at least 16 k tiles a split (8 for the small tensors), at most 16
+ * splits and 2,048 blocks. */
 TF_DS_CARD_FN int tf_ds_card_dense_sk(int K, int N) {
     int sk = 1;
     const int nb = N / 128, kt = K / 16;
-    while (nb * sk < 384 && sk < 64) sk *= 2;
-    while (sk > 1 && (kt % sk != 0 || kt / sk < 10)) sk /= 2;
+    while (sk < 16) {
+        const int n = 2 * sk, steps = kt / n;
+        if (kt % n != 0 || !((steps >= 16 && nb * n <= 2048) || (steps >= 8 && n <= 8 && nb * n <= 256))) break;
+        sk = n;
+    }
     return sk;
 }
 
@@ -62,12 +83,9 @@ TF_DS_CARD_FN int64_t tf_ds_card_dense_z_floats(int K, int N, int M) {
  *   rcos, rsin, rpos, rhd, rrd        RoPE on the last rrd columns of every rhd-column head; tables fp32 [pos][rrd / 2],
  *                                     rpos int64 [M]; the outputs are rounded to bf16 first (y_dtype must be BF16)
  *   rsuh, rxh, ldr, roff              y as stored, rotated into the next layer's input: rxh[row * ldr + roff + col]    */
-TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_glinear_add(tf_ds_exl3_gargs* a, int* grid, uint64_t* z, int M, int K, int N,
-                                                        int K2, uint64_t T, uint64_t svh, uint64_t xh, int64_t ldx,
-                                                        uint64_t y, int64_t ldy, int y_dtype, uint64_t counters) {
-    tf_ds_exl3_glayer* l = &a->l[a->n++];
-    a->M = M;
-    a->discard = 1;
+TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_glayer_set(tf_ds_exl3_glayer* l, int* grid, uint64_t* z, int M, int K, int N,
+                                                       int K2, uint64_t T, uint64_t svh, uint64_t xh, int64_t ldx,
+                                                       uint64_t y, int64_t ldy, int y_dtype, uint64_t counters) {
     l->xh = xh; l->T = T; l->svh = svh; l->y = y; l->counters = counters;
     l->ldx = ldx; l->ldy = ldy; l->y_dtype = y_dtype;
     l->stride_k = 8 * 4 * (int64_t)K2;
@@ -77,6 +95,21 @@ TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_glinear_add(tf_ds_exl3_gargs* a, int
     *grid += N / 128 * l->SK;
     if (l->SK > 1) { l->Z = *z; *z += (uint64_t)tf_ds_card_dense_z_floats(K, N, M) * 4; }
     return l;
+}
+TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_glinear_add(tf_ds_exl3_gargs* a, int* grid, uint64_t* z, int M, int K, int N,
+                                                        int K2, uint64_t T, uint64_t svh, uint64_t xh, int64_t ldx,
+                                                        uint64_t y, int64_t ldy, int y_dtype, uint64_t counters) {
+    a->M = M;
+    a->discard = 1;
+    return tf_ds_card_glayer_set(&a->l[a->n++], grid, z, M, K, N, K2, T, svh, xh, ldx, y, ldy, y_dtype, counters);
+}
+/* The same for a glinear_pair launch: the writers (their folds set), then the reader last. */
+TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_pair_add(tf_ds_card_pair_args* a, int* grid, uint64_t* z, int M, int K, int N,
+                                                     int K2, uint64_t T, uint64_t svh, uint64_t xh, int64_t ldx,
+                                                     uint64_t y, int64_t ldy, int y_dtype, uint64_t counters) {
+    a->M = M;
+    a->discard = 1;
+    return tf_ds_card_glayer_set(&a->l[a->n++], grid, z, M, K, N, K2, T, svh, xh, ldx, y, ldy, y_dtype, counters);
 }
 
 /* Appends a layer to a rot_many launch (start from a zeroed args). warps: the launch's warps so far (start 0). The launch:
