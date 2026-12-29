@@ -7,8 +7,13 @@
 //!   time    --case DIR     the host's time to queue a round, the round's own time
 //!   memory                 opens with the start's checks, prints the card memory in use, closes
 //!   weights N              reads the weights and tables back from the card N times, against their files
+//!   kit     --case SYNTH --replays DIR,DIR.. --expect FILE   for a machine without rounds.cpp, in one process: check, the captured
+//!           rounds, every result against the hashes in FILE (--record FILE writes them), the memory in use, then the times with the
+//!           card's launch thread free and on core --cpu
 //!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index, nan, inf, engram0, engram1: each must end in check()'s error, then close()
 //! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K, --print HEX, --print1 HEX (default: the file's own).
+//! --cache0 FILE: rank 0's own cache, its fingerprint made as the engine makes it. No --rounds: check compares no round with rounds.cpp.
+//! No --cubins: the kernels built into the program (step tf-dsv41-card-kit), through the engine's own open.
 //! The cubins: DIR/<mix|dense|attn|index|route|link>.<arch>.cubin.
 const std = @import("std");
 const cuda = @import("cuda");
@@ -38,6 +43,11 @@ const Opts = struct {
     print: []const u8 = "",
     print1: []const u8 = "",
     key: []const u8 = "",
+    cache0: []const u8 = "",
+    replays: []const u8 = "",
+    expect: []const u8 = "",
+    record: []const u8 = "",
+    cpu: []const u8 = "18",
     lib: [:0]const u8 = "libcuda.so.1",
     arch: []const u8 = "89",
     streams: []const u8 = "4",
@@ -140,10 +150,56 @@ const Result = struct {
     }
     /// The first thing in which row i of r is not row j of o.
     fn differs(r: *const Result, i: usize, o: *const Result, j: usize) ?[]const u8 {
-        for (0..slab.layers) |l| if (!std.mem.eql(u8, r.xRow(l, i), o.xRow(l, j))) return "a published x or choice";
-        if (!std.mem.eql(u8, r.tapRow(i), o.tapRow(j))) return "the taps";
-        if (!std.mem.eql(u8, std.mem.sliceAsBytes(r.logitRow(i)), std.mem.sliceAsBytes(o.logitRow(j)))) return "the logits";
+        for (0..slab.layers) |l| if (!cardz.same(r.xRow(l, i), o.xRow(l, j))) return "a published x or choice";
+        if (!cardz.same(r.tapRow(i), o.tapRow(j))) return "the taps";
+        if (!cardz.same(std.mem.sliceAsBytes(r.logitRow(i)), std.mem.sliceAsBytes(o.logitRow(j)))) return "the logits";
         return null;
+    }
+};
+
+/// Hashes of results by name, one a line: compared with a file's, or written to one.
+const Marks = struct {
+    a: std.mem.Allocator,
+    want: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
+    comparing: bool = false,
+    seen: usize = 0,
+    bad: usize = 0,
+
+    fn read(m: *Marks, text: []const u8) !void {
+        m.comparing = true;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 34 or line[32] != ' ') return error.BadExpectFile;
+            try m.want.put(m.a, line[33..], line[0..32]);
+        }
+    }
+
+    fn put(m: *Marks, comptime fmt: []const u8, args: anytype, parts: []const []const u8) !void {
+        const name = try std.fmt.allocPrint(m.a, fmt, args);
+        var s: std.crypto.hash.sha2.Sha256 = .init(.{});
+        for (parts) |x| s.update(x);
+        var d: [32]u8 = undefined;
+        s.final(&d);
+        const hex = std.fmt.bytesToHex(d[0..16].*, .lower);
+        try m.out.print(m.a, "{s} {s}\n", .{ &hex, name });
+        m.seen += 1;
+        if (!m.comparing) return;
+        const want = m.want.get(name) orelse "nothing";
+        if (std.mem.eql(u8, want, &hex)) return;
+        m.bad += 1;
+        std.debug.print("{s}: {s}, recorded {s}\n", .{ name, &hex, want });
+    }
+
+    /// The published x and choices, the taps and the logits of the first rows.
+    fn result(m: *Marks, comptime fmt: []const u8, args: anytype, r: *const Result, rows: usize) !void {
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (0..rows) |i| {
+            for (0..slab.layers) |l| try parts.append(m.a, r.xRow(l, i));
+            try parts.append(m.a, r.tapRow(i));
+            try parts.append(m.a, std.mem.sliceAsBytes(r.logitRow(i)));
+        }
+        try m.put(fmt, args, parts.items);
     }
 };
 
@@ -160,6 +216,10 @@ const Host = struct {
     dirty: [api.max_streams]?struct { base: usize, pos: usize } = @splat(null),
     queue_us: f64 = 0,
     round_us: f64 = 0,
+    /// From queueRound's call until the card's thread has queued the round, us (`watch`: only then is it waited for).
+    launch_us: f64 = 0,
+    watch: bool = false,
+    marks: Marks,
     /// false: the thread gives no answer (the fault tests).
     answer: bool = true,
     /// The Engram layer (0, 1) whose rows never come (a fault test).
@@ -168,20 +228,35 @@ const Host = struct {
 
     fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, o: *const Opts, case: *const Case, selftest: bool) !Host {
         var images: cardz.Images = undefined;
-        for (std.enums.values(sched.Kernel.Mod)) |m| images.set(m, try file(a, io, o.cubins, try std.fmt.allocPrint(a, "{t}.{s}.cubin", .{ m, o.arch })));
+        if (o.cubins.len > 0) for (std.enums.values(sched.Kernel.Mod)) |m| images.set(m, try file(a, io, o.cubins, try std.fmt.allocPrint(a, "{t}.{s}.cubin", .{ m, o.arch })));
         var mem = try api.Slab.map();
         errdefer mem.unmap();
         mem.init(0, try std.fmt.parseInt(u64, o.@"wait-ms", 10) * 1_000_000);
         var why: cache.Why = .{};
         var f = try cache.File.open(gpa, io, o.weights, .{}, &why);
         const own = try std.mem.concat(a, u8, &.{ &f.header.keys[0], &f.header.keys[1] });
-        const print = if (o.print.len > 0) try std.fmt.parseInt(u64, o.print, 16) else f.header.prints[0];
+        const print = if (o.print.len > 0) try std.fmt.parseInt(u64, o.print, 16) else if (o.cache0.len > 0) try printOf(gpa, io, o.cache0) else f.header.prints[0];
         const print1 = if (o.print1.len > 0) try std.fmt.parseInt(u64, o.print1, 16) else f.header.prints[1];
         f.close(io);
         const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print, .print1 = print1 };
-        const c = try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .selftest = selftest });
+        const c: *cardz.Impl = if (o.cubins.len > 0) try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .selftest = selftest }) else @ptrCast(@alignCast((try cardz.open(gpa, io, mem, &opts)).ptr));
         if (c.s.broken != .no) return error.SchedulerNotWhole;
-        return .{ .a = a, .io = io, .mem = mem, .c = c, .card = c.card(), .case = case };
+        return .{ .a = a, .io = io, .mem = mem, .c = c, .card = c.card(), .case = case, .marks = .{ .a = a } };
+    }
+
+    fn printOf(gpa: std.mem.Allocator, io: Io, path: []const u8) !u64 {
+        const t = Io.Timestamp.now(io, .awake);
+        var ix = try dsv41.rank_cache.open(gpa, io, .cwd(), path);
+        defer ix.deinit();
+        const f = try Io.Dir.cwd().openFile(io, path, .{});
+        defer f.close(io);
+        var why: cache.Why = .{};
+        const p = cache.fingerprint(gpa, io, f, &ix, 0, .flash, &why) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ path, why.text() });
+            return err;
+        };
+        std.debug.print("rank 0's cache: fingerprint {x:0>16}, {d} ms\n", .{ p, @divTrunc(t.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, 1_000_000) });
+        return p;
     }
 
     fn close(h: *Host) void {
@@ -292,6 +367,10 @@ const Host = struct {
         const queued = h.card.queueRound(&d);
         h.queue_us = h.since(t0);
         h.returned.store(true, .release);
+        if (h.watch) {
+            while (h.c.busy.load(.acquire) != 0) std.atomic.spinLoopHint();
+            h.launch_us = h.since(t0);
+        }
         if (r.held) {
             h.pause(5000);
             t0 = h.now();
@@ -316,7 +395,7 @@ const Host = struct {
         if (r.head == .full) @memcpy(o.logits[0..logits.len], logits);
         @memset(logits, -1);
         try h.card.logits(d.rows);
-        if (r.head == .full and !std.mem.eql(u8, std.mem.sliceAsBytes(o.logits[0..logits.len]), std.mem.sliceAsBytes(logits))) return error.LogitsDiffer;
+        if (r.head == .full and !cardz.same(std.mem.sliceAsBytes(o.logits[0..logits.len]), std.mem.sliceAsBytes(logits))) return error.LogitsDiffer;
         @memcpy(o.logits[0..logits.len], logits);
     }
 
@@ -621,7 +700,7 @@ fn check(h: *Host, o: *const Opts) !bool {
         if (h.c.s.accepts(&d, h.c.context, h.c.pool, h.c.streams)) bad += 1;
     }
     say("clears waited for, an extent's last pair refused: {d} failures\n", .{bad});
-    var ref = try Reference.init(h, o);
+    var ref: ?Reference = if (o.rounds.len > 0) try .init(h, o) else null;
     var one = try Result.init(h.a);
     var two = try Result.init(h.a);
     for ([_]bool{ false, true }) |engram| {
@@ -636,21 +715,22 @@ fn check(h: *Host, o: *const Opts) !bool {
                 if (!usual and n != 7) continue;
                 const jitter: u32 = if (a % 2 == 1) 60 else 0;
                 try h.run(&.{ .parts = &.{.{ .n = n }}, .a = a, .engram = engram, .jitter = jitter }, &two);
-                try ref.run(a, n - a, engram);
+                if (ref) |*x| try x.run(a, n - a, engram);
                 rounds += 1;
                 last = a;
-                if (!try ref.same(.{ a, n - a })) {
+                if (ref) |*x| if (!try x.same(.{ a, n - a })) {
                     bad += 1;
                     say("{d} rows as {d}+{d}, engram {}: DIFFERS from rounds.cpp\n", .{ n, a, n - a, engram });
-                }
+                };
                 if (first) std.mem.swap(Result, &one, &two) else for (0..n) |i| if (two.differs(i, &one, i)) |what| {
                     bad += 1;
                     say("{d} rows as {d}+{d}: row {d}: {s} not the first split's\n", .{ n, a, n - a, i, what });
                 };
                 first = false;
             }
+            try h.marks.result("{d} rows, engram {}", .{ n, engram }, &one, n);
         }
-        say("rounds.cpp, {s} Engram, 1 to 16 rows: {d} rounds, {d} failures so far\n", .{ if (engram) "with" else "without", rounds, bad });
+        say("{s}, {s} Engram, 1 to 16 rows: {d} rounds, {d} failures so far\n", .{ if (ref != null) "rounds.cpp" else "the splits", if (engram) "with" else "without", rounds, bad });
     }
     // the heads
     var heads: usize = 0;
@@ -677,6 +757,7 @@ fn check(h: *Host, o: *const Opts) !bool {
     for (&alone, shift) |*r, s| {
         r.* = try Result.init(h.a);
         try h.run(&.{ .parts = &.{.{ .shift = s, .n = 8 }} }, r);
+        try h.marks.result("8 rows from {d} positions back", .{s}, r, 8);
     }
     const sets = [_][4]usize{ .{ 4, 4, 4, 4 }, .{ 8, 0, 8, 0 }, .{ 1, 7, 3, 2 }, .{ 0, 5, 0, 6 }, .{ 0, 0, 1, 1 }, .{ 0, 0, 0, 8 }, .{ 3, 0, 0, 0 }, .{ 2, 2, 2, 1 }, .{ 0, 3, 5, 8 }, .{ 0, 0, 3, 0 } };
     var streams: usize = 0;
@@ -794,6 +875,8 @@ fn pairs(h: *Host, one: *Result, two: *Result) !usize {
             cut += @intFromBool(a < n and (pos + a) % 2 == 1);
             if (first) {
                 state = try stateOf(h, pos, want);
+                try h.marks.result("pairs, {d} rows from {d}", .{ n, pos }, one, n);
+                try h.marks.put("pairs, {d} rows from {d}: the state left", .{ n, pos }, &.{state});
                 first = false;
                 continue;
             }
@@ -829,7 +912,9 @@ fn pairs(h: *Host, one: *Result, two: *Result) !usize {
                 layers_hit[p] += @intFromBool(!std.mem.eql(u8, &g, &row));
             }
         }
-        const caught = hits == tries and std.mem.min(usize, &layers_hit) == tries;
+        // without the wait B may still come late by chance, so not in every round
+        const least: usize = if (v == .early) tries else 1;
+        const caught = hits >= least and std.mem.min(usize, &layers_hit) >= least;
         if (!caught) bad += 1;
         say("pairs, broken on purpose ({t}): {d} of {d} rounds differ; the cut pair's compressed row wrong in {d}, {d}, {d} of them at layers 2, 8, 14{s}\n", .{ v, hits, tries, layers_hit[0], layers_hit[1], layers_hit[2], if (caught) "" else "  NOT CAUGHT" });
     }
@@ -857,7 +942,7 @@ fn readBack(h: *Host, o: *const Opts) !bool {
         while (at < want.len) {
             const n = @min(buf.len, want.len - at);
             try h.c.weights.download(@as(usize, @intCast(t.offset)) + at, buf[0..n]);
-            if (!std.mem.eql(u8, buf[0..n], want[at..][0..n])) {
+            if (!cardz.same(buf[0..n], want[at..][0..n])) {
                 bad += 1;
                 const k = std.mem.indexOfDiff(u8, buf[0..n], want[at..][0..n]).?;
                 var many: usize = 0;
@@ -874,10 +959,15 @@ fn readBack(h: *Host, o: *const Opts) !bool {
     for ([_][]const u8{ "rope-plain-cos.f32", "rope-plain-sin.f32", "rope-compressed-cos.f32", "rope-compressed-sin.f32" }, 0..) |name, i| {
         const all = try file(h.a, h.io, o.tables, name);
         defer h.a.free(all);
-        try h.c.rope.download(i * step, buf[0..rows]);
-        if (!std.mem.eql(u8, buf[0..rows], all[0..rows])) {
-            bad += 1;
-            std.debug.print("on the card {s} is not the file's\n", .{name});
+        var at: usize = 0;
+        while (at < rows) {
+            const n = @min(buf.len, rows - at);
+            try h.c.rope.download(i * step + at, buf[0..n]);
+            if (!cardz.same(buf[0..n], all[at..][0..n])) {
+                bad += 1;
+                std.debug.print("on the card {s} is not the file's, bytes {d} to {d}\n", .{ name, at, at + n });
+            }
+            at += n;
         }
     }
     return bad == 0;
@@ -914,11 +1004,90 @@ fn replay(h: *Host, o: *const Opts) !bool {
         }
     }
     const kept = try readBack(h, o);
-    try write(h, o.case, "logits.out", std.mem.sliceAsBytes(first.logits[0 .. n * slab.vocab]));
-    try write(h, o.case, "taps.out", first.taps[0 .. n * slab.taps_row]);
-    try write(h, o.case, "tok.out", std.mem.sliceAsBytes(first.tok[0..n]));
+    try h.marks.result("captured, {d} rows at {d}", .{ n, h.case.pos0 }, &first, n);
+    if (std.mem.eql(u8, o.mode, "replay")) {
+        try write(h, o.case, "logits.out", std.mem.sliceAsBytes(first.logits[0 .. n * slab.vocab]));
+        try write(h, o.case, "taps.out", first.taps[0 .. n * slab.taps_row]);
+        try write(h, o.case, "tok.out", std.mem.sliceAsBytes(first.tok[0..n]));
+    }
     std.debug.print("{d} rows at {d}: unsplit, split, 1 + rest and another slot and extent: {s}; weights and tables on the card: {s}\n", .{ n, h.case.pos0, if (good) "equal" else "DIFFER", if (kept) "the files'" else "DIFFER from the files" });
     return good and kept;
+}
+
+fn kit(h: *Host, o: *const Opts) !bool {
+    const say = std.debug.print;
+    if (o.expect.len > 0) try h.marks.read(try file(h.a, h.io, "", o.expect));
+    const t0 = h.now();
+    var good = try check(h, o);
+    const synth = h.case;
+    var dirs = std.mem.tokenizeScalar(u8, o.replays, ',');
+    while (dirs.next()) |dir| {
+        const case = try h.a.create(Case);
+        case.* = try .load(h.a, h.io, dir);
+        h.case = case;
+        h.dirty = @splat(null);
+        good = try replay(h, o) and good;
+    }
+    h.case = synth;
+    h.dirty = @splat(null);
+    const m = &h.marks;
+    if (o.record.len > 0) try write(h, "", o.record, m.out.items);
+    if (o.expect.len > 0) {
+        const all = m.seen == m.want.count();
+        say("HASHES: {d} results, {d} recorded, {d} differ\n", .{ m.seen, m.want.count(), m.bad });
+        good = good and all and m.bad == 0;
+    }
+    try h.c.ctx.makeCurrent();
+    const mem = try h.c.ctx.memInfo();
+    say("MEMORY: {d} MiB of buffers; {d} MiB of the card's {d} still free\n", .{ cuda.usage(false).device >> 20, mem.free >> 20, mem.total >> 20 });
+    say("checked in {d:.1} s\n", .{h.since(t0) / 1e6});
+    try kitTime(h, try std.fmt.parseInt(usize, o.cpu, 10));
+    return good;
+}
+
+const CpuSet = [16]u64;
+extern "c" fn pthread_setaffinity_np(t: std.c.pthread_t, n: usize, set: *const CpuSet) c_int;
+
+fn putOn(t: std.c.pthread_t, set: *const CpuSet) !void {
+    if (pthread_setaffinity_np(t, @sizeOf(CpuSet), set) != 0) return error.CannotPin;
+}
+
+/// A round's time by rows, the iGPU's side beginning `igpu_queue` us after queueRound's return and taking 150 us an answer, against
+/// the same round with everything queued before; the card's thread on any core, then on `cpu` alone, where this program's other
+/// threads never are.
+fn kitTime(h: *Host, cpu: usize) !void {
+    const say = std.debug.print;
+    var all: CpuSet = undefined;
+    if (std.os.linux.errno(std.os.linux.syscall3(.sched_getaffinity, 0, @sizeOf(CpuSet), @intFromPtr(&all))) != .SUCCESS) return error.NoAffinity;
+    var one: CpuSet = @splat(0);
+    one[cpu / 64] = @as(u64, 1) << @intCast(cpu % 64);
+    var rest = all;
+    rest[cpu / 64] &= ~one[cpu / 64];
+    h.watch = true;
+    defer h.watch = false;
+    try putOn(std.c.pthread_self(), &rest); // (the iGPU's threads are made by this one)
+    for ([_]*const CpuSet{ &all, &one }, 0..) |set, turn| {
+        try putOn(h.c.thread.?.getHandle(), set);
+        if (turn == 0) say("TIME, the launch thread free; medians of 25, us\n", .{}) else say("TIME, the launch thread on core {d}; medians of 25, us\n", .{cpu});
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |n| {
+            var launch: [25]f64 = undefined;
+            var round: [25]f64 = undefined;
+            var held: [25]f64 = undefined;
+            for (0..27) |i| for ([_]bool{ true, false }) |before| {
+                try h.run(&.{ .parts = &.{.{ .n = n }}, .work = 150, .held = before, .begin = if (before) .at_once else .after }, null);
+                if (i < 2) continue;
+                if (before) held[i - 2] = h.round_us else {
+                    round[i - 2] = h.round_us;
+                    launch[i - 2] = h.launch_us;
+                }
+            };
+            const longest = std.mem.max(f64, &round);
+            const slowest = std.mem.max(f64, &launch);
+            const x = median(&round);
+            const y = median(&held);
+            say("  {d:>2} rows: round {d:.0} (longest {d:.0}), all queued before {d:.0}, lost {d:.0}; {d} launches queued in {d:.0} (longest {d:.0})\n", .{ n, x, longest, y, x - y, h.c.s.launches, median(&launch), slowest });
+        }
+    }
 }
 
 fn median(v: []f64) f64 {
@@ -1036,7 +1205,7 @@ pub fn main(init: std.process.Init) !u8 {
     const eql = std.mem.eql;
     const with_case = !eql(u8, o.mode, "memory") and !eql(u8, o.mode, "weights");
     if (o.mode.len == 0 or o.weights.len == 0 or (with_case and o.case.len == 0)) {
-        std.debug.print("usage: tf-dsv41-card-round check|replay|time|memory|fault KIND --weights FILE --tables DIR --cubins DIR --case DIR [--rounds SO --chain DIR] ..\n", .{});
+        std.debug.print("usage: tf-dsv41-card-round check|replay|time|memory|weights N|kit|fault KIND --weights FILE --tables DIR [--cubins DIR] --case DIR [--rounds SO --chain DIR] ..\n", .{});
         return 2;
     }
     const case: Case = if (with_case) try .load(a, io, o.case) else undefined;
@@ -1051,6 +1220,10 @@ pub fn main(init: std.process.Init) !u8 {
         good = try readBack(&h, &o) and good;
     };
     if (eql(u8, o.mode, "time")) try time(&h);
+    if (eql(u8, o.mode, "kit")) good = kit(&h, &o) catch |err| failed: {
+        std.debug.print("kit: {t}\n", .{err});
+        break :failed false;
+    };
     if (eql(u8, o.mode, "fault")) good = try fault(&h, o.kind);
     if (eql(u8, o.mode, "memory")) {
         try h.c.ctx.makeCurrent();
