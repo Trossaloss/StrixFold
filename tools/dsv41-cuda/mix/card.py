@@ -55,6 +55,21 @@ class Buf:
         L.cuMemFree_v2(U(s.p))
 
 
+def stream():
+    h = C.c_void_p()
+    ck(L.cuStreamCreate(C.byref(h), 0), "stream")
+    return h
+
+
+def after(first, then):
+    """What `then` is given from now on waits for what `first` was given so far."""
+    e = C.c_void_p()
+    ck(L.cuEventCreate(C.byref(e), 0), "event")
+    ck(L.cuEventRecord(e, first), "record")
+    ck(L.cuStreamWaitEvent(then, e, 0), "wait")
+    ck(L.cuEventDestroy_v2(e), "event")
+
+
 P4, P2 = U * 4, U * 2
 
 
@@ -105,13 +120,13 @@ class Module:
         ck(L.cuModuleLoadData(C.byref(s.h), s.img), "load")
         s.f = {}
 
-    def run(s, name, grid, args):
+    def run(s, name, grid, args, stream=None):
         if name not in s.f:
             f = C.c_void_p()
             ck(L.cuModuleGetFunction(C.byref(f), s.h, f"tf_ds_card_{name}".encode()), name)
             s.f[name] = f
         a = (C.c_void_p * 1)(C.cast(C.byref(args), C.c_void_p))
-        ck(L.cuLaunchKernel(s.f[name], grid, 1, 1, 256, 1, 1, 0, None, a, None), name)
+        ck(L.cuLaunchKernel(s.f[name], grid, 1, 1, 256, 1, 1, 0, stream, a, None), name)
 
 
 def weights(root):

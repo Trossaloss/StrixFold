@@ -3,6 +3,7 @@
 served HIP arithmetic (hipemu.c), and broken variants that must fail.
 usage: t_mix.py WEIGHTS_DIR WORK_DIR [test ...]"""
 import ctypes as C
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,9 +20,10 @@ import refs as R  # noqa: E402
 W, WORK = K.weights(sys.argv[1]), sys.argv[2]
 D, NB, KB, WIDE, EPS, HC_EPS, ITERS = 5120, 40, 512, 20480, 1e-20, 1e-6, 20
 ROWS = (1, 2, 3, 4, 6, 8, 16)
-HP = Path(WORK) / "hipemu.so"
+HP = Path(WORK) / f"hipemu.{os.getpid()}.so"
 subprocess.run(["gcc", "-O2", "-mfma", "-ffp-contract=off", "-shared", "-fPIC", "-o", str(HP), str(Path(__file__).with_name("hipemu.c")), "-lm"], check=True)
 EMU = C.CDLL(str(HP))
+HP.unlink()
 FAILS = []
 
 
@@ -88,6 +90,23 @@ class State:
 
 def launch(mod, st, site, how="site", rot=0, tap=False, inplace=False, poison=0xff):
     """One entry by hc_site ("site") or hc_row + hc_coef ("split"); every output, plus the counters."""
+    a, result = entry(st, site, rot, tap, inplace, poison)
+    r, n = a.rows, a.np
+    if how == "site":
+        mod.run("hc_site", site_grid(r), a)
+    else:
+        mod.run("hc_row", 5 * r, a)
+        a.x = a.xo if n else a.x
+        mod.run("hc_coef", site_grid(r) - 5 * r, a)
+    return result()
+
+
+def site_grid(r):
+    return (r + 7) // 8 * 40 + 5 * r
+
+
+def entry(st, site, rot=0, tap=False, inplace=False, poison=0xff):
+    """The arguments of an entry on fresh buffers, and what reads its outputs once it ran."""
     r, n = st.R, st.g.shape[0]
     x = Buf.of(st.x)
     b = dict(xo=x if inplace else Buf(r * WIDE * 2, poison), post=Buf.of(st.post), comb=Buf.of(st.comb), pre_out=Buf(r * 16, poison),
@@ -99,24 +118,22 @@ def launch(mod, st, site, how="site", rot=0, tap=False, inplace=False, poison=0x
              base=site.b[2].p, pre_in=pre.p, pre_out=b["pre_out"].p, nw=site.b[3].p, out=b["out"].p, part=b["part"].p,
              cnt=b["cnt"].p, tap=b["tap"].p + D * 2 if tap else 0, tap_ld=3 * D, eps=EPS, hc_eps=HC_EPS, rows=r, np=n, iters=ITERS,
              rot_s=K.P4(*[SUH_B[j].p for j in range(rot)]), rot_o=K.P4(*[v.p for v in ro]))
-    mix = (r + 7) // 8 * 40
-    if how == "site":
-        mod.run("hc_site", mix + 5 * r, a)
-    else:
-        mod.run("hc_row", 5 * r, a)
-        a.x = b["xo"].p if n else x.p
-        mod.run("hc_coef", mix, a)
-    o = dict(pre=b["pre_out"].get((r, 4), np.float32), post=b["post"].get((r, 4), np.float32), comb=b["comb"].get((r, 4, 4), np.float32),
-             out=b["out"].get((r, D), np.uint16), part=b["part"].get((r, NB, 32), np.float32)[:, :, :25])
-    o["xo"] = b["xo"].get((r, 4, D), np.uint16) if n else st.x
-    for j in range(rot):
-        o[f"rot{j}"] = ro[j].get((r, D), np.uint16)
-    if tap:
-        t = b["tap"].get((r, 3, D), np.uint16)
-        o["tap"] = t[:, 1]
-        assert (t[:, ::2] == poison * 257).all()
-    assert (b["cnt"].get((32,), np.int32) == 0).all(), "a counter is not zero"
-    return o
+
+    def result(keep=(x, g, ro, pre)):
+        o = dict(pre=b["pre_out"].get((r, 4), np.float32), post=b["post"].get((r, 4), np.float32), comb=b["comb"].get((r, 4, 4), np.float32),
+                 out=b["out"].get((r, D), np.uint16), part=b["part"].get((r, NB, 32), np.float32)[:, :, :25])
+        # np 0: the streams are x, as the device holds it after the launch, and xo is not written
+        o["xo"] = (b["xo"] if n else x).get((r, 4, D), np.uint16)
+        assert n or (o["xo"].tobytes() == st.x.tobytes() and (b["xo"].get((r, 4, D), np.uint16) == poison * 257).all()), "np 0 wrote xo or x"
+        for j in range(rot):
+            o[f"rot{j}"] = ro[j].get((r, D), np.uint16)
+        if tap:
+            t = b["tap"].get((r, 3, D), np.uint16)
+            o["tap"] = t[:, 1]
+            assert (t[:, ::2] == poison * 257).all()
+        assert (b["cnt"].get((32,), np.int32) == 0).all(), "a counter is not zero"
+        return o
+    return a, result
 
 
 def same(a, b):
@@ -244,6 +261,154 @@ def t_same(mod):
         mod.run("hc_post", 5 * r, K.Hc(x=x.p, xo=x.p, g=K.P4(*[v.p for v in g]), post=po.p, comb=co.p, rows=r, np=4))
         good &= say(x.get((r, 4, D), np.uint16).tobytes() == launch(mod, q, s)["xo"].tobytes(), f"hc_post in place = hc_site's streams rows={r}")
     return good
+
+
+def t_nopost(mod):
+    """hc_post with np 0: xo, x, post and comb keep their bytes, and null g, post, comb, xo are not touched."""
+    good = True
+    for r in ROWS:
+        x, xo, po, co = [Buf(n, f) for n, f in ((r * WIDE * 2, 0x3f), (r * WIDE * 2, 0xa5), (r * 16, 0x3e), (r * 64, 0x3d))]
+        mod.run("hc_post", 5 * r, K.Hc(x=x.p, xo=xo.p, post=po.p, comb=co.p, rows=r, np=0))
+        kept = [int((b.get((b.n,), np.uint8) != f).sum()) for b, f in ((x, 0x3f), (xo, 0xa5), (po, 0x3e), (co, 0x3d))]
+        good &= say(not any(kept), f"hc_post np 0 rows={r}", bytes_changed_x_xo_post_comb=kept)
+    if good:   # (null addresses fault, and end the context, when it does not hold)
+        mod.run("hc_post", 5, K.Hc(x=x.p, rows=1, np=0))
+        K.ck(K.L.cuCtxSynchronize(), "hc_post np 0, null addresses")
+    return good
+
+
+def t_streams(mod):
+    """mix_abi.h's rules between streams. Two row groups overlapped with their own part and cnt keep their bits, 200 times;
+    hc_coef on another stream behind hc_row's event has hc_site's bits. The same without the rule must go wrong, or the
+    launches never met and the test shows nothing."""
+    s, st = list(walk(mod, np.random.default_rng(6), 16, [Site(3, 0), Site(3, 1), Site(4, 0)], 2))[-1]
+    p, q, good = K.stream(), K.stream(), True
+    groups = [st.rows(list(range(8))), st.rows(list(range(8, 14)))]
+    want = [launch(mod, g, s) for g in groups]
+    for own in (True, False):
+        wrong = 0
+        for _ in range(200):
+            e = [entry(g, s) for g in groups]
+            if not own:
+                e[1][0].part, e[1][0].cnt = e[0][0].part, e[0][0].cnt
+            for (a, _r), z in zip(e, (p, q)):
+                mod.run("hc_site", site_grid(a.rows), a, z)
+            K.ck(K.L.cuCtxSynchronize())
+            try:
+                wrong += any(same({k: v for k, v in w.items() if k != "part"}, {k: v for k, v in f().items() if k != "part"}) for w, (_a, f) in zip(want, e))
+            except AssertionError:
+                wrong += 1
+        good &= say((wrong == 0) == own, f"overlapped hc_site, {'own' if own else 'shared'} part and cnt", wrong_of_200=wrong)
+    busy = [entry(st, s) for _ in range(8)]   # (keeps hc_row's stream behind the other)
+    for event in (True, False):
+        wrong = 0
+        for _ in range(20):
+            a, f = entry(groups[0], s)
+            for b, _r in busy:
+                mod.run("hc_site", site_grid(b.rows), b, p)
+            mod.run("hc_row", 5 * a.rows, a, p)
+            if event:
+                K.after(p, q)
+            a.x = a.xo
+            mod.run("hc_coef", 40, a, q)
+            K.ck(K.L.cuCtxSynchronize())
+            wrong += bool(same(want[0], f()))
+        good &= say((wrong == 0) == event, f"hc_coef on another stream, {'behind' if event else 'without'} hc_row's event", wrong_of_20=wrong)
+    return good
+
+
+BF, F4 = 2, 4   # bytes an element
+# kernel: struct, grid of 2 rows, the header's check, constants, {field: (limit, bytes, seed data)}, strides
+ALIGN = {
+    "hc_site": (K.Hc, site_grid(2), "hc", dict(rows=2, np=4, iters=ITERS, eps=EPS, hc_eps=HC_EPS, tap_ld=D), dict(
+        x=(8, 2 * WIDE * BF), xo=(8, 2 * WIDE * BF), fn=(16, 24 * WIDE * F4), nw=(8, D * BF), out=(8, 2 * D * BF), tap=(8, 2 * (D + 8) * BF),
+        post=(4, 32), comb=(4, 128), scale=(4, 12), base=(4, 96), pre_in=(4, 32), pre_out=(4, 32), part=(4, 2 * NB * 128), cnt=(4, 128),
+        **{f"g{i}": (16, 2 * D * F4) for i in range(4)}, **{f"rot_s{i}": (8, D * BF) for i in range(4)}, **{f"rot_o{i}": (2, 2 * D * BF) for i in range(4)}), ("tap_ld",)),
+    "hc_post": (K.Hc, 10, "hc", dict(rows=2, np=1), dict(x=(8, 2 * WIDE * BF), xo=(8, 2 * WIDE * BF), g0=(16, 2 * D * F4), post=(4, 32), comb=(4, 128)), ()),
+    "rmsnorm": (K.Norm, 2, "rmsnorm", dict(rows=2, d=128, eps=EPS, xs=128, os=128), dict(
+        x=(8, 2 * 136 * BF), w=(8, 256), out=(8, 2 * 136 * BF), rot_s0=(8, 256), rot_s1=(8, 256), rot_o0=(2, 512), rot_o1=(2, 512)), ("xs", "os")),
+    "embed_init": (K.Embed, 10, "embed", dict(rows=2), dict(emb=(8, 4 * D * BF), ids=(8, 16), h=(8, 2 * WIDE * BF), pre=(4, 32)), ()),
+    "tap": (K.Collapse, 10, "collapse", dict(rows=2, ld=D), dict(h=(8, 2 * WIDE * BF), out=(8, 2 * (D + 8) * BF)), ("ld",)),
+    "collapse": (K.Collapse, 10, "collapse", dict(rows=2, ld=D), dict(h=(8, 2 * WIDE * BF), pre=(4, 32), out=(8, 2 * (D + 8) * BF)), ("ld",)),
+    "engram_gate": (K.Engram, 2, "engram", dict(rows=2, np=2, eps=EPS), dict(h=(8, 2 * WIDE * BF), kv=(8, 10 * D * BF), qk=(16, WIDE * F4), out=(8, 2 * WIDE * BF),
+        g0=(16, 2 * D * F4), g1=(16, 2 * D * F4), post=(4, 32), comb=(4, 128)), ()),
+}
+OUTS = {"xo", "out", "tap", "post", "comb", "pre_out", "rot_o0", "rot_o1", "rot_o2", "rot_o3", "h", "pre"}
+
+
+def align_run(mod, name, shift, stride=None):
+    """`name` with each field `shift[field]` bytes past a 256-byte boundary, `stride` elements wider in one stride:
+    its outputs' rows, and the header's verdict."""
+    st, grid, ok, const, fields, _ = ALIGN[name]
+    a, bufs, rng = st(**const), {}, np.random.default_rng(1)
+    if stride:
+        setattr(a, stride[0], getattr(a, stride[0]) + stride[1])
+    for f, (_lim, n) in fields.items():
+        if f == "ids":
+            v = np.int64([3, 1]).view(np.uint8)
+        elif f == "cnt":
+            v = np.zeros(n, np.uint8)
+        elif f[:2] in ("x", "h", "kv", "em", "nw", "w", "ta", "xo", "ou"):
+            v = bits(rng.standard_normal(n // 2)).view(np.uint8)
+        elif f[:3] == "rot":
+            v = np.sign(rng.standard_normal(n // 2)).astype(np.float16).view(np.uint8)
+        else:
+            v = rng.standard_normal(n // 4).astype(np.float32).view(np.uint8)
+        sh, pad = shift.get(f, 0), np.zeros(n + 64, np.uint8)
+        pad[sh:sh + n] = v
+        bufs[f] = b = Buf.of(pad)
+        assert b.p % 256 == 0
+        if f[-1].isdigit():
+            getattr(a, f[:-1])[int(f[-1])] = b.p + sh
+        else:
+            setattr(a, f, b.p + sh)
+    verdict = getattr(ABI, ok)(C.byref(a))
+    mod.run(name, grid, a)
+    K.ck(K.L.cuCtxSynchronize(), name)
+    o = {}
+    for f in OUTS & fields.keys():
+        sh, n = shift.get(f, 0), fields[f][1]
+        o[f] = bufs[f].get((n + 64,), np.uint8)[sh:sh + n]
+    return o, verdict
+
+
+def abi():
+    so = Path(WORK) / f"abi_ok.{os.getpid()}.so"   # (tests may run side by side)
+    kinds = ("hc", "rmsnorm", "embed", "collapse", "engram")
+    src = '#include "mix_abi.h"\n' + "".join(f"int {k}(const tf_ds_card_{k}_args* a) {{ return tf_ds_card_{k}_ok(a); }}\n" for k in kinds)
+    subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{K.SRC.parent}", "-o", str(so), "-xc", "-"], input=src, text=True, check=True)
+    lib = C.CDLL(str(so))
+    so.unlink()
+    return lib
+
+
+ABI = abi()
+
+
+def t_align(mod):
+    """mix_abi.h's alignment limits: at the limit exactly, every field at once, a launch has the aligned launch's bits; one
+    field at half its limit, or a stride 2 elements off, faults (a process each: the fault ends the context). The header's
+    check says the same each time."""
+    good = True
+    for name, (_s, _g, _k, _c, fields, strides) in ALIGN.items():
+        a, ok0 = align_run(mod, name, {})
+        b, ok1 = align_run(mod, name, {f: lim for f, (lim, _n) in fields.items()})
+        good &= say(ok0 == ok1 == 1 and not same(a, b), f"{name} at the limits = aligned", differ=same(a, b))
+        cases = [(f, lim // 2) for f, (lim, _n) in fields.items()] + [(f, 2) for f in strides]
+        runs = [(c, subprocess.run([sys.executable, "-B", __file__, *sys.argv[1:3], "fault", name, c[0], str(c[1])], capture_output=True, text=True).stdout.split()) for c in cases]
+        bad = [(c, r) for c, r in runs if r != ["check", "0", "launch", "716"]]
+        good &= say(not bad, f"{name}: each of {len(cases)} fields below its limit is refused by the check and faults (716)", bad=bad)
+    return good
+
+
+def fault(mod, name, field, off):
+    st = ALIGN[name][5]
+    keep, seen = K.ck, []
+    K.ck = lambda e, what="": seen.append(e)
+    ok = align_run(mod, name, {} if field in st else {field: int(off)}, (field, int(off)) if field in st else None)[1]
+    K.ck = keep
+    print("check", ok, "launch", next((e for e in seen if e), 0), flush=True)
+    os._exit(0)
 
 
 def t_hip(mod):
@@ -388,6 +553,7 @@ BROKEN = {   # what a broken kernel looks like, and the test that must see it
     "the ranks' order (np 4 left to right)": (("if (np == 4) s = add4(s, add4(q.g[2], q.g[3]));", "if (np == 4) s = add4(add4(s, q.g[2]), q.g[3]);"), t_order),
     "comb transposed": (("k.c[j] = gp<const float>(comb)[row * 16 + j * 4 + s];", "k.c[j] = gp<const float>(comb)[row * 16 + s * 4 + j];"), t_accuracy),
     "one Sinkhorn round fewer": (("for (int it = 1; it < a.iters; ++it)", "for (int it = 2; it < a.iters; ++it)"), t_accuracy),
+    "hc_post writes xo at np 0": (("if (a.np <= 0) return;", ""), t_nopost),
     "a tile of the dots lost": (("d[j][k] = fmaf(", "d[j][k] = k == 3 && i > 1 ? 0.f : fmaf("), t_same),
     "a row's norm before its last chunk": (("last_of(a, ROW_CNT + row, NQ, last)) return;", "last_of(a, ROW_CNT + row, NQ - 1, last)) return;"), t_same),
 }
@@ -421,7 +587,9 @@ def t_broken(_mod):
 if __name__ == "__main__":
     m = K.Module(work=WORK)
     want = sys.argv[3:]
-    for t in (t_accuracy, t_same, t_small, t_hip, t_order, t_arch, t_broken):
+    if want[:1] == ['fault']:
+        fault(m, *want[1:])
+    for t in (t_accuracy, t_same, t_nopost, t_streams, t_align, t_small, t_hip, t_order, t_arch, t_broken):
         if not want or t.__name__ in want:
             t(m)
     print("failures:", len(FAILS), FAILS[:10])
