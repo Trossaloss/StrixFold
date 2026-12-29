@@ -115,6 +115,7 @@ pub const Kernel = enum {
     swiglu_rot,
     head_argmax,
     head_topk,
+    head_finite,
     poll,
     publish,
     spans,
@@ -127,7 +128,7 @@ pub const Kernel = enum {
             .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k10, .glinear_pair_k12, .rot_many => .dense,
             .q_kv_norm, .kv_store, .attn_score, .attn_value, .rope_qd => .attn,
             .index_score_t2, .index_cand, .index_select, .index_wts, .iota_vis => .index,
-            .gate_logits, .route_parts, .swiglu_rot, .head_argmax, .head_topk => .route,
+            .gate_logits, .route_parts, .swiglu_rot, .head_argmax, .head_topk, .head_finite => .route,
             .poll, .publish, .spans => .link,
         };
     }
@@ -321,8 +322,10 @@ pub const Group = struct {
     }
 };
 
-/// The words the card leaves for the host: the link state, then each group's index err word.
-pub const Status = extern struct { link: [glue.link_state_bytes / 4]u32, err: [slab.max_groups]u32, pad: [14]u32 };
+/// What a group's kernels leave for the host: the index's err word, head_finite's.
+pub const Own = extern struct { err: u32, odd: u32, pad: [2]u32 };
+/// The words on the card: the link state, which both streams write, then each group's own.
+pub const Status = extern struct { link: [glue.link_state_bytes / 4]u32, own: [slab.max_groups]Own };
 
 pub const Sched = struct {
     k: Kernels,
@@ -335,9 +338,9 @@ pub const Sched = struct {
     slab_at: u64, // the slab for the card
     wait_ns: u64,
     status: u64, // a Status on the card
-    /// Pinned: each group's Glue on its way to the card, and its Status on its way back.
+    /// Pinned: each group's Glue on its way to the card, and its own words on their way back.
     out: *[slab.max_groups]Glue,
-    back: *[slab.max_groups]Status,
+    back: *[slab.max_groups]Own,
     sms: u32,
     keys: usize, // the most positions the scratch holds scores for
     engram: bool,
@@ -366,7 +369,10 @@ pub const Sched = struct {
         if (head == .candidates and (d.want < 1 or d.want > glue.head_want)) return false;
         for (0..d.rows) |i| {
             if (d.pos[i] < 0 or d.pos[i] >= context or d.pos[i] >= d.bucket or d.slot[i] < 0 or d.slot[i] >= slots) return false;
-            if (d.base[i] < 0 or @mod(d.base[i], 2) != 0 or d.end[i] > pool or d.base[i] + d.pos[i] >= d.end[i]) return false;
+            if (d.base[i] < 0 or @mod(d.base[i], 2) != 0 or d.end[i] > pool) return false;
+            // the extent's last pair is the open pairs' scratch row, which several rows of a round write at once: no position
+            // may reach it (lanes.zig gives an extent round_rows + 2 positions past the request's)
+            if (d.base[i] + d.pos[i] + 2 >= d.end[i]) return false;
         }
         return true;
     }
@@ -398,8 +404,12 @@ pub const Sched = struct {
             s.last[k] = cur[k];
             try s.headLaunches(d, k, cur[k], head);
             const g = &s.streams[k];
-            try g.d.check(g.d.api.cuMemcpyDtoHAsync_v2(&s.back[k], s.status, @sizeOf(Status), g.handle), "cuMemcpyDtoHAsync");
+            try g.d.check(g.d.api.cuMemcpyDtoHAsync_v2(&s.back[k], s.own(k), @sizeOf(Own), g.handle), "cuMemcpyDtoHAsync");
         }
+    }
+
+    pub fn own(s: *const Sched, k: usize) u64 {
+        return s.status + @offsetOf(Status, "own") + k * @sizeOf(Own);
     }
 
     fn place(s: *const Sched, d: *const Desc, k: usize) glue.At {
@@ -712,7 +722,7 @@ pub const Sched = struct {
             .tmax = a.tmax,
             .bmax = if (l == cand_source) a.bmax else 0,
             .cblk = if (among) a.cblk else 0,
-            .err = s.status + @offsetOf(Status, "err") + k * 4,
+            .err = s.own(k) + @offsetOf(Own, "err"),
             .rows = R,
             .n = n,
             .rb = if (n <= 16384) 1 else if (n <= 65536) 2 else 4,
@@ -760,6 +770,10 @@ pub const Sched = struct {
             },
         };
         try s.publish(k, glue.publishHead(s.place(d, k), mode, out));
+        // after the flag: the iGPU need not wait for it, the host takes no token before check()
+        const f: glue.HeadFiniteArgs = .{ .logits = a.logits, .out = s.own(k) + @offsetOf(Own, "odd"), .ld = vocab, .n = vocab, .rows = R };
+        if (!glue.headFiniteOk(&f)) return s.refuse(.head_finite);
+        try s.go(.head_finite, k, tiles, glue.finite_block, 0, .{f});
     }
 };
 

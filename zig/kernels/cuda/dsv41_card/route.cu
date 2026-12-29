@@ -10,6 +10,7 @@
  *                            2025 Turboderp), its rows read as bf16 and its eight products a load added pairwise
  *   route_parts, swiglu*     ports of zig/kernels/hip/dsv41 aux.hip, dense.hip and exl3.hip (gateup_act)
  *   head_argmax, head_topk   new: glue.hip's argmax_rows and aux.hip's head_topk by 4096-wide tiles
+ *   head_finite              new
  *   glue                     zig/kernels/cuda/dsv41_ops.cu and torch_ops/, as glue.hip has them
  *
  * A launch that ends in a reduction does it in its last block: every block publishes its part, passes a fence and adds
@@ -537,6 +538,20 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_HEAD_ARGMAX_BLOCK) tf_ds
     }
     if (last_block(reinterpret_cast<uint32_t*>(best + 1), gridDim.x, flag) && tid == 0)
         at<uint32_t>(a.out)[r] = 0xffffffffu - (uint32_t)atomicExch(reinterpret_cast<unsigned long long*>(best), 0ull);
+}
+
+extern "C" __global__ void __launch_bounds__(TF_DS_CARD_HEAD_FINITE_BLOCK) tf_ds_card_head_finite(tf_ds_card_head_finite_args a) {
+    const int r = blockIdx.y, i0 = blockIdx.x * TILE;
+    const uint32_t* row = at<const uint32_t>(a.logits) + (int64_t)r * a.ld;
+#pragma unroll 4
+    for (int o = threadIdx.x; o < TILE; o += TF_DS_CARD_HEAD_FINITE_BLOCK) {
+        const int i = i0 + o;
+        if (i >= a.n) break;
+        if ((row[i] & 0x7f800000u) == 0x7f800000u) {
+            atomicMax(at<uint32_t>(a.out), 0x80000000u - (((uint32_t)r << 17) + (uint32_t)i));
+            break;
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(TF_DS_CARD_HEAD_TOPK_BLOCK) tf_ds_card_head_topk(tf_ds_card_head_topk_args a) {

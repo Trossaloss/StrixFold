@@ -15,6 +15,9 @@ const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const capture = @import("capture.zig");
+const card_api = @import("card/api.zig");
+const card_state = @import("card/state.zig");
+const card_rounds = @import("card/forward.zig");
 const draft = @import("draft.zig");
 const short_vocab = @import("short_vocab.zig");
 const engram = @import("engram.zig");
@@ -212,6 +215,8 @@ pub const Options = struct {
     hip_kit: ?[]const u8 = null, // HIP: the AMD kit (manifest.json); null: kit_dir/hip
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
     reply_states: bool = false, // prompt states kept inside replies too (TF_DS_REPLY_STATES; the plan's " reply_states=1")
+    open_card: ?card_api.OpenCard = null, // TF_DS_CARD=1: rank 0's card (null: a build without its kernels)
+    open_link: ?card_api.OpenLink = null, // and the ranks' second connection, on both ranks
 };
 
 pub const Model = struct {
@@ -292,6 +297,8 @@ pub const Model = struct {
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
     cap: ?capture.Capture = null, // TF_DS_CAPTURE_DIR (a test setting, both ranks): some rounds' buffers written to files
+    card_set: ?card_rounds.Settings = null, // TF_DS_CARD: decode rounds on rank 0's card (both ranks; null: off)
+    card: ?*card_rounds.Join = null,
     caches: prompt.Caches,
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
@@ -555,6 +562,9 @@ pub const Model = struct {
         m.window_l = null;
         m.window_g = null;
         m.window_k = 0;
+        m.card = null;
+        m.card_set = try card_rounds.settings(o.port);
+        try card_rounds.conflicts(m, &o);
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -960,6 +970,7 @@ pub const Model = struct {
             m.cand_buf = null;
         };
         m.cand_fell_back = false;
+        if (m.card_set) |*x| m.card = try card_rounds.Join.open(m, &o, x);
         logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
@@ -967,6 +978,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.card) |x| x.close();
         m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
         if (m.ev_head) |*ev| ev.deinit();
         if (m.amax_buf) |*b| b.free();
@@ -1086,6 +1098,7 @@ pub const Model = struct {
             .round_engram = m.round_engram,
             .index_dec = m.index_dec,
             .index_dec_rows = m.index_dec_rows,
+            .card = card_rounds.Settings.plan(m.card_set),
         });
         return id;
     }
@@ -1161,9 +1174,10 @@ pub const Model = struct {
         round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" last, only when on
         index_dec: bool = false, // TF_DS_INDEX_DEC: " index_dec=1" and " index_dec_rows=N" last, only when on
         index_dec_rows: usize = tri_index.dec_rows_default,
+        card: []const u8 = "", // TF_DS_CARD: " card=1" (a test: " card=check") last, only when on
     };
 
-    pub const plan_text_max = 832; // the longest planText, every optional setting in it
+    pub const plan_text_max = 848; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -1208,7 +1222,7 @@ pub const Model = struct {
         });
         var db: [40]u8 = undefined;
         const dec = if (p.index_dec) try std.fmt.bufPrint(&db, " index_dec=1 index_dec_rows={d}", .{p.index_dec_rows}) else "";
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1224,6 +1238,7 @@ pub const Model = struct {
             late,
             re,
             dec,
+            p.card,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1306,6 +1321,7 @@ pub const Model = struct {
     pub fn contextFailed(m: *Model) bool {
         if (gpu.health() != null) return true;
         _ = m.stream.done() catch return true;
+        if (m.card) |x| return x.stuck(m.stream);
         return false;
     }
 
@@ -1476,6 +1492,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        if (m.card) |x| card_state.hipOwns(&x.side, slot);
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -2108,7 +2125,8 @@ pub const Model = struct {
         const t0 = m.now();
         // a captured round is an eager one, its buffers read between the steps (null: none, and nothing changes)
         const probe = if (m.cap) |*c| c.begin(e, &m.rd, &m.caches, m.rings, rows) else null;
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, probe, if (probe != null) null else if (m.graphs) |*g| g else null);
+        if (m.card) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, probe, if (probe != null) null else if (m.graphs) |*g| g else null);
+        errdefer if (m.card) |x| x.drain(m);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
@@ -2166,6 +2184,7 @@ pub const Model = struct {
         } else {
             try m.stream.synchronize();
         }
+        if (m.card) |x| try x.finish(m, rows);
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
@@ -2190,7 +2209,7 @@ pub const Model = struct {
             if (flagged) {
                 m.cand_fell_back = true;
                 if (m.rd.head == .candidates) {
-                    try m.fullHeadGather(R);
+                    if (m.card) |x| try x.logits(m, rows) else try m.fullHeadGather(R);
                 } else if (!(overlap and read == .logits)) {
                     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logits);
                 }
@@ -2231,6 +2250,7 @@ pub const Model = struct {
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
     pub fn useClock(m: *Model, marks: u8) !void {
+        if (marks != 0 and m.card != null) return error.ClockNeedsIgpuRounds;
         m.rd.clk_marks = marks == 1 or marks == 3;
         m.rd.clk_ratio = if (marks == 3) 2 else null;
         m.rd.clk_layers = marks == 2 or marks == 3;
@@ -2604,8 +2624,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .round_engram = .check,
         .index_dec = true,
         .index_dec_rows = 16,
+        .card = " card=check",
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check index_dec=1 index_dec_rows=16"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check index_dec=1 index_dec_rows=16 card=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

@@ -173,7 +173,18 @@ TF_DS_CARD_ROUTE_FN int tf_ds_card_head_topk_ok(const tf_ds_card_head_topk_args*
 #define TF_DS_CARD_TOPK_SCRATCH(rows, n) \
     ((uint64_t)(rows) * (16 + (((uint64_t)(n) + TF_DS_CARD_HEAD_TILE - 1) / TF_DS_CARD_HEAD_TILE) * TF_DS_CARD_HEAD_WANT * 8))
 #define TF_DS_CARD_HEAD_TOPK_BLOCK 1024
-/* both head kernels' grid: (tiles, rows) */
+/*   tf_ds_card_head_finite  out uint32 [1], zero at rest: set when a logit is a NaN or infinite, to 2^31 - (r * 2^17 + column) of the
+ *                           first such place in row order (an atomic max); never cleared. Reads whole rows; ld >= n */
+typedef struct {
+    uint64_t logits, out;
+    int64_t ld;
+    int32_t n, rows;
+} tf_ds_card_head_finite_args;
+TF_DS_CARD_ROUTE_FN int tf_ds_card_head_finite_ok(const tf_ds_card_head_finite_args* a) {
+    return tf_ds_card_aligned(a->logits | a->out, 4) && a->n >= 1 && a->n <= 131072 && a->rows >= 1 && a->rows <= 16;
+}
+#define TF_DS_CARD_HEAD_FINITE_BLOCK 256
+/* the three head kernels' grid: (tiles, rows) */
 TF_DS_CARD_ROUTE_FN uint32_t tf_ds_card_head_tiles(int n) { return (uint32_t)((n + TF_DS_CARD_HEAD_TILE - 1) / TF_DS_CARD_HEAD_TILE); }
 
 /* ---- glue: glue.hip's names, parameter lists, grids and blocks (ops.zig) -------------------------------------------

@@ -51,6 +51,8 @@ pub const card_cache = @import("card/cache.zig");
 /// The card itself over CUDA (its `open` is Options.open_card), in a build that has its kernels.
 pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
 pub const card_state = @import("card/state.zig");
+pub const card_rounds = @import("card/forward.zig");
+pub const card_link = @import("card/link.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
