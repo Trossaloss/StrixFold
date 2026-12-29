@@ -707,7 +707,7 @@ const c_env = struct {
 };
 
 test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes the start scripts' names" {
-    const names = [_][*:0]const u8{ "TF_DS_CARD", "TF_DS_CARD_PORT", "TF_DS_CARD_SEND_CPU", "TF_DS_CARD_RECV_CPU", "TF_DS_CARD_LIB", "TF_DS_CARD_WEIGHTS", "TF_DS_CARD_CHECK" };
+    const names = [_][*:0]const u8{ "TF_DS_CARD", "TF_DS_CARD_PORT", "TF_DS_CARD_SEND_CPU", "TF_DS_CARD_RECV_CPU", "TF_DS_CARD_SEND_CPU2", "TF_DS_CARD_RECV_CPU2", "TF_DS_CARD_LIB", "TF_DS_CARD_WEIGHTS", "TF_DS_CARD_CHECK" };
     defer for (names) |n| {
         _ = c_env.unsetenv(n);
     };
@@ -720,11 +720,11 @@ test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes 
     _ = c_env.unsetenv("TF_DS_CARD_PORT");
     _ = c_env.setenv("TF_DS_CARD", "1", 1);
     const plain = (try forward.settings(29620)).?;
-    try t.expect(plain.port == 29652 and plain.send_cpu == null and plain.lib == null and !plain.check);
+    try t.expect(plain.port == 29652 and plain.send_cpu == 2 and plain.recv_cpu == 3 and plain.send_cpu2 == 4 and plain.recv_cpu2 == 5 and plain.lib == null and !plain.check);
     try t.expectEqualStrings(" card=1", forward.Settings.plan(plain));
-    for (names[1..], [_][*:0]const u8{ "30000", "22", "23", "/x/libcuda.so.1", "/x/card.bin", "1" }) |n, v| _ = c_env.setenv(n, v, 1);
+    for (names[1..], [_][*:0]const u8{ "30000", "22", "23", "20", "21", "/x/libcuda.so.1", "/x/card.bin", "1" }) |n, v| _ = c_env.setenv(n, v, 1);
     const all = (try forward.settings(29620)).?;
-    try t.expect(all.port == 30000 and all.send_cpu == 22 and all.recv_cpu == 23 and all.check);
+    try t.expect(all.port == 30000 and all.send_cpu == 22 and all.recv_cpu == 23 and all.send_cpu2 == 20 and all.recv_cpu2 == 21 and all.check);
     try t.expect(std.mem.eql(u8, all.lib.?, "/x/libcuda.so.1") and std.mem.eql(u8, all.weights.?, "/x/card.bin"));
     try t.expectEqualStrings(" card=check", forward.Settings.plan(all));
 }
@@ -746,7 +746,7 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     inline for (.{ "tile_select", "round_index", "split_keys", "round_engram", "dense_fuse" }) |n| @field(m, n) = .off;
     m.cap = null;
     m.window_dir = null;
-    m.card_set = .{ .port = 1, .send_cpu = null, .recv_cpu = null, .lib = "/l", .weights = "/w", .check = false };
+    m.card_set = .{ .port = 1, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = "/l", .weights = "/w", .check = false };
     const good: model.Options = .{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = @splat(0), .port = 1, .engram_dir = "/e", .round_rows = 16, .streams = 16, .open_card = noCard, .open_link = noLink };
     try forward.conflicts(&m, &good);
     const Bad = struct {

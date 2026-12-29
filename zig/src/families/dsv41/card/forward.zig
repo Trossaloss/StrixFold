@@ -201,8 +201,11 @@ fn lost(s: *Side, err: anyerror) error{CollectiveFailed} {
 /// The environment serve_lib.sh gives both ranks with CARD=1 (lib and weights: rank 0 alone).
 pub const Settings = struct {
     port: u16,
-    send_cpu: ?u16,
-    recv_cpu: ?u16,
+    /// The link threads' cores, the second cable's last: on the pair these were the fastest.
+    send_cpu: u16,
+    recv_cpu: u16,
+    send_cpu2: u16,
+    recv_cpu2: u16,
     lib: ?[:0]const u8,
     weights: ?[]const u8,
     /// TF_DS_CARD_CHECK=1, a test: each round also on today's path before it, the logits compared (Check). No start script
@@ -242,8 +245,10 @@ pub fn settings(control_port: u16) !?Settings {
     if (!try flag("TF_DS_CARD")) return null;
     return .{
         .port = try number("TF_DS_CARD_PORT") orelse control_port +% 32,
-        .send_cpu = try number("TF_DS_CARD_SEND_CPU"),
-        .recv_cpu = try number("TF_DS_CARD_RECV_CPU"),
+        .send_cpu = try number("TF_DS_CARD_SEND_CPU") orelse 2,
+        .recv_cpu = try number("TF_DS_CARD_RECV_CPU") orelse 3,
+        .send_cpu2 = try number("TF_DS_CARD_SEND_CPU2") orelse 4,
+        .recv_cpu2 = try number("TF_DS_CARD_RECV_CPU2") orelse 5,
         .lib = env("TF_DS_CARD_LIB"),
         .weights = env("TF_DS_CARD_WEIGHTS"),
         .check = try flag("TF_DS_CARD_CHECK"),
@@ -354,7 +359,7 @@ pub const Join = struct {
             if (!std.mem.eql(u8, &word, &card_open)) return error.Mismatch;
         }
         const identity = try std.fmt.allocPrint(m.host.allocator(), "kit_sha256={s} {s}", .{ m.kit.manifest_sha256, m.plan_text });
-        j.side.link = try o.open_link.?(gpa, m.io, mem, &.{ .rank = o.rank, .ip = o.master, .port = x.port, .identity = identity, .progress_ns = limits.opt.progress_ns, .send_cpu = x.send_cpu, .recv_cpu = x.recv_cpu });
+        j.side.link = try o.open_link.?(gpa, m.io, mem, &.{ .rank = o.rank, .ip = o.master, .ip2 = limits.stripe, .port = x.port, .identity = identity, .progress_ns = limits.opt.progress_ns, .send_cpu = x.send_cpu, .recv_cpu = x.recv_cpu, .send_cpu2 = x.send_cpu2, .recv_cpu2 = x.recv_cpu2 });
         errdefer j.side.link.close();
         if (x.check) {
             j.check = .{ .hip = if (o.rank == 0) try gpa.alloc(f32, slab.max_rows * slab.vocab) else &.{} };
