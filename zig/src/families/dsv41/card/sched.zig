@@ -342,6 +342,9 @@ pub const Sched = struct {
     keys: usize, // the most positions the scratch holds scores for
     engram: bool,
     launches: usize = 0, // of the last round
+    /// A test's broken variants of the wait of B's rows for A's: none at all, or for A's window rows alone (the event
+    /// before A's raw and compressed rows).
+    broken: enum { no, no_wait, early } = .no,
     /// The last round's streams before the last post, a group (a test reads them).
     last: [slab.max_groups]u64 = @splat(0),
     /// Where queue is, for the message of a refused or failed launch.
@@ -572,7 +575,7 @@ pub const Sched = struct {
             }
             try s.linears(k, R, v[0..n]);
         }
-        if (two and k > 0) try g.wait(s.stored[l]);
+        if (two and k > 0 and s.broken != .no_wait) try g.wait(s.stored[l]);
         const index = w.iwqb.T != 0;
         const keys: usize = if (ratio != 0) d.bucket / ratio else 0;
         // the top-k takes every key it scans: no query, no scores
@@ -587,13 +590,24 @@ pub const Sched = struct {
             if (!glue.qKvNormOk(&n)) return s.refuse(.q_kv_norm);
             try s.goGrid(.q_kv_norm, k, glue.qKvNormGrid(R), .{n});
         }
-        if (source) { // the compressed row and its index key, before the event: B's rows may pick them
+        const early = s.broken == .early and source;
+        if (two and k == 0 and early) {
+            try s.stored[l].record(g.*);
+            // held until the test has seen B's layer end (R1's flag is rank 1's own: unused on the card)
+            var late = glue.pollSum(s.place(d, k), l, a.xd);
+            late.flag = @intCast(slab.flagAt(.r1, k, l));
+            late.bytes = 16;
+            try s.poll(k, late);
+        }
+        // the raw rows, the compressed row and its index key, before the event: B's rows may pick the last two, and a pair
+        // cut by the groups' boundary is compressed in B from A's raw row
+        if (source) {
             try s.store(k, R, l, a.ckv, if (ratio == 2) a.cgate else 0, 512, w.cn, a.lat, 0);
             try s.rotate(k, R, a.lat, .bf16, &w.iwk, a.xik);
             try s.linears(k, R, &.{.{ .w = &w.iwk, .xh = a.xik, .ldx = 512, .y = a.ikp, .ldy = 128, .dt = .bf16 }});
             try s.store(k, R, l, a.ikp, 0, 128, w.ikn, a.ik, 2);
         }
-        if (two and k == 0) try s.stored[l].record(g.*);
+        if (two and k == 0 and !early) try s.stored[l].record(g.*);
         {
             const v = [_]Item{
                 .{ .w = &w.wqb, .xh = a.xq, .ldx = 1280, .y = a.q, .ldy = heads * 512, .dt = .bf16, .cos = cos, .sin = sin },

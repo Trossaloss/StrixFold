@@ -6,6 +6,7 @@
 //!   replay  --case DIR     a captured round (tools/dsv41-cuda/chain/round_case.py); its results to DIR/*.out
 //!   time    --case DIR     the host's time to queue a round, the round's own time
 //!   memory                 opens with the start's checks, prints the card memory in use, closes
+//!   weights N              reads the weights and tables back from the card N times, against their files
 //!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index: each must end in check()'s error, then close()
 //! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K (default: the file's own).
 //! The cubins: DIR/<mix|dense|attn|index|route|link>.<arch>.cubin.
@@ -99,6 +100,8 @@ const Round = struct {
     bucket: ?usize = null,
     /// The host thread's longest random delay before an answer, us.
     jitter: u32 = 0,
+    /// Every answer to group A this much later, us: B's launches of a layer are ready before A's.
+    hold_a: u32 = 0,
 };
 
 /// What a round leaves for the host, a row after the other.
@@ -294,6 +297,7 @@ const Host = struct {
         h.seed += 1;
         var rng: std.Random.DefaultPrng = .init(h.seed);
         var next: [slab.max_groups]usize = @splat(0);
+        var due: ?Io.Timestamp = null;
         var engram: usize = if (d.engram != 0) 0 else slab.engram_layers;
         while (next[0] < slab.layers or (d.groups > 1 and next[1] < slab.layers)) {
             if (m.failed()) return;
@@ -303,6 +307,8 @@ const Host = struct {
                 m.raise(slab.flagAt(.engram, 0, engram), d.epoch);
                 engram += 1;
             }
+            // (sched's broken order: A's stores wait until B is through the layer)
+            if (h.c.s.broken == .early) for (slab.pool_layers) |l| if (m.isUp(slab.flagAt(.pub_x, 1, l), d.epoch)) m.raise(slab.flagAt(.r1, 0, l), d.epoch);
             for (0..d.groups) |g| {
                 const l = next[g];
                 if (l == slab.layers or !m.isUp(slab.flagAt(.pub_x, g, l), d.epoch)) continue;
@@ -318,6 +324,12 @@ const Host = struct {
                     @memcpy(m.span(.{ .off = slab.sum_off + g * slab.part_step + i * slab.part_row, .len = slab.part_row }), h.case.sumRow(l, caseRow(r, row)));
                 }
                 if (r.jitter > 0) h.pause(rng.random().uintLessThan(u32, r.jitter));
+                if (g == 0 and r.hold_a > 0 and next[1] < slab.layers) {
+                    // B's answer first when it is due
+                    if (due == null) due = h.now();
+                    if (h.since(due.?) < @as(f64, @floatFromInt(r.hold_a))) continue;
+                    due = null;
+                }
                 m.raise(slab.flagAt(.ret, g, l), d.epoch);
                 next[g] += 1;
             }
@@ -636,6 +648,17 @@ fn check(h: *Host, o: *const Opts) !bool {
         streams += 1;
     };
     say("1 to 4 streams at slots {any}, bases {any}, positions down to 300: {d} rounds, {d} failures so far\n", .{ slot, base, streams, bad });
+    // the deepest bucket for shallower rows, their extent's end or the pool's far inside it: only visible keys are read
+    if (h.c.context > 262144) {
+        for (shift, slot, base, 0..) |x, y, z, s| {
+            try h.run(&.{ .parts = &.{.{ .shift = x, .n = 7, .slot = y, .base = z }}, .bucket = h.c.context }, &two);
+            for (0..7) |i| if (two.differs(i, &alone[s], i)) |what| {
+                bad += 1;
+                say("bucket {d}, stream {d} row {d}: {s} not its own bucket's\n", .{ h.c.context, s, i, what });
+            };
+        }
+        say("4 streams in a bucket of {d}: {d} failures so far\n", .{ h.c.context, bad });
+    }
     // the same rows in two rounds, one after the other: the second reads what the first stored
     {
         try h.run(&.{ .parts = &.{.{ .n = 5, .slot = 1, .base = 262144 }} }, null);
@@ -646,6 +669,7 @@ fn check(h: *Host, o: *const Opts) !bool {
         };
         say("a round after a round: {d} failures so far\n", .{bad});
     }
+    bad += try pairs(h, &one, &two);
     // the copies: what went to the card comes back
     {
         const back = h.mem.span(.{ .off = slab.state_off, .len = slab.image_bytes });
@@ -673,6 +697,133 @@ fn check(h: *Host, o: *const Opts) !bool {
         say("copies: an image and {d} pieces there and back, {d} failures so far\n", .{ pieces, bad });
     }
     say("RESULT: {s}\n", .{if (bad == 0) "PASS" else "FAIL"});
+    return bad == 0;
+}
+
+/// The state's bytes a round at `pos` leaves, of slot 0 and base 0: the image, then the pool rows of the piece it is in.
+fn stateOf(h: *Host, pos: usize, out: []u8) ![]u8 {
+    const img = h.mem.span(.{ .off = slab.state_off, .len = slab.image_bytes });
+    try h.card.image(.from_card, 0, 0);
+    @memcpy(out[0..img.len], img);
+    var list: [slab.pool_spans]slab.PoolSpan = undefined;
+    const from = (pos - 4096) / 2 * 2;
+    const to = pos + most; // (not the extent's last row: open pairs of both groups write it and nothing reads it)
+    const n = try slab.poolSpans(0, from, to, &list);
+    try h.card.pool(.from_card, 0, from, to, 1);
+    @memcpy(out[img.len..][0..n], h.mem.span(.{ .off = slab.state_off + slab.state_step, .len = n }));
+    return out[0 .. img.len + n];
+}
+
+/// A pair of positions with its even row in group A and its odd row in B: B compresses it from A's raw rows (layers 2, 8, 14).
+/// Every split of 2 to 9 rows from an odd and an even position, A's answers held back so that B is always the first to be
+/// ready, against the same rows in one group (or the first split where they are more than 8); then the two broken orders.
+fn pairs(h: *Host, one: *Result, two: *Result) !usize {
+    const say = std.debug.print;
+    var bad: usize = 0;
+    var cut: usize = 0;
+    var rounds: usize = 0;
+    const len = slab.image_bytes + slab.state_step;
+    const want = try h.a.alloc(u8, len);
+    const got = try h.a.alloc(u8, len);
+    for ([_]usize{ 0, 1 }) |shift| for (2..10) |n| {
+        const pos = h.case.pos0 - shift;
+        var state: []u8 = undefined;
+        var first = true;
+        var a = @min(n, 8) + 1;
+        while (a > 1) {
+            a -= 1;
+            if (n - a > 8) continue;
+            try h.run(&.{ .parts = &.{.{ .shift = shift, .n = n }}, .a = a, .hold_a = 200 }, if (first) one else two);
+            rounds += 1;
+            cut += @intFromBool(a < n and (pos + a) % 2 == 1);
+            if (first) {
+                state = try stateOf(h, pos, want);
+                first = false;
+                continue;
+            }
+            for (0..n) |i| if (two.differs(i, one, i)) |what| {
+                bad += 1;
+                say("  {d}+{d} rows from {d}, row {d}: {s} not the unsplit round's\n", .{ a, n - a, pos, i, what });
+            };
+            if (!std.mem.eql(u8, state, try stateOf(h, pos, got))) {
+                bad += 1;
+                say("  {d}+{d} rows from {d}: the rings, raw or pool rows are not the unsplit round's\n", .{ a, n - a, pos });
+            }
+        }
+    };
+    say("pairs: {d} rounds of 2 to 9 rows from an odd and an even position, {d} with a pair cut, B always ready first: {d} failures\n", .{ rounds, cut, bad });
+    // broken on purpose; the pair's compressed rows, in B, must come out wrong in every ratio-2 layer
+    for ([_]@TypeOf(h.c.s.broken){ .no_wait, .early }) |v| {
+        const shift = 1; // an even first position: A = 1 row, the pair's first half
+        const pos = h.case.pos0 - shift;
+        var hits: usize = 0;
+        var layers_hit: [3]usize = @splat(0);
+        const tries = 20;
+        for (0..tries) |_| {
+            try h.run(&.{ .parts = &.{.{ .shift = shift, .n = 2 }}, .a = 2 }, one);
+            var good: [3][256]u8 = undefined;
+            for (&good, 0..) |*g, p| try pairRow(h, p, pos, g);
+            h.c.s.broken = v;
+            defer h.c.s.broken = .no;
+            try h.run(&.{ .parts = &.{.{ .shift = shift, .n = 2 }}, .a = 1, .hold_a = 200 }, two);
+            hits += @intFromBool(two.differs(1, one, 1) != null);
+            for (good, 0..) |g, p| {
+                var row: [256]u8 = undefined;
+                try pairRow(h, p, pos, &row);
+                layers_hit[p] += @intFromBool(!std.mem.eql(u8, &g, &row));
+            }
+        }
+        const caught = hits == tries and std.mem.min(usize, &layers_hit) == tries;
+        if (!caught) bad += 1;
+        say("pairs, broken on purpose ({t}): {d} of {d} rounds differ; the cut pair's compressed row wrong in {d}, {d}, {d} of them at layers 2, 8, 14{s}\n", .{ v, hits, tries, layers_hit[0], layers_hit[1], layers_hit[2], if (caught) "" else "  NOT CAUGHT" });
+    }
+    return bad;
+}
+
+/// The codes of the compressed row that closes at pos + 1, of ratio-2 pool p, at base 0.
+fn pairRow(h: *Host, p: usize, pos: usize, out: *[256]u8) !void {
+    try h.c.ctx.makeCurrent();
+    try h.c.d.check(h.c.d.api.cuMemcpyDtoH_v2(out, h.c.s.st.planes[p][0] + pos / 2 * 256, 256), "cuMemcpyDtoH");
+}
+
+/// What lies on the card for good, read back: the weights and the RoPE tables against their files.
+fn readBack(h: *Host, o: *const Opts) !bool {
+    var why: cache.Why = .{};
+    var f = try cache.File.open(h.a, h.io, o.weights, .{}, &why);
+    defer f.close(h.io);
+    try h.c.ctx.makeCurrent();
+    const buf = try h.a.alloc(u8, 64 << 20);
+    defer h.a.free(buf);
+    var bad: usize = 0;
+    for (f.tensors) |*t| {
+        const want = f.bytesOf(t);
+        var at: usize = 0;
+        while (at < want.len) {
+            const n = @min(buf.len, want.len - at);
+            try h.c.weights.download(@as(usize, @intCast(t.offset)) + at, buf[0..n]);
+            if (!std.mem.eql(u8, buf[0..n], want[at..][0..n])) {
+                bad += 1;
+                const k = std.mem.indexOfDiff(u8, buf[0..n], want[at..][0..n]).?;
+                var many: usize = 0;
+                for (buf[0..n], want[at..][0..n]) |x, y| many += @intFromBool(x != y);
+                const first = buf[k];
+                try h.c.weights.download(@as(usize, @intCast(t.offset)) + at, buf[0..n]);
+                std.debug.print("on the card {s} is not the file's: {d} bytes, the first at {d}: 0x{x:0>2}, the file has 0x{x:0>2}; read again 0x{x:0>2}, {s}\n", .{ t.name, many, at + k, first, want[at + k], buf[k], if (std.mem.eql(u8, buf[0..n], want[at..][0..n])) "all right: the first read was wrong, not the card" else "still wrong: on the card" });
+            }
+            at += n;
+        }
+    }
+    const step = h.c.rope.len / 4;
+    const rows = (h.c.context + most + 1) * 128;
+    for ([_][]const u8{ "rope-plain-cos.f32", "rope-plain-sin.f32", "rope-compressed-cos.f32", "rope-compressed-sin.f32" }, 0..) |name, i| {
+        const all = try file(h.a, h.io, o.tables, name);
+        defer h.a.free(all);
+        try h.c.rope.download(i * step, buf[0..rows]);
+        if (!std.mem.eql(u8, buf[0..rows], all[0..rows])) {
+            bad += 1;
+            std.debug.print("on the card {s} is not the file's\n", .{name});
+        }
+    }
     return bad == 0;
 }
 
@@ -706,6 +857,7 @@ fn replay(h: *Host, o: *const Opts) !bool {
             if (v.head == .argmax) first.tok[i] = r.tok[i];
         }
     }
+    if (!try readBack(h, o)) good = false;
     try write(h, o.case, "logits.out", std.mem.sliceAsBytes(first.logits[0 .. n * slab.vocab]));
     try write(h, o.case, "taps.out", first.taps[0 .. n * slab.taps_row]);
     try write(h, o.case, "tok.out", std.mem.sliceAsBytes(first.tok[0..n]));
@@ -755,11 +907,24 @@ fn fault(h: *Host, kind: []const u8) !bool {
         other_case.pos0 += h.c.context;
         h.case = &other_case;
     }
-    if (eql(u8, kind, "index")) { // NaN in, NaN in the index's query
+    // the index kernel's err word of group B, set by hand: that the kernel sets it is its own test's business
+    if (eql(u8, kind, "index")) {
+        try h.c.ctx.makeCurrent();
+        try h.c.status.upload(@offsetOf(sched.Status, "err") + 4, std.mem.asBytes(&@as(u32, 1)));
+    }
+    if (eql(u8, kind, "nan")) { // no fault of the card's: what a round makes of NaN embeddings, said and not judged
         const nan = try h.a.alloc(u8, other_case.emb.len);
-        @memset(nan, 0x7f);
+        @memset(nan, 0xff);
         other_case.emb = nan;
         h.case = &other_case;
+        var r: Result = try .init(h.a);
+        try h.runOnly(&.{ .parts = &.{.{ .n = 5 }}, .a = 3 }, &r);
+        for (0..5) |i| {
+            var many: usize = 0;
+            for (r.logitRow(i)) |v| many += @intFromBool(std.math.isNan(v));
+            std.debug.print("NaN embeddings, row {d}: no error, {d} of {d} logits are NaN, token {d}\n", .{ i, many, slab.vocab, r.tok[i] });
+        }
+        return true;
     }
     const got = h.runOnly(&.{ .parts = parts }, null);
     if (other) |x| x.join();
@@ -799,7 +964,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     const eql = std.mem.eql;
-    const with_case = !eql(u8, o.mode, "memory");
+    const with_case = !eql(u8, o.mode, "memory") and !eql(u8, o.mode, "weights");
     if (o.mode.len == 0 or o.weights.len == 0 or (with_case and o.case.len == 0)) {
         std.debug.print("usage: tf-dsv41-card-round check|replay|time|memory|fault KIND --weights FILE --tables DIR --cubins DIR --case DIR [--rounds SO --chain DIR] ..\n", .{});
         return 2;
@@ -812,6 +977,9 @@ pub fn main(init: std.process.Init) !u8 {
     var good = true;
     if (eql(u8, o.mode, "check")) good = try check(&h, &o);
     if (eql(u8, o.mode, "replay")) good = try replay(&h, &o);
+    if (eql(u8, o.mode, "weights")) for (0..try std.fmt.parseInt(usize, o.kind, 10)) |_| {
+        good = try readBack(&h, &o) and good;
+    };
     if (eql(u8, o.mode, "time")) try time(&h);
     if (eql(u8, o.mode, "fault")) good = try fault(&h, o.kind);
     if (eql(u8, o.mode, "memory")) {

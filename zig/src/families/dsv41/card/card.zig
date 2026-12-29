@@ -481,7 +481,7 @@ fn us(ns: u64) f64 {
 
 /// The start's round: its two rows' tokens, and the top logits as this repository's kernels gave them on a 4090.
 const Known = struct { keys: [2][]const u8, token: [2]u32, logit: [2]f32 };
-const known: ?Known = null;
+const known: Known = .{ .keys = .{ "a0c4889699c27acf04e3", "e5859709e2dae747d477" }, .token = .{ 83762, 101638 }, .logit = .{ 12.962365, 13.715972 } };
 /// How far a top logit may lie from the stored one.
 const logit_slack = 0.01;
 
@@ -540,12 +540,13 @@ fn replay(c: *Impl, keys: *const [2]cache.Key) !void {
         const top = std.mem.findMax(f32, row);
         if (!std.math.isFinite(row[top])) return error.CardRoundNotFinite;
         std.log.info("dsv41: card: the start's round, row {d}: token {d}, logit {d:.6}", .{ i, top, row[top] });
-        if (known) |k| if (std.mem.eql(u8, k.keys[0], &keys[0]) and std.mem.eql(u8, k.keys[1], &keys[1])) {
+        const k = &known;
+        if (c.s.engram and std.mem.eql(u8, k.keys[0], &keys[0]) and std.mem.eql(u8, k.keys[1], &keys[1])) {
             if (top != k.token[i] or @abs(row[top] - k.logit[i]) > logit_slack) {
                 std.log.err("dsv41: card: the stored round has token {d}, logit {d:.6}", .{ k.token[i], k.logit[i] });
                 return error.CardRoundDiffers;
             }
-        };
+        }
     }
 }
 
