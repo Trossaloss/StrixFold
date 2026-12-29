@@ -245,7 +245,7 @@ def t_attn(k, arch):
         tri = C.Triton(arch)
     except FileNotFoundError:
         tri = None
-    for picks in (0, 512, 500, 40):
+    for picks in (0, 512, 500, 40, 1):
         d = Attn(picks)
         tag = f"attn picks={picks}"
         full, xfull = d.run(k, N, rot=True)
@@ -474,6 +474,128 @@ def t_kv_store(k, arch):
             g = run(np.array([r]))
             rec(f"kv_store {name}: a pair split over two rounds, the same bytes", all(np.array_equal(g[i][0], full[i][r]) for i in range(3)))
         rec(f"kv_store {name}: 20 repeats", all(all(np.array_equal(a, b) for a, b in zip(run(np.arange(4))[:3], run(np.arange(4))[:3])) for _ in range(10)))
+
+
+CHUNK, ROUND = 2048, 16  # model.chunk_rows, round.default_rows
+
+
+def glue(pos, slot, base, end):
+    """round.zig setGlue's ratio-2 rows: (target, gpos, rslot, gi), every row's own stream, extent [base, end)."""
+    group, cb = pos // 2, base // 2
+    scratch = end // 2 - 1 - cb
+    gi = slot[:, None] * 64 + (group[:, None] * 2 + np.array([0, 1])) % 64
+    return cb + np.where(pos % 2 == 1, group, scratch), group * 2, slot * 64 + pos % 64, gi
+
+
+def t_launcher_targets(k, arch):
+    """The launcher's own targets, where every even position writes its extent's last row, up to the last positions a stream
+    can reach: the rows a stream can see are those of one position a launch, and no such position sees the last row."""
+    C.build("ownpair-", [("if (rslot[i] == at) from = i;", "if (rslot[i] == at) from = r;")], (arch,))
+    bad = C.Card(C.WORK / f"ownpair-{arch}.cubin")
+    codes, scales = Buf(POOL * 256), Buf(POOL * 32)
+    for what, counts, odd in (("one stream, even start", (16,), 0), ("one stream, odd start", (16,), 1), ("three streams", (5, 6, 5), 1), ("one stream, 3 rows", (3,), 1)):
+        # extents end to end at the pool's end, each exactly full: no slack from the rounding to whole chunks
+        ns, pos, slot, base, end = len(counts), [], [], [], []
+        for i, n in enumerate(counts):
+            b = POOL - CHUNK * (ns - i)
+            tokens = CHUNK - ROUND - 2                       # prompt + max_new of the largest request of this extent
+            assert (tokens + ROUND + 2 + CHUNK - 1) // CHUNK == 1
+            last = tokens + ROUND - 1 - (0 if (n + odd) % 2 else 1)  # the furthest a round's drafts go past the last token
+            pos += range(last - n + 1, last + 1)
+            slot, base, end = slot + [i] * n, base + [b] * n, end + [b + CHUNK] * n
+        pos, slot, base, end = (np.array(v) for v in (pos, slot, base, end))
+        target, gpos, rslot, gi = glue(pos, slot, base, end)
+        done, n = pos % 2 == 1, len(pos)
+        seen = lambda r: (pos[r] + 1) // 2 - 1 + base[r] // 2  # the last pool row position pos[r] sees (vis2)
+        rec(f"launcher targets, {what}: the extents' last rows are past every row seen", all(target[r] > seen(j) for r in np.nonzero(~done)[0] for j in range(n) if slot[j] == slot[r])
+            and len(set(target[done])) == done.sum())
+        kv, gate = rng.standard_normal((2, n, 512)).astype(np.float32) * np.float32(3)
+        ik = rand((n, 128), 3.0)
+        rk0, rs0 = rng.standard_normal((2, 64 * ns, 512)).astype(np.float32) * np.float32(3)
+        low = (POOL - CHUNK * ns) // 2  # the first pool row of the extents; read back: all of them and 8 rows after
+        for d in (512, 128):  # the compressed pool, then the index keys (their chain's inputs are ready rows)
+            blk = 16 if d == 512 else 32
+            w = Buf.of(rand((d,), 0.4))
+            cos, sin = tables(gpos, 160000.0)
+
+            def run(launches, kk=k):
+                codes.fill(0xEE)
+                scales.fill(0xEE)
+                rk, rs = Buf.of(rk0), Buf.of(rs0)
+                for o in launches:
+                    kw = dict(kv=Buf.of(kv[o]), gate=Buf.of(gate[o]), raw_kv=rk, raw_score=rs, rslot=Buf.of(rslot[o]), gi=Buf.of(gi[o]), flags=2) if d == 512 else dict(kv=Buf.of(ik[o]))
+                    kk.run("kv_store", SHAPE["kv_store_grid"](len(o), d), w=w, cos=cos, sin=sin, gpos=Buf.of(gpos[o]), codes=codes, scales=scales,
+                           target=Buf.of(target[o]), rows=len(o), d=d, eps=EPS, **kw)
+                    C.sync()
+                c = np.concatenate([codes.np((POOL // 2 - low + 8, d // 2), np.uint8, low * (d // 2)), scales.np((POOL // 2 - low + 8, d // blk), np.uint8, low * (d // blk))], 1)
+                return c
+
+            one = run([np.array([r]) for r in range(n)])
+            hide = np.zeros(len(one), bool)
+            hide[target[~done] - low] = True
+            written = np.zeros(len(one), bool)
+            written[target[done] - low] = True
+            ok = (one[written] != 0xEE).any(1).all() and (one[~written & ~hide] == 0xEE).all()
+            alls = True
+            for _ in range(20):
+                alls &= np.array_equal(run([np.arange(n)])[~hide], one[~hide])
+            split = np.array_equal(run([np.arange(n // 2), np.arange(n // 2, n)])[~hide], one[~hide])
+            rec(f"launcher targets, {what}, d={d}: rows seen as with one position a launch, 20 times, and in two launches", bool(ok and alls and split), rows=int(done.sum()))
+            if d == 512 and n == 16:
+                rec(f"launcher targets, {what} control must fail: a partner of the same launch ignored", not np.array_equal(run([np.arange(n)], bad)[~hide], one[~hide]))
+    # an extent without the spare rows (not one fillStart makes): the scratch row is a row that is seen
+    t, *_ = glue(np.arange(4, 8), np.zeros(4, int), np.zeros(4, int), np.full(4, 8))
+    rec("launcher targets, control: extent [0, 8) with positions 4 .. 7 has its scratch row seen", list(t) == [3, 2, 3, 3])
+
+
+def t_ring_span(k, arch):
+    """16 consecutive positions of one stream: q_kv_norm stores all their window rows, then the attention reads. Each row's
+    output must be that of one position a round; 144 slots do, 128 must not and are refused by attn.h's check."""
+    n, heads = 16, 64
+    w, y = rand((512,), 0.4), rand((n, 512), 3.0)
+    x, xw, suh, q, sink = rand((n, 1280)), rand((1280,), 0.3), np.ones(1280, np.float16), rand((n, heads, HD), 0.35), rng.standard_normal(heads).astype(np.float32)
+    for last in (1000 * 144 + 5, POOL - 1):  # the slots wrap inside the launch, and the pool's end
+        pos = np.arange(last - n + 1, last + 1)
+        cos, sin = tables(pos, 10000.0)
+        for size in (144, 143, 142, 128):
+            ring0 = rand((size, HD))
+
+            def rounds(launches):
+                ring, outs = Buf.of(ring0), []
+                for o in launches:
+                    m = len(o)
+                    pb, z, xb = Buf.of(pos[o]), Buf.of(np.zeros(m, np.int64)), Buf.of(x[o])
+                    kw = dict(x=xb, w=Buf.of(xw), s0=Buf.of(suh), h0=Buf(m * 2560), y=Buf.of(y[o]), wk=Buf.of(w), cos=cos, sin=sin, pos=pb, ring=ring,
+                              slots=Buf.of(pos[o] % size), xs=1280, rows=m, eps=EPS)
+                    k.run("q_kv_norm", SHAPE["q_kv_norm_grid"](m), **kw)
+                    out = Buf(m * heads * 1024)
+                    kw2 = dict(q=Buf.of(q[o]), ring=ring, pos=pb, rbase=z, sink=Buf.of(sink), scores=Buf(SHAPE["attn_scratch"](m, heads)), out=out, rows=m, heads=heads,
+                               ring_size=size, n_idx=0, gh=8, scale=SCALE)
+                    for f, g in (("attn_score", SHAPE["attn_score_grid"](m, heads, 0)), ("attn_value", SHAPE["attn_value_grid"](m, heads))):
+                        k.run(f, g, **kw2)
+                    outs.append(out.np((m, heads, HD), np.uint16))
+                return np.concatenate(outs)
+
+            a = C.ARGS["attn"](rows=n, heads=heads, ring_size=size)
+            allowed = SHAPE["attn_args_ok"](C.ct.byref(a), n)
+            same = np.array_equal(rounds([np.arange(n)]), rounds([np.array([r]) for r in range(n)]))
+            rec(f"ring of {size} slots, 16 positions of one stream to {last}: the launch is {'right' if same else 'wrong'}, the check {'allows' if allowed else 'refuses'} it",
+                bool(same) == bool(allowed) == (size >= 143))
+    ok = lambda **kw: SHAPE["attn_args_ok"](C.ct.byref(C.ARGS["attn"](**(dict(rows=1, heads=64, ring_size=144, n_idx=512) | kw))), 1)
+    rec("attn_args_ok refuses heads 48, n_idx 513, ring 127, odd scratch", ok() and not (ok(heads=48) or ok(n_idx=513) or ok(ring_size=127) or ok(scores=8)))
+    ok = lambda **kw: SHAPE["q_kv_norm_args_ok"](C.ct.byref(C.ARGS["q_kv_norm"](**(dict(rows=2, xs=1280, x=4096) | kw))))
+    rec("q_kv_norm_args_ok refuses xs 1281, 1282, 1276 and x off 8 bytes, allows 1280 and 1284", ok() and ok(xs=1284) and not (ok(xs=1281) or ok(xs=1282) or ok(xs=1276) or ok(x=4098)))
+    # a stride other than the row's length
+    st = np.zeros((4, 1284), np.uint16)
+    st[:, :1280] = x[:4]
+    r = []
+    for xb, xs in ((x[:4], 1280), (st, 1284)):
+        out = Buf(4 * 2560)
+        kw = dict(x=Buf.of(xb), w=Buf.of(xw), out=out, s0=Buf.of(suh), h0=Buf(4 * 2560), y=Buf.of(y[:4]), wk=Buf.of(w), cos=cos, sin=sin, pos=Buf.of(pos[:4]),
+                  slots=Buf.of(np.full(4, -1, np.int64)), xs=xs, rows=4, eps=EPS)
+        k.run("q_kv_norm", SHAPE["q_kv_norm_grid"](4), **kw)
+        r.append(out.np((4, 1280), np.uint16))
+    rec("q_kv_norm xs = 1284 gives the rows of xs = 1280", np.array_equal(*r))
 
 
 _torch = None

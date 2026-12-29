@@ -197,7 +197,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
         row[b] = t < a.n_idx ? (int32_t)gp<const int64_t>(a.idx)[(int64_t)r * a.n_idx + t] : -1;
     }
 #pragma unroll
-    for (int i = 0; i < MAXB / 4; ++i) pv[i] = i * 4 < blocks ? gp<const uint4>(a.scores)[(h0 + h) * 80 + 16 * i + hl] : make_uint4(0, 0, 0, 0);
+    for (int i = 0; i < MAXB / 4; ++i) pv[i] = i * 4 + (hl >> 2) < blocks ? gp<const uint4>(a.scores)[(h0 + h) * 80 + 16 * i + hl] : make_uint4(0, 0, 0, 0);
     const float2* ml = scratch_ml(a, h0 + h);
     const float2 none = make_float2(-1e30f, 0.f), ml0 = hl < blocks ? ml[hl] : none, ml1 = hl + 16 < blocks ? ml[hl + 16] : none;
     const float sink = gp<const float>(a.sink)[blockIdx.y * 16 + h];
