@@ -40,8 +40,10 @@
 //! raises a flag must therefore be done READING the buffers of its layer too (take copies x, pick and wts out).
 //!
 //! FAULTS. Every wait ends after head.wait_ns: the waiter then calls fail() on its own line and returns without
-//! touching data. Every wait also looks at all four lines (the card, across PCIe, every 64th turn or so) and returns
-//! when one is set. A fault is final: the pair ends. Nothing clears it but init().
+//! touching data. Every wait also looks at all four lines (the card, across PCIe, every 64th turn or so); when one is
+//! set it puts `stopped` and the flag it had not got on its own line, if that is free, and returns. So the lines say
+//! where each writer stood, and the cause is a line that is not `stopped`. A fault is final: the pair ends. Nothing
+//! clears it but init().
 const std = @import("std");
 
 pub const magic: u32 = 0x42534344;
@@ -147,6 +149,8 @@ pub const Why = enum(u8) {
     data = 5,
     /// this side is closing
     closed = 6,
+    /// another writer's fault ended this wait; `at` is the flag it had not got. Never the first fault of a pair
+    stopped = 7,
     _,
 };
 pub const At = enum(u8) { none = 0, pub_x = 1, ret = 2, r1 = 3, taps = 4, head = 5, engram = 6, state = 7, _ };

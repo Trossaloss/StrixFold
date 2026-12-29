@@ -309,8 +309,8 @@ static bool host_wait(int by, uint32_t kind, uint32_t off, int g, int i, int l, 
     for (uint32_t turn = 1;; turn++) {
         if (tf_ds_card_reached(load(tf_ds_card_flag_at(off, g, i)), e)) return true;
         if (turn % 64 == 0) {
-            if (failed()) return false;
-            if (now() > end) { fail(by, tf_ds_card_fault(TF_DS_CARD_WHY_TIMEOUT, kind, g, l), e); return false; }
+            const uint32_t why = failed() ? TF_DS_CARD_WHY_STOPPED : now() > end ? TF_DS_CARD_WHY_TIMEOUT : 0;
+            if (why) { fail(by, tf_ds_card_fault(why, kind, g, l), e); return false; }
         }
         _mm_pause();
     }

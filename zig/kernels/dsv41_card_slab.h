@@ -74,6 +74,7 @@
 #define TF_DS_CARD_WHY_MISMATCH 4
 #define TF_DS_CARD_WHY_DATA 5
 #define TF_DS_CARD_WHY_CLOSED 6
+#define TF_DS_CARD_WHY_STOPPED 7 /* a wait ended by another writer's fault: `at` is the flag it had not got */
 /* at what: the flag waited for */
 #define TF_DS_CARD_AT_NONE 0
 #define TF_DS_CARD_AT_PUB 1
