@@ -1,0 +1,394 @@
+//! link_core.zig over loopback, a CPU thread playing each rank's GPUs (link_play.zig). A relay between the ranks cuts,
+//! delays, splits, stalls or alters the bytes. Run by zig build test-dsv41-card.
+const std = @import("std");
+const slab = @import("slab.zig");
+const net = @import("../link.zig");
+const core = @import("link_core.zig");
+const play = @import("link_play.zig");
+const Core = core.Core;
+const c = std.c;
+const t = std.testing;
+const ms = std.time.ns_per_ms;
+const home: [4]u8 = .{ 127, 0, 0, 1 };
+
+var next_port: u16 = 0;
+fn ports() u16 {
+    if (next_port == 0) next_port = 22000 + @as(u16, @intCast(core.monotonicNs() / 1000 % 9000));
+    next_port += 4;
+    return next_port;
+}
+
+/// One rank: its slab, its link, what it runs on them, and how that ended.
+const Rank = struct {
+    rank: u32,
+    port: u16,
+    wait_ns: u64 = 2000 * ms,
+    progress_ns: u64 = 1000 * ms,
+    identity: []const u8 = "build=1 plan=a",
+    /// what to run; soak's arguments
+    job: *const fn (*Rank, *Core, slab.Slab) anyerror!void = soak,
+    epoch: u32 = 1,
+    rounds: usize = 3,
+    seed: u64 = 1,
+    result: anyerror!void = error.NeverRan,
+    opened: bool = false,
+    /// after the job
+    fault: ?slab.Fault = null,
+    took_ns: u64 = 0,
+    close_ns: u64 = 0,
+
+    fn run(r: *Rank) void {
+        r.result = r.go();
+    }
+
+    fn go(r: *Rank) !void {
+        var mem = try slab.Slab.map();
+        defer mem.unmap();
+        mem.init(r.rank, r.wait_ns);
+        const l = try Core.open(std.heap.page_allocator, t.io, mem, .{ .rank = r.rank, .ip = home, .port = r.port, .open_s = 5, .progress_ns = r.progress_ns, .identity = r.identity });
+        r.opened = true;
+        defer {
+            const t0 = core.monotonicNs();
+            l.close();
+            r.close_ns = core.monotonicNs() - t0;
+        }
+        const t0 = core.monotonicNs();
+        defer {
+            r.took_ns = core.monotonicNs() - t0;
+            r.fault = mem.fault(.link);
+        }
+        return r.job(r, l, mem);
+    }
+
+    fn soak(r: *Rank, l: *Core, mem: slab.Slab) !void {
+        return play.soak(r.rank, .{ .mem = mem, .link = l }, r.epoch, r.rounds, r.seed);
+    }
+};
+
+fn pair(a: *Rank, b: *Rank) !void {
+    const th = try std.Thread.spawn(.{}, Rank.run, .{b});
+    a.run();
+    th.join();
+}
+
+/// Both sockets of rank 1 go through it to rank 0's.
+const Relay = struct {
+    port: u16, // rank 1's; rank 0 listens on `to`
+    to: u16,
+    /// at byte `at` of direction `way` (0: rank 0 to 1) of the sockets that carry it, hellos included
+    act: enum { none, cut, stall, flip } = .none,
+    way: u1 = 0,
+    at: u64 = 0,
+    /// pieces of at most this many bytes, and a pause now and then
+    piece: usize = 65536,
+    pauses: bool = false,
+    acted: bool = false,
+    err: ?anyerror = null,
+
+    fn run(r: *Relay) void {
+        r.go() catch |e| {
+            r.err = e;
+        };
+    }
+
+    fn go(r: *Relay) !void {
+        var s: [4]net.Link = undefined; // to rank 0: 0, 1; from rank 1: 2, 3
+        for (0..2) |i| {
+            s[i] = try net.Link.connect(t.io, home, r.to + @as(u16, @intCast(i)), 5);
+            s[2 + i] = try net.Link.listen(home, r.port + @as(u16, @intCast(i)), 5);
+        }
+        defer for (&s) |*x| x.close();
+        var prng = std.Random.DefaultPrng.init(r.at +% r.piece);
+        const random = prng.random();
+        var buf: [65536]u8 = undefined;
+        var moved: [2]u64 = .{ 0, 0 }; // on the way's own socket
+        var ended: [4]bool = @splat(false);
+        const t0 = core.monotonicNs();
+        while (core.monotonicNs() - t0 < 60 * std.time.ns_per_s) {
+            var p: [4]c.pollfd = undefined;
+            for (&p, s) |*x, l| x.* = .{ .fd = l.fd, .events = c.POLL.IN, .revents = 0 };
+            for (&p, ended) |*x, e| if (e) {
+                x.fd = -1;
+            };
+            if (c.poll(&p, 4, 1000) <= 0) continue;
+            for (p, 0..) |x, i| {
+                if (x.revents == 0) continue;
+                const n = c.recv(s[i].fd, &buf, 1 + random.uintLessThan(usize, r.piece), c.MSG.DONTWAIT);
+                if (n < 0 and c.errno(n) == .AGAIN) continue;
+                if (n <= 0) { // a rank is gone when both of its sockets have ended (the last bytes may be on the other)
+                    ended[i] = true;
+                    if (ended[i ^ 1]) return;
+                    continue;
+                }
+                const len: usize = @intCast(n);
+                const way: u1 = if (i < 2) 0 else 1;
+                var out = len;
+                if (i % 2 == way) {
+                    if (r.act != .none and way == r.way and !r.acted and moved[way] + len > r.at) {
+                        r.acted = true;
+                        const k: usize = @intCast(r.at - moved[way]);
+                        switch (r.act) {
+                            .flip => buf[k] ^= 0x40,
+                            else => out = k,
+                        }
+                    }
+                    moved[way] += len;
+                }
+                var done: usize = 0;
+                while (done < out) {
+                    const w = c.send(s[(i + 2) % 4].fd, buf[done..].ptr, out - done, c.MSG.NOSIGNAL);
+                    if (w <= 0) return;
+                    done += @intCast(w);
+                }
+                if (r.acted and r.act == .cut) return;
+                if (r.acted and r.act == .stall) { // silent, and open, until a rank gives up
+                    var gone = false;
+                    while (!gone and core.monotonicNs() - t0 < 60 * std.time.ns_per_s) {
+                        for (s) |l| gone = gone or l.peerGone();
+                        // (a rank that shut down with bytes still queued shows as an error event only)
+                        for (&p) |*q| q.* = .{ .fd = q.fd, .events = rdhup, .revents = 0 };
+                        if (c.poll(&p, 4, 5) > 0) gone = true;
+                    }
+                    return;
+                }
+                if (r.pauses and random.uintLessThan(u32, 16) == 0) core.sleepNs(random.uintLessThan(u64, 300 * std.time.ns_per_us));
+            }
+        }
+        return error.RelayTooLong;
+    }
+};
+const rdhup: i16 = 0x2000; // POLLRDHUP
+
+fn through(relay: *Relay, a: *Rank, b: *Rank) !void {
+    relay.to = a.port;
+    relay.port = b.port;
+    const th = try std.Thread.spawn(.{}, Relay.run, .{relay});
+    try pair(a, b);
+    th.join();
+}
+
+test "2,000 rounds of random shapes over the epoch's wrap, and states between them, byte for byte" {
+    const port = ports();
+    var a: Rank = .{ .rank = 0, .port = port, .epoch = 0xffffffff - 900, .rounds = 2000, .seed = 11 };
+    var b = a;
+    b.rank = 1;
+    try pair(&a, &b);
+    try a.result;
+    try b.result;
+}
+
+test "over the rewrite of all flags at a multiple of 2^30" {
+    const port = ports();
+    var a: Rank = .{ .rank = 0, .port = port, .epoch = (1 << 30) - 20, .rounds = 40, .seed = 12 };
+    var b = a;
+    b.rank = 1;
+    try pair(&a, &b);
+    try a.result;
+    try b.result;
+}
+
+test "messages in pieces, with pauses" {
+    for ([_]usize{ 40, 1500, 65536 }, [_]usize{ 1, 10, 60 }) |piece, rounds| {
+        var a: Rank = .{ .rank = 0, .port = ports(), .rounds = rounds, .seed = piece };
+        var b: Rank = .{ .rank = 1, .port = ports(), .rounds = rounds, .seed = piece };
+        var relay: Relay = .{ .port = 0, .to = 0, .piece = piece, .pauses = piece > 40 };
+        if (piece == 40) { // (headers in several pieces; one round without states)
+            a.job = small;
+            b.job = small;
+        }
+        try through(&relay, &a, &b);
+        try a.result;
+        try b.result;
+    }
+}
+
+fn small(r: *Rank, l: *Core, mem: slab.Slab) !void {
+    return play.round(r.rank, &.{.{ .mem = mem, .link = l }}, &.{play.desc(1, 3, true)}, .{});
+}
+
+fn few(r: *Rank, l: *Core, mem: slab.Slab) !void {
+    for (1..4) |e| try play.round(r.rank, &.{.{ .mem = mem, .link = l }}, &.{play.desc(@intCast(e), 4, true)}, .{});
+}
+
+/// Bytes a socket carries in one of few()'s rounds, by way, after the hello.
+fn wayBytes(way: u1) u64 {
+    const d = play.desc(1, 4, true);
+    var n: u64 = 0;
+    var i: usize = 0;
+    while (if (way == 0) slab.toRank1(&d, i) else slab.toRank0(&d, i)) |m| : (i += 1) n += @sizeOf(slab.Wire) + m.len();
+    return n;
+}
+
+test "a connection that ends anywhere ends both ranks at once" {
+    const level = t.log_level;
+    t.log_level = .err;
+    defer t.log_level = level;
+    var prng = std.Random.DefaultPrng.init(3);
+    for (0..30) |k| {
+        const way: u1 = @intCast(k % 2);
+        const hello: u64 = @sizeOf(core.Hello);
+        // (not the last taps: nobody waits for anything after them)
+        const at = if (k < 4) k * 1000 else hello + prng.random().uintLessThan(u64, 3 * wayBytes(way) - 2 * slab.taps_row * 4);
+        var a: Rank = .{ .rank = 0, .port = ports(), .job = few };
+        var b: Rank = .{ .rank = 1, .port = ports(), .job = few };
+        var relay: Relay = .{ .port = 0, .to = 0, .act = .cut, .way = way, .at = at };
+        try through(&relay, &a, &b);
+        try t.expect(relay.acted and relay.err == null);
+        for ([_]*Rank{ &a, &b }) |r| {
+            try t.expectError(error.PeerLost, r.result);
+            if (!r.opened) continue;
+            try t.expectEqual(slab.Why.peer, r.fault.?.why);
+            try t.expect(r.took_ns < 500 * ms and r.close_ns < 100 * ms);
+        }
+        if (k >= 4) try t.expect(a.opened and b.opened);
+    }
+}
+
+test "a connection that falls silent anywhere ends both ranks within the limits" {
+    var prng = std.Random.DefaultPrng.init(4);
+    for (0..12) |k| {
+        const way: u1 = @intCast(k % 2);
+        const at = @sizeOf(core.Hello) + prng.random().uintLessThan(u64, 2 * wayBytes(way));
+        var a: Rank = .{ .rank = 0, .port = ports(), .job = few, .wait_ns = 200 * ms, .progress_ns = 100 * ms };
+        var b = a;
+        b.rank = 1;
+        b.port = ports();
+        var relay: Relay = .{ .port = 0, .to = 0, .act = .stall, .way = way, .at = at };
+        try through(&relay, &a, &b);
+        try t.expect(relay.acted and relay.err == null);
+        for ([_]*Rank{ &a, &b }) |r| {
+            try t.expect(if (r.result) |_| false else |_| true);
+            try t.expect(r.fault != null and (r.fault.?.why == .timeout or r.fault.?.why == .peer));
+            try t.expect(r.took_ns < 900 * ms and r.close_ns < 100 * ms);
+        }
+        try t.expect(a.fault.?.why == .timeout or b.fault.?.why == .timeout);
+    }
+}
+
+test "a header with any byte wrong is a mismatch that names its message, and its flag stays down" {
+    const d = play.desc(1, 4, true);
+    for (0..@sizeOf(slab.Wire)) |k| {
+        const way: u1 = @intCast(k % 2);
+        const i = 5; // B of layer 2
+        var at: u64 = @sizeOf(core.Hello) + k;
+        for (0..i) |j| at += @sizeOf(slab.Wire) + (if (way == 0) slab.toRank1(&d, j) else slab.toRank0(&d, j)).?.len();
+        const Watch = struct {
+            var up: bool = false;
+            fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
+                defer if (r.seed == 1) {
+                    up = mem.isUp(slab.flagAt(if (r.rank == 1) .pub_x else .r1, 1, 2), 1);
+                };
+                return few(r, l, mem);
+            }
+        };
+        const receiver: u32 = 1 - @as(u32, way);
+        var a: Rank = .{ .rank = 0, .port = ports(), .job = Watch.job, .seed = @intFromBool(receiver == 0) };
+        var b: Rank = .{ .rank = 1, .port = ports(), .job = Watch.job, .seed = @intFromBool(receiver == 1) };
+        var relay: Relay = .{ .port = 0, .to = 0, .act = .flip, .way = way, .at = at };
+        const level = t.log_level;
+        t.log_level = .err;
+        defer t.log_level = level;
+        try through(&relay, &a, &b);
+        const r, const s = if (receiver == 0) .{ &a, &b } else .{ &b, &a };
+        try t.expectError(error.Mismatch, r.result);
+        try t.expectEqual(slab.Fault{ .why = .mismatch, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .layer = 2 }, r.fault.?);
+        try t.expect(!Watch.up);
+        try t.expectError(error.PeerLost, s.result);
+        try t.expect(a.took_ns < 500 * ms and b.took_ns < 500 * ms);
+    }
+}
+
+test "ranks of different builds, settings or limits refuse each other" {
+    const level = t.log_level;
+    t.log_level = .err;
+    defer t.log_level = level;
+    for (0..4) |k| {
+        const port = ports();
+        var a: Rank = .{ .rank = 0, .port = port };
+        var b: Rank = .{ .rank = 1, .port = port };
+        switch (k) {
+            0 => b.identity = "build=2 plan=a",
+            1 => b.identity = "build=1",
+            2 => b.wait_ns += 1000 * ms,
+            else => b.progress_ns += 1000 * ms,
+        }
+        try pair(&a, &b);
+        try t.expectError(error.Mismatch, a.result);
+        try t.expectError(error.Mismatch, b.result);
+    }
+}
+
+/// Rank 0 raises nothing (seed 1), closes in the round (2) or has a fault of the card's (3); rank 1 plays on.
+fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
+    const d = play.desc(1, 4, true);
+    if (r.rank == 1) return play.round(1, &.{.{ .mem = mem, .link = l }}, &.{d}, .{});
+    mem.publish(d);
+    try l.begin(&d);
+    if (r.seed == 2) {
+        core.sleepNs(20 * ms);
+        return; // close() while both threads are in the round
+    }
+    if (r.seed == 3) mem.fail(.host, .{ .why = .driver });
+    return l.finish();
+}
+
+test "a flag that never comes, a close in the round and another writer's fault end both ranks" {
+    for (1..4) |k| {
+        const port = ports();
+        var a: Rank = .{ .rank = 0, .port = port, .job = hold, .seed = k, .wait_ns = 150 * ms, .progress_ns = 100 * ms };
+        var b = a;
+        b.rank = 1;
+        try pair(&a, &b);
+        switch (k) {
+            1 => { // (both ranks wait for a flag here, no GPU does: either may be first)
+                try t.expect(a.took_ns >= 250 * ms and a.took_ns < 500 * ms);
+                try t.expect(a.fault.?.why == .timeout or b.fault.?.why == .timeout);
+                try t.expect(a.fault.?.layer == 0 and b.fault.?.layer == 0);
+                continue;
+            },
+            2 => try a.result,
+            else => {
+                try t.expectError(error.CollectiveFailed, a.result);
+                try t.expectEqual(null, a.fault); // the card's line has the cause; the link adds none
+            },
+        }
+        try t.expect(a.close_ns < 100 * ms and b.close_ns < 100 * ms and b.took_ns < 400 * ms);
+        try t.expectError(error.PeerLost, b.result);
+        try t.expectEqual(slab.Fault{ .why = .peer, .at = .pub_x }, b.fault.?);
+    }
+}
+
+test "nobody comes: open ends by itself" {
+    var mem = try slab.Slab.map();
+    defer mem.unmap();
+    mem.init(0, ms);
+    try t.expectError(error.PeerNeverLinked, Core.open(t.allocator, t.io, mem, .{ .rank = 0, .ip = home, .port = ports(), .open_s = 1, .progress_ns = ms }));
+}
+
+test "between rounds the threads use no core" {
+    const Idle = struct {
+        var used: u64 = 0;
+        fn cpu() u64 {
+            var ts: c.timespec = undefined;
+            _ = c.clock_gettime(c.CLOCK.PROCESS_CPUTIME_ID, &ts);
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+        fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
+            const e: play.End = .{ .mem = mem, .link = l };
+            try play.round(r.rank, &.{e}, &.{play.desc(1, 2, true)}, .{});
+            core.sleepNs(50 * ms); // (the other rank's end of the round)
+            const before = cpu();
+            core.sleepNs(300 * ms);
+            if (r.rank == 0) used = cpu() - before;
+            core.sleepNs(50 * ms);
+            try play.round(r.rank, &.{e}, &.{play.desc(2, 2, true)}, .{});
+        }
+    };
+    const port = ports();
+    var a: Rank = .{ .rank = 0, .port = port, .job = Idle.job };
+    var b: Rank = .{ .rank = 1, .port = port, .job = Idle.job };
+    try pair(&a, &b);
+    try a.result;
+    try b.result;
+    try t.expect(Idle.used < 10 * ms); // four link threads, 300 ms
+}

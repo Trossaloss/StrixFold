@@ -128,7 +128,8 @@ pub const Link = struct {
 pub const LinkOptions = struct {
     rank: u32, // 0 listens, 1 connects (link.zig's Link.listen and connect)
     ip: [4]u8, // rank 0's address on the cable
-    port: u16,
+    port: u16, // and the ones after it: a socket per direction and cable
+    identity: []const u8 = "", // plan text and kit hash: equal on both ranks, or the link does not open
     open_s: u32 = 60, // how long either waits for the other
     progress_ns: u64, // TF_COLL_PROGRESS_MS: a message begun must move
     send_cpu: ?u16 = null, // the threads' cores (null: not pinned)
@@ -278,8 +279,8 @@ pub const rounds = struct {
         taps: bool = true,
     };
 
-    /// Rank 0. Sets rd.r, rd.want and rd.head as round.forward and verify do. In order: describe; state.toCard for each
-    /// window's slot that HIP owns; the embedding rows; publish; Link.begin; the Engram reads started; Card.queueRound;
+    /// Rank 0. Sets rd.r, rd.want and rd.head as round.forward and verify do. In order: describe; state.beforeRound (both
+    /// ranks: it calls toCard for each slot HIP owns); the embedding rows; publish; Link.begin; the Engram reads started; Card.queueRound;
     /// igpu.queue; each Engram layer's rows landed, decoded into the slab, its flag raised. Returns with the work
     /// queued: rd holds the results for what is queued on e.s after it. Engram's 24 columns are 768 reads a layer at 16
     /// rows: today's Aio of 1,024 slots would hold the second layer's start until the first's land; open one of 2,048.
@@ -288,7 +289,7 @@ pub const rounds = struct {
         return error.NotBuilt;
     }
 
-    /// Rank 1: describe, publish, Link.begin, igpu.queue. The same owners as rank 0's.
+    /// Rank 1: describe, state.beforeRound, publish, Link.begin, igpu.queue. The same owners as rank 0's.
     pub fn follow(s: *Side, in: *const In) anyerror!void {
         _ = .{ s, in };
         return error.NotBuilt;
