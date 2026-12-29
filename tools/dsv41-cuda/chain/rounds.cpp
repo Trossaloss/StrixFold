@@ -178,13 +178,15 @@ static void layer(Grp& a, int k, int l, P& cur, uint32_t e, CUstream s, bool mul
         auto g = tf_ds_card_q_kv_norm_grid(R);
         go(f_qkv, s, g.x, g.y, g.z, g.threads, n);
     }
+    if (O.broken == 8 && multi && k == 0) CK(cuEventRecord(kvev[l], s)); // the window's KV alone
+    if (O.broken >= 8 && k == 0 && w.src) go(f_delay, s, 1, 1, 1, 32, (uint64_t)2000000);
     if (w.src) { // the compressed row and its index key, before the event: a later group's rows may pick them
         store(a, s, w, a.ckv, w.ratio == 2 ? a.cgate : 0, 512, w.cn, a.lat, w.codes, w.scales);
         rot(a, s, a.lat, BF16, w.iwk, a.xik);
         glin(a, s, {{&w.iwk, a.xik, 512, a.ikp, 128, BF16, 0, 0}});
         store(a, s, w, a.ikp, 0, 128, w.ikn, a.ik, w.ikeys, w.iscales);
     }
-    if (multi && k == 0) CK(cuEventRecord(kvev[l], s));
+    if (O.broken != 8 && multi && k == 0) CK(cuEventRecord(kvev[l], s)); // covers the ring, the raw stores (a pair cut by the groups: B compresses it from A's even row), the pool and its keys
     if (w.index) glin(a, s, {{&w.wqb, a.xq, 1280, a.q, 32768, BF16, cs, sn}, {&w.iwqb, a.xiq, 1280, a.iq, 4096, BF16, 0, 0}});
     else glin(a, s, {{&w.wqb, a.xq, 1280, a.q, 32768, BF16, cs, sn}});
     if (w.index) {

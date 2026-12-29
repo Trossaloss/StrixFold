@@ -51,6 +51,12 @@ G chain_delay(uint64_t ns) {
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
     do asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); while (t - t0 < ns);
 }
+// a 64-bit sum of n words and their places, on the card: out += sum of (word + 1) * odd(place)
+G chain_sum(const uint32_t* p, uint64_t n, unsigned long long* out) {
+    unsigned long long t = 0;
+    for (uint64_t i = blockIdx.x * 256ull + threadIdx.x; i < n; i += gridDim.x * 256ull) t += (p[i] + 1ull) * (i * 0x9E3779B97F4A7C15ull | 1ull);
+    atomicAdd(out, t);
+}
 // int64 keys back to fp32 scores (layer 20's pool); positions at or past vis: -inf (iscore leaves dead tiles unwritten)
 G chain_scores(const long long* key, float* out, const long long* vis, int n) {
     const int r = blockIdx.y;

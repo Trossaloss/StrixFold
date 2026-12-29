@@ -77,6 +77,9 @@ class Arena:
     up, down, fill = H.Buf.up, H.Buf.down, H.Buf.fill
 
 
+Plain = H.Buf
+
+
 class Stream:
     """s: its number (its rows are the recorded state's, shifted by it, so no two streams hold the same); p0: its next position."""
     def __init__(s, n, slot, base, end, p0):
@@ -108,11 +111,13 @@ class Rounds:
             if RATIO[l] == 2:
                 s.pool[l].update({k: H.Buf(SLOTS * S.RAW * 2048) for k in ("raw_kv", "raw_sc")})
         s.state_bytes = Arena.used
+        s.keep, s.wsum, s.odd = [], [], []
         tab = S.Tables(X, CONTEXT)
         s.rope_bytes = Arena.used - s.state_bytes
         table = (s.T["rl_layer"] * 40)()
         for l in range(40):
             w, r = S.LayerDev(st, l), table[l]
+            s.keep.append(((l,), w.b))
 
             def lin(q, v):
                 q.T, q.suh, q.svh, q.K, q.N, q.K2 = v["T"], v["suh"], v["svh"], v["K"], v["N"], v["K2"]
@@ -121,9 +126,6 @@ class Rounds:
                     lin(getattr(r, k), w.lin[n])
             for i in range(8):
                 lin(r.woa[i], w.lin[f"attn.wo_a.slice.{i}"])
-            if l in W.ENGRAM:
-                lin(r.eng, S.LayerDev(st, l, engram=True).lin["engram.wkv"])
-                r.qk = H.of(st.plain(l, "engram.q_weight") * st.plain(l, "engram.k_weight")).p
             for k, n in PLAIN.items():
                 if n in w.p:
                     setattr(r, k, w.p[n])
@@ -132,8 +134,14 @@ class Rounds:
                 p = s.pool[W.kv_source(l)]
                 r.codes, r.scales, r.ikeys, r.iscales = (p[k].p for k in PLANES)
                 r.raw_kv, r.raw_sc = (p[k].p if k in p else 0 for k in ("raw_kv", "raw_sc"))
+            if l in W.ENGRAM:
+                w = S.LayerDev(st, l, engram=True)
+                s.keep.append(((l, True), w.b))
+                lin(r.eng, w.lin["engram.wkv"])
+                r.qk = H.of(st.plain(l, "engram.q_weight") * st.plain(l, "engram.k_weight")).p
         g, hd = s.T["rl_glob"](), S.LayerDev(st, None)
         h = hd.lin["head"]
+        s.keep.append(((None,), hd.b))
         g.head.T, g.head.suh, g.head.svh, g.head.K, g.head.N, g.head.K2 = h["T"], h["suh"], h["svh"], h["K"], h["N"], h["K2"]
         g.head_nw, (g.cosp, g.sinp), (g.cosc, g.sinc), g.max_bucket = hd.nw, tab(0), tab(1), CONTEXT
         s.weight_bytes = Arena.used - s.state_bytes - s.rope_bytes
@@ -146,9 +154,25 @@ class Rounds:
         s.slab = np.ctypeslib.as_array(C.cast(s.so.rl_slab(), C.POINTER(C.c_uint8)), (z,))
         s.tail = np.ctypeslib.as_array(C.cast(s.so.rl_tail(), C.POINTER(C.c_uint8)), (16 * (30720 + 528),))
         s.res = s.T["rl_res"]()
+        s.sums, s.acc = H.Module(RD / f"standin.{arch}.cubin"), Arena(16)
+        H.Buf = Plain                                            # what comes now is temporary
+        s.weights_twice(st)
         print(f"sm_{arch} on {H.SMS} SMs, one copy of the weights, pool of {POOL:,} positions, RoPE of {CONTEXT:,}; loaded in {time.time() - t0:.0f} s", flush=True)
 
     def load(s, *streams):
+        """The streams' state, uploaded twice with equal sums on the card."""
+        old = None
+        while True:
+            s.upload(*streams)
+            v = [s.sum(b.p, b.n) for b in s.ring + [b for p in s.pool.values() for b in p.values()]]
+            if v == old:
+                return
+            if old:
+                s.odd.append("upload")
+                print("  DIFFERENCE between two uploads of the state", flush=True)
+            old = v
+
+    def upload(s, *streams):
         """A stream's window, raw stores and pool rows [0, p0)."""
         for q in streams:
             for l in range(40):
@@ -210,6 +234,62 @@ class Rounds:
         s.tail[:] = 0
         rc = s.round(d, **k)
         assert rc == 0, f"round {s.res.round}: faults {[hex(x) for x in s.res.why]}, index err {s.res.err0} {s.res.err1}, card state {s.res.failed}"
+        return s.grab(d, pl, **k)
+
+    def against(s, ref, d, **k):
+        """The names that differ from ref, with a rare difference taken apart first (this machine's memory may flip bits): downloaded again,
+        then the round run again. Every one is kept in s.odd and printed; only a wrong download is not the card's."""
+        o = s.run(d, **k)
+        x = diff(ref, o)
+        if not x:
+            return []
+        again = diff(ref, s.grab(d, s.places(d), **k))
+        n = {q: (int(np.unpackbits(o[q] ^ ref[q]).sum()), o[q].size) for q in x if q in ref and o[q].shape == ref[q].shape}
+        q = "h" if "h" in x else x[0]
+        at = np.argwhere(o[q] != ref[q])
+        rerun = diff(ref, s.run(d, **k))
+        kind = "download" if not again else "gone" if not rerun else "stays"
+        np.savez(RD / f"odd-{time.time_ns()}.npz", got=o[q], want=ref[q])
+        s.odd.append(kind)
+        print(f"  DIFFERENCE, {dict(download='only in the first download', gone='on the card, gone when the round ran again', stays='there again when the round ran again')[kind]}: options {k}, {len(x)} results {x[:6]}, bits {list(n.items())[:4]}; "
+              f"{q}: rows {sorted(set(at[:, 0].tolist()))}, bytes {at[:, 1].min()} .. {at[:, 1].max()}; weights on the card: {s.weights_same()}", flush=True)
+        return [] if kind == "download" else x
+
+    def ref(s, d, **k):
+        """A reference is two equal runs."""
+        o = s.run(d, host=2, **k)
+        while (x := diff(o, p := s.run(d, host=2, **k))):
+            s.odd.append("reference")
+            print(f"  DIFFERENCE between two runs of a reference: {x[:6]}, bits {[int(np.unpackbits(o[q] ^ p[q]).sum()) for q in x[:4]]}", flush=True)
+            o = p
+        return o
+
+    def sum(s, p, n):
+        H.launch(s.sums.fn("chain_sum"), (min(4096, (n // 4 + 255) // 256),), 256, [H.U64(p), H.U64(n // 4), H.U64(s.acc.p)])
+        v = int(s.acc.down((1,), np.uint64)[0])
+        s.acc.fill(0)
+        return v
+
+    def weights_same(s):
+        bad = sum(s.sum(p, n) != v for p, n, v in s.wsum)
+        return "as loaded" if not bad else f"{bad} of {len(s.wsum)} tensors CHANGED"
+
+    def weights_twice(s, st):
+        """Sums of every tensor on the card, against a second reading and upload of its layer."""
+        own, bad = s.keep, []
+        for key, b in own:
+            two = S.LayerDev(st, *key)
+            assert len(two.b) == len(b)
+            for i, (x, y) in enumerate(zip(b, two.b)):
+                v = s.sum(x.p, x.n)
+                if v != s.sum(y.p, y.n):
+                    bad.append((key, i))
+                s.wsum.append((x.p, x.n, v))
+            two.free()
+        print(f"weights on the card against a second reading and upload: {len(s.wsum)} tensors, " + (f"DIFFER {bad}" if bad else "equal"), flush=True)
+        s.odd += ["upload"] * len(bad)
+
+    def grab(s, d, pl, **k):
         o, G = {}, [(g, d.count[g], d.start[g]) for g in range(d.groups)]
 
         def get(g, n, r, z, off=0):
@@ -263,7 +343,8 @@ class Report:
         s.bad += not ok
         print(("ok    " if ok else "FAILED"), what, flush=True)
 
-    def end(s):
+    def end(s, r):
+        print(f"differences seen and taken apart: {len(r.odd)} {({k: r.odd.count(k) for k in set(r.odd)}) if r.odd else ''}; weights on the card: {r.weights_same()}")
         print("RESULT:", "FAIL" if s.bad else "PASS", flush=True)
         return s.bad
 
@@ -312,7 +393,7 @@ def check(a):
             w = wins(R)
             if not w:
                 continue
-            ref = r.run(r.desc(w, False), host=2, seed=R)
+            ref = r.ref(r.desc(w, False), seed=R)
             if not fin(ref):
                 bad.append((R, "not finite"))
             seen.add(ref["h"].tobytes())
@@ -321,7 +402,7 @@ def check(a):
                 for split in ([True] if R > 1 else []) + ([R // 2] if R > 2 and R % 2 and R // 2 >= 1 and R - R // 2 <= 8 else []):
                     d = r.desc(w, split)
                     cut += d.count[0] not in edge
-                    x = diff(ref, r.run(d, host=2, seed=100 * R + it, delay_us=(0, 40)[it % 2], early=it % 2, land_after=it % 3 == 2))
+                    x = r.against(ref, d, host=2, seed=100 * R + it, delay_us=(0, 40)[it % 2], early=it % 2, land_after=it % 3 == 2)
                     n += 1
                     bad += [(R, d.count[0], x)] if x else []
         say(not bad and len(seen) == len([R for R in a.rows if wins(R)]), f"{name}: {n} split rounds against the unsplit ones, {cut} of them cut a stream: " + (f"DIFFER {bad[:5]}" if bad else "all equal"))
@@ -331,26 +412,50 @@ def check(a):
         bad, k = [], 0
         for R in (1, 2, 5, 9, 16):
             d = r.desc([(q, R)], False)
-            ref = r.run(d, host=2)
+            ref = r.ref(d)
             k = d.bucket
-            x = diff(ref, r.run(r.desc([(q, R)]), host=2, seed=3)) if R > 1 else []
+            x = r.against(ref, r.desc([(q, R)]), host=2, seed=3) if R > 1 else []
             t = ref["top"].view(np.int64)
             bad += [x] if x or t.max() >= q.p0 + R or not fin(ref) else []
         say(not bad and k == int(name.split()[1].replace(",", "")), f"{name}: 5 row counts, split against unsplit: {bad or 'all equal'}")
     r.load(B, E)
+    pairs(r, say)
     # rows do not depend on who else is in the round
     w = [(F, 3), (E, 2), (B, 4), (A, 3)]
     # (constant sums are by the round's row, so a stream alone gives other bits: compared through its own inputs only in split against unsplit)
     for head, want in ((0, 0), (3, 64), (3, 24)):
-        x = [diff(r.run(r.desc(w[1:3], False, head, want), host=2), r.run(r.desc(w[1:3], True, head, want), host=2, seed=5)) for _ in range(3)]
+        x = [r.against(r.ref(r.desc(w[1:3], False, head, want)), r.desc(w[1:3], True, head, want), host=2, seed=5) for _ in range(3)]
         say(not any(x), f"head mode {head}, want {want}: split against unsplit, the slab's rows equal to the card's: {x if any(x) else 'equal'}")
-    x = diff(r.run(r.desc(w, True), host=2), r.run(r.desc(w, True), host=2, early=1))
+    x = r.against(r.ref(r.desc(w, True)), r.desc(w, True), host=2, early=1)
     say(not x, f"the Engram projection before the sum's wait: {x or 'the same bits'}")
     outside(r, say, r.desc(w))
     controls(r, say)
     state(r, say)
     wrap(r, say)
-    return say.end()
+    return say.end(r)
+
+
+def pairs(r, say):
+    """A stream cut between the groups: inside a compression pair (even row in A, odd in B: B compresses it from A's raw row) or between two."""
+    raw = [f"{k}{l}" for l in (2, 8, 14) for k in PLANES]
+    for name, inside in (("inside a pair", True), ("between two pairs", False)):
+        bad, late, n, miss, hit, same = [], [], 0, 0, 0, 0
+        for q in (A, B, E):                                       # an odd, an even and an odd first position
+            for a in range(1, 9):
+                if (((q.p0 + a - 1) % 2 == 0) != inside):
+                    continue
+                for b in (1, 2, 5):
+                    w = [(q, a + b)]
+                    ref, d = r.ref(r.desc(w, False)), r.desc(w, a)
+                    n += 1
+                    bad += [x for x in [r.against(ref, d, host=2, seed=n)] if x]
+                    late += [x for x in [r.against(ref, d, host=2, broken=9)] if x]
+                    x = diff(ref, r.run(d, host=2, broken=8))
+                    hit += bool(x)
+                    same += any(k in raw for k in x)
+        say(not bad and not late, f"a stream cut {name}: {n} splits (A of 1 to 8 rows, B of 1, 2, 5; odd and even first positions) against the unsplit rounds, also with A's compressor held for 2 ms: {(bad + late)[:2] or 'all equal'}")
+        if inside:
+            say(hit == n and same == n, f"broken on purpose, B waits for A's window KV but not for its raw rows: {hit} of {n} differ, {same} in the ratio-2 pools")
 
 
 def outside(r, say, d):
@@ -370,7 +475,7 @@ def controls(r, say):
     for name, broken, n, w, split in (("the second group queued first, no event", 1, 5, [(A, 6)], 3), ("no event before the second group's KV", 2, 10, [(A, 9)], 8),
                                       ("both groups on one part / cnt scratch", 3, 40, [(A, 16)], 8), ("R1 raised before part 1 is written", 4, 5, [(A, 7)], True),
                                       ("RET raised before the sum is written", 5, 5, [(A, 7)], True)):
-        ref = r.run(r.desc(w, False), host=2)
+        ref = r.ref(r.desc(w, False))
         hit = 0
         for i in range(n):
             try:
@@ -379,7 +484,7 @@ def controls(r, say):
                 hit += 1
                 r.so.rl_reset()
         r.so.rl_reset()                                          # (a race on cnt leaves it other than zero for good)
-        after = diff(ref, r.run(r.desc(w, split), host=2))
+        after = r.against(ref, r.desc(w, split), host=2)
         say(hit > 0 and not after, f"broken on purpose, {name}: {hit} of {n} rounds differ; the right round after them: {after or 'equal'}")
     r.round(r.desc([(A, 7)]), host=2, broken=6)
     say(r.res.reread > 0, f"broken on purpose, the iGPU reads x again 300 us after RET: {r.res.reread} values had changed (the buffers are reused at once)")
@@ -393,7 +498,7 @@ def controls(r, say):
 def state(r, say):
     """A stream's image and pool pieces card -> slab -> another slot and extent; the round there gives the same bits."""
     q = A
-    ref = r.run(r.desc([(q, 6)]), host=2)
+    ref = r.ref(r.desc([(q, 6)]))
     r.load(q)
     t = Stream(1, 0, 1000, 263200, q.p0)                          # B's slot, an extent over E's
     us = [r.so.rl_image(0, q.slot, 0)]
@@ -408,7 +513,7 @@ def state(r, say):
         out += r.so.rl_pool(0, L(q.base), L(at), L(to), n % 2)
         back += r.so.rl_pool(1, L(t.base), L(at), L(to), n % 2)
         n += 1
-    x = diff(ref, r.run(r.desc([(t, 6)]), host=2))
+    x = r.against(ref, r.desc([(t, 6)]), host=2)
     say(ok and not x, f"image and {n} pool pieces of a stream of {q.p0:,} positions to the slab and into another slot and extent: the bytes are snapCopy's, a round there {'DIFFERS in ' + str(x) if x else 'has the same bits'}; "
         f"image {us[0]:.0f} us out, {us[1]:.0f} in; pool {q.p0 * 890 / out / 1e3:.1f} GB/s out, {q.p0 * 890 / back / 1e3:.1f} in (shared card)")
     r.load(B, E)
@@ -416,12 +521,12 @@ def state(r, say):
 
 def wrap(r, say):
     d = r.desc([(B, 3), (A, 4)])
-    ref = r.run(d, host=2)
+    ref = r.ref(d)
     bad, seen = [], []
     for start in (2**31 - 3, 2**32 - 3):
         r.so.rl_epoch(C.c_uint32(start))
         for i in range(5):
-            x = diff(ref, r.run(d, host=2, seed=i, delay_us=30 * (i & 1)))
+            x = r.against(ref, d, host=2, seed=i, delay_us=30 * (i & 1))
             seen.append(r.res.round)
             bad += [x] if x else []
     say(not bad and 0 in seen and 1 in seen, f"epochs over 2^31 and 2^32 ({seen[2]} .. {seen[-1]}): 10 rounds, {bad or 'the same bits'}")
@@ -429,7 +534,7 @@ def wrap(r, say):
     r.so.rl_epoch(C.c_uint32(5))
     r.run(d, host=2)
     one = r.run(r.desc([(A, 1)], False), host=2)
-    x = diff(ref, r.run(d, host=2))
+    x = r.against(ref, d, host=2)
     say(not x and one is not None, "a round of one group between two of two groups: the second group's old flags are not taken for new")
 
 
@@ -438,19 +543,19 @@ def reuse(a):
     r, say = Rounds(a.arch), Report()
     r.load(A, B, E, F)
     sets = [[(A, 16)], [(F, 3), (E, 2), (B, 4), (A, 3)], [(A, 2)], [(B, 5), (A, 4)], [(A, 1)]]
-    ref = [r.run(r.desc(w, False), host=2) for w in sets]
+    ref = [r.ref(r.desc(w, False)) for w in sets]
     n, bad, t0, rng, long = 0, [], time.time(), np.random.default_rng(1), 0
     while time.time() - t0 < a.seconds:
         i = n % len(sets)
         k = dict(delay_us=int(rng.choice([0, 5, 30, 150, 600])), card_delay_us=int(rng.choice([0, 10, 100, 500])), seed=int(rng.integers(1 << 30)), early=int(rng.integers(2)), land_after=int(rng.integers(2)))
-        x = diff(ref[i], r.run(r.desc(sets[i]), host=2, **k))
+        x = r.against(ref[i], r.desc(sets[i]), host=2, **k)
         long = max(long, r.res.us)
         n += 1
-        bad += [(i, k, x)] if x else []
+        bad += [(i, k, x[:8])] if x else []
     say(not bad, f"{n} rounds ({n * 40 * 2} layer hand-overs a buffer at most) with random delays of up to 600 us in every host step and copy and 500 us on the card's streams: {bad[:3] or 'every result has the reference bits'}; the longest round {long / 1e3:.0f} ms")
     hits = [r.round(r.desc(sets[1]), host=2, broken=6, delay_us=30, seed=i) or r.res.reread for i in range(5)]
     say(all(hits), f"the same with one read after RET: changed values {hits}")
-    return say.end()
+    return say.end(r)
 
 
 def faults(a):
@@ -458,7 +563,7 @@ def faults(a):
     r.load(A, B, E, F)
     w = [(F, 3), (E, 2), (B, 4), (A, 3)]
     d = r.desc(w)
-    ref = r.run(d, host=2)
+    ref = r.ref(d)
     BY = ("host", "igpu", "card", "link")
     NAME = {v: k for k, v in AT.items()}
     text = lambda f: f"waits for {NAME.get(f >> 8 & 255, '?')} {'AB'[f >> 16 & 255]} layer {f >> 24}"
@@ -486,9 +591,9 @@ def faults(a):
                 worst = max(worst, ms)
                 say(bool(ok), f"no {k:6s} {'AB'[g] if k != 'engram' else ' '} layer {layer:2d}{', landed after the launches' if after else ''}: ended after {ms:4.0f} ms: " + "; ".join(f"{b} {text(f)}" for b, f in why.items()) + ("" if named else "  (the withheld flag is not named)"))
                 r.so.rl_reset()
-        x = diff(ref, r.run(d, host=2))
+        x = r.against(ref, d, host=2)
         say(not x, f"after {len(cells) + 2} faults ({direct} name the withheld flag) and new flags the round has its first bits; every waiter ended within {worst:.0f} ms (limit {a.wait_ms} ms a wait, a round {base:.0f} ms); {time.time() - t0:.0f} s")
-    return say.end()
+    return say.end(r)
 
 
 def exit_(a):

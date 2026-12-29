@@ -31,7 +31,8 @@ typedef struct {
     int32_t seed;
     int32_t withhold, w_group, w_layer; /* TF_DS_CARD_AT_*: this one flag is never raised (engram: w_layer 0 or 1) */
     int32_t broken;             /* controls: 1 the second group is queued first, no event; 2 no event; 3 both groups on one part / cnt; 4 R1 raised before its
-                                   data; 5 RET raised before its data; 6 the iGPU reads x again after RET; 7 taps' flag raised before the taps */
+                                   data; 5 RET raised before its data; 6 the iGPU reads x again after RET; 7 taps' flag raised before the taps;
+                                   8 the event recorded before the first group's compressor, which starts 2 ms late; 9 only the 2 ms: a right round */
     int32_t pad0;
     double wait_ms;
 } rl_opts;
