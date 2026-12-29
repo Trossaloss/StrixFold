@@ -1,20 +1,27 @@
 //! The ranks' second connection, without the engine's types: std, slab.zig and ../link.zig only, so its tests and
-//! card_link_main.zig build without a GPU module. link.zig hands it out as api.Link.
+//! ../card_link_main.zig build without a GPU module. link.zig hands it out as api.Link.
 //!
-//! ONE CABLE, TWO SOCKETS. Port `port` carries rank 0's messages, port + 1 rank 1's, both over `ip`'s cable. A message
-//! moves on one thread at each end, and there the packets' and copies' work on that core is the limit (about 1.3 GB/s a
-//! TCP stream measured on the pair, against 3.6 on the cable), so a second cable helps only with a second pair of threads
-//! (card_link_main.zig measures that with --ip2). A socket for each direction: the sender's copy holds its socket's lock,
-//! which on a shared socket would hold up the arrivals. Both on the same cable: the receiver's busy poll serves the whole
-//! interface, so it also takes in the acknowledgements the sender waits for.
+//! CABLES. A message moves on one thread at each end, and there the packets' and copies' work on that core is the limit,
+//! not the cable. So with a second cable (ip2) every message of a round is cut in two halves by bytes, each with its own
+//! header on its own cable and its own two threads (the pair, p50 of a round trip at 1, 4 and 8 rows a group: 41, 98 and
+//! 171 us on one cable; 64 and 103 at 4 and 8 on two). A state's message goes whole over the first.
+//!   port     cable 1, rank 0 to 1      port + 2   cable 2, rank 0 to 1
+//!   port + 1 cable 1, rank 1 to 0      port + 3   cable 2, rank 1 to 0
+//! A socket for each direction: the sender's copy holds its socket's lock, which on a shared socket would hold up the
+//! arrivals. Both on the same cable: the receiver's busy poll serves the whole interface, so it also takes in the
+//! acknowledgements that cable's sender waits for.
 //!
-//! THREADS. Between rounds both sleep in a futex, which begin() wakes: that is before the round's first GPU launch, so
-//! the wake (woke_ns) hides behind the embedding and layer 0. In a round neither sleeps: the sender spins on the slab's
-//! flag, the receiver on its socket with SO_BUSY_POLL.
+//! HALVES. The receiver whose half comes second raises the message's flag. The first one's count (an acquire-release
+//! addition) orders its bytes before that. A cable may be a message ahead of the other: a buffer is only sent into again
+//! once the GPU had the whole message before, so the one behind never shares its buffer with the one ahead.
+//!
+//! THREADS. Between rounds all sleep in a futex, which begin() wakes: that is before the round's first GPU launch, so
+//! the wake (woke_ns) hides behind the embedding and layer 0. In a round none sleeps: a sender spins on the slab's flag,
+//! a receiver on its socket with SO_BUSY_POLL.
 //!
 //! LIMITS. A flag, and a message's first byte: head.wait_ns + progress_ns, so that the GPU's wait for the same thing, on
-//! either rank, ends first and names the cause. A message begun: progress_ns without a byte moved. Whoever gives up shuts
-//! both sockets down, which ends the peer at once.
+//! either rank, ends first and names the cause. A message begun: progress_ns without a byte moved, and as long for a half
+//! once the other is whole. Whoever gives up shuts all sockets down, which ends the peer at once.
 const std = @import("std");
 const slab = @import("slab.zig");
 const net = @import("../link.zig");
@@ -27,14 +34,17 @@ extern "c" fn recvmsg(fd: c.fd_t, msg: *linux.msghdr, flags: u32) isize;
 /// (coll.Error's members)
 pub const Error = error{ CollectiveFailed, PeerLost, Timeout, Mismatch, Aborted };
 
+pub const max_cables = 2;
+
 pub const Options = struct {
     rank: u32,
     ip: [4]u8,
-    port: u16, // and port + 1
+    ip2: ?[4]u8 = null,
+    port: u16, // the first of two a cable
     open_s: u32 = 60,
     progress_ns: u64,
-    send_cpu: ?u16 = null,
-    recv_cpu: ?u16 = null,
+    /// sender, receiver; the second cable's
+    cpus: [2 * max_cables]?u16 = @splat(null),
     /// The build and its settings as space-separated key=value pairs; both ranks' must be equal.
     identity: []const u8 = "",
 };
@@ -96,6 +106,54 @@ fn sameText(rank: u32, mine: []const u8, theirs: []const u8) bool {
     return false;
 }
 
+/// Rank 0's listening sockets on `n` ports of an address, all before the first accept: the peer connects without a retry.
+pub fn listen(ip: [4]u8, port: u16, fds: []c.fd_t) !void {
+    for (fds, 0..) |*fd, i| {
+        errdefer for (fds[0..i]) |x| {
+            _ = c.close(x);
+        };
+        fd.* = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (fd.* < 0) return error.SocketFailed;
+        errdefer _ = c.close(fd.*);
+        const one: c_int = 1;
+        _ = c.setsockopt(fd.*, c.SOL.SOCKET, c.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int));
+        var a: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port + @as(u16, @intCast(i))), .addr = @bitCast(ip) };
+        if (c.bind(fd.*, @ptrCast(&a), @sizeOf(c.sockaddr.in)) != 0) return error.BindFailed;
+        if (c.listen(fd.*, 1) != 0) return error.ListenFailed;
+    }
+}
+
+pub fn accept(fd: c.fd_t, seconds: u32) !c.fd_t {
+    const end = monotonicNs() + @as(u64, seconds) * std.time.ns_per_s;
+    while (true) {
+        const now = monotonicNs();
+        if (now >= end) return error.PeerNeverLinked;
+        var p = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&p, 1, @intCast((end - now) / std.time.ns_per_ms + 1)) <= 0) continue;
+        const peer = c.accept(fd, null, null);
+        return if (peer < 0) error.AcceptFailed else peer;
+    }
+}
+
+/// As the collectives' sockets (tcp_wire.zig): no delay, a read polls the interface itself, and a lost packet's timer has
+/// a floor of 8 ms, not 200.
+fn tune(fd: c.fd_t) void {
+    const O = struct { level: i32, name: u32, value: c_int, what: []const u8 };
+    for ([_]O{
+        .{ .level = c.IPPROTO.TCP, .name = linux.TCP.NODELAY, .value = 1, .what = "TCP_NODELAY" },
+        .{ .level = c.SOL.SOCKET, .name = linux.SO.BUSY_POLL, .value = 50, .what = "SO_BUSY_POLL" },
+        .{ .level = c.IPPROTO.TCP, .name = 45, .value = 8000, .what = "TCP_RTO_MIN_US" },
+    }) |o| if (c.setsockopt(fd, o.level, o.name, std.mem.asBytes(&o.value), @sizeOf(c_int)) != 0)
+        std.log.warn("dsv41: card link: {s} refused; the link will be slower", .{o.what});
+}
+
+/// Cable k's bytes of a message of `len`, its parts taken as one run of bytes.
+pub fn half(len: usize, cables: usize, k: usize) struct { lo: usize, hi: usize } {
+    if (cables == 1) return .{ .lo = 0, .hi = len };
+    const cut = @min(len, std.mem.alignForward(usize, len / 2, 64));
+    return if (k == 0) .{ .lo = 0, .hi = cut } else .{ .lo = cut, .hi = len };
+}
+
 /// What is left of a header or a message's parts.
 const Bytes = struct {
     v: [3]std.posix.iovec = undefined,
@@ -132,17 +190,24 @@ const Bytes = struct {
 /// A wait's clock: it starts at the first turn that found nothing.
 const Wait = struct { t0: u64 = 0, turns: u32 = 0 };
 
+/// Messages of a round at most, either way.
+const max_messages = slab.max_groups * (slab.layers + 1);
+
 pub const Core = struct {
     gpa: std.mem.Allocator,
     mem: slab.Slab,
     o: Options,
     /// for what the other side may still have to work for
     late_ns: u64,
-    out: c.fd_t,
-    in: c.fd_t,
-    threads: [2]std.Thread = undefined,
+    cables: usize = 0,
+    out: [max_cables]c.fd_t = undefined,
+    in: [max_cables]c.fd_t = undefined,
+    /// sender and receiver a cable
+    threads: [2 * max_cables]std.Thread = undefined,
     /// the round the threads run: written by begin before `turn` moves
     d: slab.Desc = undefined,
+    /// halves of each message that have come
+    halves: [max_messages]std.atomic.Value(u32) = undefined,
     /// futex: moves when there is something to do (a round, or the end)
     turn: std.atomic.Value(u32) = .init(0),
     /// futex: threads still in the round
@@ -151,43 +216,64 @@ pub const Core = struct {
     /// the sockets are shut down: set before they are, so an end of stream after it is this side's own doing
     down: std.atomic.Value(bool) = .init(false),
     begun: u64 = 0,
-    /// begin() to each thread's (sender, receiver) first look at the last round; read after finish
-    woke_ns: [2]u64 = .{ 0, 0 },
+    /// begin() to each thread's first look at the last round; read after finish
+    woke_ns: [2 * max_cables]u64 = @splat(0),
 
-    /// Both ranks: the sockets, the hellos compared, the threads. mem.init has run (its head holds the GPU waits' limit).
+    /// Both ranks: the sockets, each cable's hellos compared, the threads. mem.init has run (its head holds the GPU
+    /// waits' limit).
     pub fn open(gpa: std.mem.Allocator, io: std.Io, mem: slab.Slab, o: Options) !*Core {
-        for ([_]?u16{ o.send_cpu, o.recv_cpu }) |cpu| if (cpu) |n| if (n >= @bitSizeOf(linux.cpu_set_t)) return error.BadSetting;
-        if (o.rank > 1 or o.port == std.math.maxInt(u16) or o.progress_ns == 0) return error.BadSetting;
-        var s: [2]net.Link = undefined;
-        for (0..2) |i| {
-            errdefer if (i == 1) s[0].close();
-            const port = o.port + @as(u16, @intCast(i));
-            s[i] = if (o.rank == 0) try net.Link.listen(o.ip, port, o.open_s) else try net.Link.connect(io, o.ip, port, o.open_s);
-        }
-        errdefer for (&s) |*x| x.close();
-        for (s) |x| {
-            const rto_min_us: c_int = 8000; // as the collectives' sockets: the kernel's floor is 200 ms
-            if (c.setsockopt(x.fd, c.IPPROTO.TCP, 45, std.mem.asBytes(&rto_min_us), @sizeOf(c_int)) != 0)
-                std.log.warn("dsv41: card link: TCP_RTO_MIN_US refused; a lost packet costs the kernel's 200 ms", .{});
-        }
+        for (o.cpus) |cpu| if (cpu) |n| if (n >= @bitSizeOf(linux.cpu_set_t)) return error.BadSetting;
+        if (o.rank > 1 or o.port > std.math.maxInt(u16) - 3 or o.progress_ns == 0) return error.BadSetting;
+        const ips = [max_cables][4]u8{ o.ip, o.ip2 orelse undefined };
+        const n: usize = if (o.ip2 == null) 1 else 2;
         const l = try gpa.create(Core);
         errdefer gpa.destroy(l);
-        l.* = .{ .gpa = gpa, .mem = mem, .o = o, .late_ns = mem.at(slab.Head, slab.head_off).wait_ns + o.progress_ns, .out = s[o.rank].fd, .in = s[1 - o.rank].fd };
+        l.* = .{ .gpa = gpa, .mem = mem, .o = o, .late_ns = mem.at(slab.Head, slab.head_off).wait_ns + o.progress_ns };
         l.o.identity = "";
-        try l.greet(o.identity);
-        l.threads[0] = try std.Thread.spawn(.{}, loop, .{ l, 0 });
+        var ears: [2 * max_cables]c.fd_t = undefined;
+        var open_ears: usize = 0;
+        defer for (ears[0..open_ears]) |fd| {
+            _ = c.close(fd);
+        };
+        if (o.rank == 0) for (0..n) |k| {
+            try listen(ips[k], o.port + @as(u16, @intCast(2 * k)), ears[2 * k ..][0..2]);
+            open_ears += 2;
+        };
+        errdefer l.closeSockets();
+        for (0..n) |k| {
+            var s: [2]c.fd_t = undefined;
+            for (0..2) |i| {
+                errdefer if (i == 1) {
+                    _ = c.close(s[0]);
+                };
+                s[i] = if (o.rank == 0) try accept(ears[2 * k + i], o.open_s) else (try net.Link.connect(io, ips[k], o.port + @as(u16, @intCast(2 * k + i)), o.open_s)).fd;
+                tune(s[i]);
+            }
+            l.out[k] = s[o.rank];
+            l.in[k] = s[1 - o.rank];
+            l.cables = k + 1;
+            try l.greet(k, n, o.identity);
+        }
+        var made: usize = 0;
         errdefer {
             l.end();
-            l.threads[0].join();
+            for (l.threads[0..made]) |t| t.join();
         }
-        l.threads[1] = try std.Thread.spawn(.{}, loop, .{ l, 1 });
+        while (made < 2 * n) : (made += 1) l.threads[made] = try std.Thread.spawn(.{}, loop, .{ l, made });
         return l;
     }
 
-    fn greet(l: *Core, identity: []const u8) !void {
+    fn closeSockets(l: *Core) void {
+        for (0..l.cables) |k| {
+            _ = c.close(l.out[k]);
+            _ = c.close(l.in[k]);
+        }
+    }
+
+    fn greet(l: *Core, k: usize, cables: usize, identity: []const u8) !void {
         const head = l.mem.at(slab.Head, slab.head_off);
         var mine: Hello = .{ .rank = l.o.rank };
-        mine.len = @intCast((try std.fmt.bufPrint(&mine.text, "slab={d} slab_bytes={d} layout={x:0>16} wait_ms={d} progress_ms={d} {s}", .{ head.version, head.bytes, layoutHash(), head.wait_ns / std.time.ns_per_ms, l.o.progress_ns / std.time.ns_per_ms, identity })).len);
+        mine.len = @intCast((try std.fmt.bufPrint(&mine.text, "cables={d} cable={d} slab={d} slab_bytes={d} layout={x:0>16} wait_ms={d} progress_ms={d} {s}", .{ cables, k + 1, head.version, head.bytes, layoutHash(), head.wait_ns / std.time.ns_per_ms, l.o.progress_ns / std.time.ns_per_ms, identity })).len);
         var theirs: Hello = undefined;
         // (slab faults are for rounds: a refused open only returns its error)
         const t0 = monotonicNs();
@@ -197,8 +283,8 @@ pub const Core = struct {
         var in: Bytes = .{};
         in.add(std.mem.asBytes(&theirs));
         while (!out.done() or !in.done()) {
-            const sent = if (out.done()) Step.idle else sendSome(l.out, &out);
-            const got = if (in.done()) Step.idle else recvSome(l.in, &in);
+            const sent = if (out.done()) Step.idle else sendSome(l.out[k], &out);
+            const got = if (in.done()) Step.idle else recvSome(l.in[k], &in);
             if (sent == .closed or got == .closed) {
                 std.log.warn("dsv41: card link: rank {d} closed the connection in the handshake", .{1 - l.o.rank});
                 return error.PeerLost;
@@ -212,7 +298,7 @@ pub const Core = struct {
             sleepNs(100 * std.time.ns_per_us);
         }
         if (theirs.magic != slab.magic or theirs.version != hello_version or theirs.rank != 1 - l.o.rank or theirs.len > theirs.text.len) {
-            std.log.warn("dsv41: card link refused: what answered on port {d} is not rank {d} of this build (magic {x}, version {d}, rank {d})", .{ l.o.port, 1 - l.o.rank, theirs.magic, theirs.version, theirs.rank });
+            std.log.warn("dsv41: card link refused: what answered on cable {d} is not rank {d} of this build (magic {x}, version {d}, rank {d})", .{ k + 1, 1 - l.o.rank, theirs.magic, theirs.version, theirs.rank });
             return error.Mismatch;
         }
         if (!sameText(l.o.rank, mine.text[0..mine.len], theirs.text[0..theirs.len])) return error.Mismatch;
@@ -225,7 +311,8 @@ pub const Core = struct {
         try l.status();
         l.d = d.*;
         l.begun = monotonicNs();
-        l.running.store(2, .monotonic);
+        for (&l.halves) |*h| h.store(0, .monotonic);
+        l.running.store(@intCast(2 * l.cables), .monotonic);
         _ = l.turn.fetchAdd(1, .release);
         futexWake(&l.turn);
     }
@@ -247,7 +334,7 @@ pub const Core = struct {
         try l.status();
         var parts: Bytes = .{};
         parts.add(@constCast(bytes)); // (only read)
-        return l.send(site, l.mem.desc().epoch, &parts, bytes.len);
+        return l.send(0, site, l.mem.desc().epoch, &parts, bytes.len);
     }
 
     pub fn pull(l: *Core, site: slab.Site, out: []u8) Error!void {
@@ -255,15 +342,14 @@ pub const Core = struct {
         try l.status();
         var parts: Bytes = .{};
         parts.add(out);
-        return l.receive(site, l.mem.desc().epoch, &parts, out.len);
+        return l.receive(0, site, l.mem.desc().epoch, &parts, out.len, null);
     }
 
     pub fn close(l: *Core) void {
-        if (l.running.load(.acquire) != 0) l.giveUp(.closed, .{ .why = .closed });
+        if (l.running.load(.acquire) != 0) l.giveUp(0, .closed, .{ .kind = @fromBackingInt(0) });
         l.end();
-        for (l.threads) |t| t.join();
-        _ = c.close(l.out);
-        _ = c.close(l.in);
+        for (l.threads[0 .. 2 * l.cables]) |t| t.join();
+        l.closeSockets();
         l.gpa.destroy(l);
     }
 
@@ -287,49 +373,60 @@ pub const Core = struct {
 
     // ---- the threads ----
 
-    fn loop(l: *Core, side: u1) void {
-        if (if (side == 0) l.o.send_cpu else l.o.recv_cpu) |cpu| {
+    /// Thread n: cable n / 2's sender (even) or receiver.
+    fn loop(l: *Core, n: usize) void {
+        const k = n / 2;
+        if (l.o.cpus[n]) |cpu| {
             var set: linux.cpu_set_t = @splat(0);
             set[cpu / @bitSizeOf(usize)] = @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
-            linux.sched_setaffinity(0, &set) catch std.log.warn("dsv41: card link: the {s} may not run on core {d}: not pinned", .{ if (side == 0) "sender" else "receiver", cpu });
+            linux.sched_setaffinity(0, &set) catch std.log.warn("dsv41: card link: cable {d}'s {s} may not run on core {d}: not pinned", .{ k + 1, if (n % 2 == 0) "sender" else "receiver", cpu });
         }
         var seen: u32 = 0;
         while (true) {
             while (l.turn.load(.acquire) == seen) futexWait(&l.turn, seen);
             seen = l.turn.load(.acquire);
             if (l.stop.load(.acquire)) return;
-            l.woke_ns[side] = monotonicNs() - l.begun;
-            (if (side == 0) l.sendRound() else l.receiveRound()) catch {}; // (the fault is in the slab, finish returns it)
+            l.woke_ns[n] = monotonicNs() - l.begun;
+            (if (n % 2 == 0) l.sendRound(k) else l.receiveRound(k)) catch {}; // (the fault is in the slab, finish returns it)
             if (l.running.fetchSub(1, .acq_rel) == 1) futexWake(&l.running);
         }
     }
 
-    fn sendRound(l: *Core) Error!void {
+    fn sendRound(l: *Core, k: usize) Error!void {
         var i: usize = 0;
         while (if (l.o.rank == 0) slab.toRank1(&l.d, i) else slab.toRank0(&l.d, i)) |m| : (i += 1) {
             var w: Wait = .{};
-            while (!l.mem.isUp(m.flag, l.d.epoch)) try l.turnOver(&w, 1024, l.late_ns, m.site);
-            var parts = l.partsOf(&m);
-            try l.send(m.site, l.d.epoch, &parts, m.len());
+            while (!l.mem.isUp(m.flag, l.d.epoch)) try l.turnOver(k, &w, 1024, l.late_ns, m.site);
+            const h = half(m.len(), l.cables, k);
+            var bytes = l.bytesOf(&m, h.lo, h.hi);
+            try l.send(k, m.site, l.d.epoch, &bytes, h.hi - h.lo);
         }
     }
 
-    fn receiveRound(l: *Core) Error!void {
+    fn receiveRound(l: *Core, k: usize) Error!void {
         var i: usize = 0;
         while (if (l.o.rank == 0) slab.toRank0(&l.d, i) else slab.toRank1(&l.d, i)) |m| : (i += 1) {
-            var parts = l.partsOf(&m);
-            try l.receive(m.site, l.d.epoch, &parts, m.len());
-            l.mem.raise(m.flag, l.d.epoch);
+            const h = half(m.len(), l.cables, k);
+            var bytes = l.bytesOf(&m, h.lo, h.hi);
+            try l.receive(k, m.site, l.d.epoch, &bytes, h.hi - h.lo, &l.halves[i]);
+            if (l.halves[i].fetchAdd(1, .acq_rel) + 1 == l.cables) l.mem.raise(m.flag, l.d.epoch);
         }
     }
 
-    fn partsOf(l: *Core, m: *const slab.Message) Bytes {
+    /// Bytes [lo, hi) of a message's parts, taken as one run.
+    fn bytesOf(l: *Core, m: *const slab.Message, lo: usize, hi: usize) Bytes {
         var b: Bytes = .{};
-        for (m.parts[0..m.n]) |p| b.add(l.mem.span(p));
+        var at: usize = 0;
+        for (m.parts[0..m.n]) |p| {
+            const from = std.math.clamp(lo, at, at + p.len) - at;
+            const to = std.math.clamp(hi, at, at + p.len) - at;
+            b.add(l.mem.span(.{ .off = p.off + from, .len = to - from }));
+            at += p.len;
+        }
         return b;
     }
 
-    fn send(l: *Core, site: slab.Site, epoch: u32, parts: *Bytes, len: usize) Error!void {
+    fn send(l: *Core, k: usize, site: slab.Site, epoch: u32, parts: *Bytes, len: usize) Error!void {
         var wire: slab.Wire = .{ .site = @bitCast(site), .epoch = epoch, .len = @intCast(len) };
         // one call for the header and the parts: one burst on the wire
         var v: [4]std.posix.iovec = undefined;
@@ -346,99 +443,105 @@ pub const Core = struct {
                 m.iov = &v;
                 m.iovlen = @intCast(1 + parts.n);
             }
-            const r = sendmsg(l.out, &m, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+            const r = sendmsg(l.out[k], &m, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
             switch (step(r, false)) {
                 .moved => {
-                    const k: usize = @intCast(r);
-                    const h = @min(head, k);
-                    head -= h;
-                    parts.moved(k - h);
+                    const n: usize = @intCast(r);
+                    const of_head = @min(head, n);
+                    head -= of_head;
+                    parts.moved(n - of_head);
                     w = .{};
                 },
-                .idle => try l.turnOver(&w, 64, limit, site),
-                .closed => return l.fail(.peer, faultAt(site)),
-                .failed => return l.fail(.driver, faultAt(site)),
+                .idle => try l.turnOver(k, &w, 64, limit, site),
+                .closed => return l.fail(k, .peer, site),
+                .failed => return l.fail(k, .driver, site),
             }
         }
     }
 
-    fn receive(l: *Core, site: slab.Site, epoch: u32, parts: *Bytes, len: usize) Error!void {
+    /// `other`: raised from 0 once the message's other half has come.
+    fn receive(l: *Core, k: usize, site: slab.Site, epoch: u32, parts: *Bytes, len: usize, other: ?*std.atomic.Value(u32)) Error!void {
         const want: slab.Wire = .{ .site = @bitCast(site), .epoch = epoch, .len = @intCast(len) };
         var wire: slab.Wire = undefined;
         var head: Bytes = .{};
         head.add(std.mem.asBytes(&wire));
-        try l.fill(&head, l.late_ns, site);
+        try l.fill(k, &head, l.late_ns, site, other);
         if (!std.meta.eql(wire, want)) {
             const got: slab.Site = @bitCast(wire.site);
-            if (!l.down.load(.acquire)) std.log.warn("dsv41: card link: rank {d} expected kind {d} group {d} layer {d} of round {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round {d}, {d} bytes (magic {x})", .{
-                l.o.rank, @backingInt(site.kind), site.group, site.layer, epoch, len, @backingInt(got.kind), got.group, got.layer, wire.epoch, wire.len, wire.magic,
+            if (!l.down.load(.acquire)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round {d}, {d} bytes (magic {x})", .{
+                l.o.rank, k + 1, @backingInt(site.kind), site.group, site.layer, epoch, len, @backingInt(got.kind), got.group, got.layer, wire.epoch, wire.len, wire.magic,
             });
-            return l.fail(.mismatch, faultAt(site));
+            return l.fail(k, .mismatch, site);
         }
-        return l.fill(parts, l.o.progress_ns, site);
+        return l.fill(k, parts, l.o.progress_ns, site, null);
     }
 
-    /// Reads all of `b`; `first_ns` for its first byte.
-    fn fill(l: *Core, b: *Bytes, first_ns: u64, site: slab.Site) Error!void {
+    /// Reads all of `b`; `first_ns` for its first byte, or progress_ns from when `other` is seen up.
+    fn fill(l: *Core, k: usize, b: *Bytes, first_ns: u64, site: slab.Site, other: ?*std.atomic.Value(u32)) Error!void {
         var limit = first_ns;
+        var follows = other;
         var w: Wait = .{};
-        while (!b.done()) switch (recvSome(l.in, b)) {
+        while (!b.done()) switch (recvSome(l.in[k], b)) {
             .moved => {
                 limit = l.o.progress_ns;
                 w = .{};
+                follows = null;
             },
-            .idle => try l.turnOver(&w, 64, limit, site),
-            .closed => return l.fail(.peer, faultAt(site)),
-            .failed => return l.fail(.driver, faultAt(site)),
+            .idle => {
+                if (follows) |x| if (x.load(.monotonic) != 0) {
+                    limit = l.o.progress_ns;
+                    w = .{};
+                    follows = null;
+                };
+                try l.turnOver(k, &w, 64, limit, site);
+            },
+            .closed => return l.fail(k, .peer, site),
+            .failed => return l.fail(k, .driver, site),
         };
     }
 
     /// One turn of a wait that found nothing; every `every` turns it looks at the faults and the clock.
-    fn turnOver(l: *Core, w: *Wait, comptime every: u32, limit_ns: u64, site: slab.Site) Error!void {
+    fn turnOver(l: *Core, k: usize, w: *Wait, comptime every: u32, limit_ns: u64, site: slab.Site) Error!void {
         if (w.turns % every == 0) {
             if (l.down.load(.acquire)) return error.Aborted;
-            if (l.mem.failed()) { // another writer gave up: the peer must hear of it
-                l.hangUp();
-                return error.CollectiveFailed;
-            }
+            // another writer gave up: its line has the cause, the link's says what it waited for, and the peer must hear of it
+            if (l.mem.failed()) return l.fail(k, .stopped, site);
             const now = monotonicNs();
             if (w.t0 == 0) w.t0 = now;
-            if (now - w.t0 > limit_ns) return l.fail(.timeout, faultAt(site));
+            if (now - w.t0 > limit_ns) return l.fail(k, .timeout, site);
         }
         w.turns +%= 1;
         std.atomic.spinLoopHint();
     }
 
-    fn fail(l: *Core, why: slab.Why, at: slab.Fault) Error {
-        l.giveUp(why, at);
+    fn fail(l: *Core, k: usize, why: slab.Why, site: slab.Site) Error {
+        l.giveUp(k, why, site);
         return error.CollectiveFailed;
     }
 
-    /// The link's fault, unless this side already shut down, and the end of both sockets.
-    fn giveUp(l: *Core, why: slab.Why, at: slab.Fault) void {
+    /// The link's fault, unless this side already shut down or its line has one, and the end of all sockets. (The fault word has no room for
+    /// the cable: the line here names it.)
+    fn giveUp(l: *Core, k: usize, why: slab.Why, site: slab.Site) void {
         if (l.down.load(.acquire)) return;
-        var f = at;
-        f.why = why;
-        l.mem.fail(.link, f);
+        const at: slab.At = switch (site.kind) {
+            .x => .pub_x,
+            .part1 => .r1,
+            .taps => .taps,
+            .state => .state,
+            else => .none,
+        };
+        l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
+        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), @tagName(at), site.group, site.layer });
         l.hangUp();
     }
 
     fn hangUp(l: *Core) void {
         if (l.down.swap(true, .acq_rel)) return;
-        for ([_]c.fd_t{ l.out, l.in }) |fd| _ = c.shutdown(fd, linux.SHUT.RDWR);
+        for (0..l.cables) |k| for ([_]c.fd_t{ l.out[k], l.in[k] }) |fd| {
+            _ = c.shutdown(fd, linux.SHUT.RDWR);
+        };
     }
 };
-
-/// (`why` is set by fail)
-fn faultAt(site: slab.Site) slab.Fault {
-    return .{ .why = .driver, .at = switch (site.kind) {
-        .x => .pub_x,
-        .part1 => .r1,
-        .taps => .taps,
-        .state => .state,
-        else => .none,
-    }, .group = site.group, .layer = site.layer };
-}
 
 const Step = enum { moved, idle, closed, failed };
 

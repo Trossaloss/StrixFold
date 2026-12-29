@@ -18,10 +18,12 @@
 //! Checks. open, at every start: the size, the magic, the version, the header's and the index's hash, the sources' keys,
 //! and every tensor's name, dtype, shape and place against the layout: a truncated file, a damaged header or index, a
 //! missing tensor, another model's file; about 1 MB is read. File.check, at every start as each tensor is uploaded (its
-//! bytes are read then anyway): the tensor's own hash. fingerprint, at a start that has a rank cache open: whether the
-//! file was made from that cache's bytes; the content key cannot say it, it is the hash of the cache's index alone, and
-//! two packs of one layout share it. The tool's --verify mode reads every byte (verify), and with the two rank caches
-//! makes every tensor again from them and compares (compare).
+//! bytes are read then anyway): the tensor's own hash. fingerprint, at every start, by each rank on its own cache and
+//! compared with the header's two: whether the file was made from those caches; the content key cannot say it, it is the
+//! hash of the cache's index alone, and two packs of one layout share it. A fingerprint is a sample, places spread over
+//! every tensor: it tells another pack, not one changed value between them. Only the tool's --verify mode reads every
+//! byte of the file (verify), and only with the two rank caches does it prove that every tensor is what they give
+//! (compare).
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("../config.zig");
@@ -33,7 +35,8 @@ const DType = rank_cache.DType;
 const XxHash64 = std.hash.XxHash64;
 
 pub const magic = "TFDSCARD";
-pub const version = 1;
+/// 2: the fingerprints sample each source in several places (1: its first 4 KiB).
+pub const version = 2;
 /// A tensor's alignment in the data region, and so on the card.
 pub const alignment = 256;
 const page = 4096;
@@ -424,6 +427,10 @@ const Header = struct {
             return error.NotACardFile;
         }
         const v = std.mem.readInt(u32, in[8..12], .little);
+        if (v < version) {
+            why.set("format version {d}, older than this build's {d}: write the file again with this build's tool", .{ v, version });
+            return error.CardFileOld;
+        }
         if (v != version) {
             why.set("format version {d}, this build reads version {d}: write the file again with this build's tool", .{ v, version });
             return error.CardFileVersion;
@@ -631,8 +638,12 @@ pub fn sourceKey(path: []const u8, rank: u1) !Key {
     return base[prefix.len..][0..20].*;
 }
 
-/// The bytes of a source's start that go into its rank's fingerprint.
+/// The places of a source that go into its rank's fingerprint, the first at its start and the last at its end, and the
+/// bytes of each. A source no longer than all of them together is read whole.
+const print_places = 8;
 const print_bytes = 4096;
+/// Reads at once: a cold SSD answers many small reads in the time of a few.
+const print_threads = 16;
 
 /// Finds the rank's sources in its cache's index: their places, and the trellis widths.
 fn resolve(specs: []Spec, rank: u1, ix: *const rank_cache.Index, why: *Why) !void {
@@ -667,25 +678,70 @@ fn resolve(specs: []Spec, rank: u1, ix: *const rank_cache.Index, why: *Why) !voi
     }
 }
 
-fn printOf(io: Io, file: Io.File, specs: []const Spec, rank: u1) !u64 {
-    var h: XxHash64 = .init(0);
-    var buf: [print_bytes]u8 = undefined;
-    for (specs) |s| for (s.src) |x| if (x.rank == rank) {
-        const n: usize = @intCast(@min(buf.len, x.bytes));
-        if (try file.readPositionalAll(io, buf[0..n], x.offset) != n) return error.ShortRead;
-        h.update(buf[0..n]);
+/// One read of a fingerprint, and its hash.
+const Sample = struct { offset: u64, len: usize, hash: u64 = 0 };
+
+const Sampler = struct {
+    io: Io,
+    file: Io.File,
+    samples: []Sample,
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(p: *Sampler) void {
+        var buf: [print_places * print_bytes]u8 = undefined;
+        while (!p.failed.load(.monotonic)) {
+            const i = p.next.fetchAdd(1, .monotonic);
+            if (i >= p.samples.len) return;
+            const x = &p.samples[i];
+            const n = p.file.readPositionalAll(p.io, buf[0..x.len], x.offset) catch 0;
+            if (n != x.len) return p.failed.store(true, .monotonic);
+            x.hash = XxHash64.hash(0, buf[0..n]);
+        }
+    }
+};
+
+/// The hash of the samples' hashes, in the layout's order whichever thread read them. Scales both ranks hold count too.
+fn printOf(gpa: std.mem.Allocator, io: Io, file: Io.File, specs: []const Spec, rank: u1, why: *Why) !u64 {
+    var samples: std.ArrayList(Sample) = .empty;
+    defer samples.deinit(gpa);
+    for (specs) |s| for (0..s.src.len + 1) |i| {
+        const x = if (i < s.src.len) s.src[i] else if (s.twin) |t| t.* else continue;
+        if (x.rank != rank) continue;
+        if (x.bytes <= print_places * print_bytes) {
+            try samples.append(gpa, .{ .offset = x.offset, .len = @intCast(x.bytes) });
+        } else for (0..print_places) |k| {
+            try samples.append(gpa, .{ .offset = x.offset + (x.bytes - print_bytes) * k / (print_places - 1), .len = print_bytes });
+        }
     };
+    var p: Sampler = .{ .io = io, .file = file, .samples = samples.items };
+    var threads: [print_threads - 1]std.Thread = undefined;
+    var started: usize = 0;
+    // a thread that does not start leaves its reads to the others: this one takes part
+    for (&threads) |*t| {
+        t.* = std.Thread.spawn(.{}, Sampler.run, .{&p}) catch break;
+        started += 1;
+    }
+    p.run();
+    for (threads[0..started]) |t| t.join();
+    if (p.failed.load(.monotonic)) {
+        why.set("rank {d}'s cache cannot be read whole for its fingerprint", .{rank});
+        return error.ShortRead;
+    }
+    var h: XxHash64 = .init(0);
+    for (samples.items) |x| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, x.hash)));
     return h.final();
 }
 
-/// The fingerprint of a rank's open cache: the first 4 KiB of each tensor the card file takes from it (some 2,000 small
-/// reads). Equal to File.header.prints[rank] when the file was made from this cache's bytes.
+/// The fingerprint of rank `rank`'s open cache, from that cache alone, so each rank makes its own on its node: 4 KiB at
+/// each of eight places spread over every tensor the card file takes from it. Equal to File.header.prints[rank] when the
+/// file was made from this cache.
 pub fn fingerprint(gpa: std.mem.Allocator, io: Io, cache: Io.File, ix: *const rank_cache.Index, rank: u1, d: Dims, why: *Why) !u64 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const specs = try layout(arena.allocator(), d);
     try resolve(specs, rank, ix, why);
-    return printOf(io, cache, specs, rank);
+    return printOf(gpa, io, cache, specs, rank, why);
 }
 
 /// A limit on the bytes read and written a second, together (0: none).
@@ -757,7 +813,7 @@ pub const Sources = struct {
             };
             defer ix.deinit();
             try resolve(specs, rank, &ix, why);
-            out.prints[i] = try printOf(io, file, specs, rank);
+            out.prints[i] = try printOf(gpa, io, file, specs, rank, why);
         }
         out.arena = arena;
         return out;
@@ -966,22 +1022,19 @@ pub const WriteOptions = struct {
 };
 
 /// Writes the card file at `path` from the sources: under a dot name beside it, synced, then renamed. A good file made from
-/// these sources is kept as it is; a damaged card file is replaced; anything else under the name is refused.
+/// these sources is kept as it is; a damaged card file or one of an older version is replaced; anything else under the
+/// name is refused.
 pub fn write(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *const Sources, pace: *Pace, o: WriteOptions, why: *Why) !Outcome {
     var m: Maker = try .init(gpa, io, s, pace, null);
     defer m.deinit(gpa);
-    var outcome: Outcome = .written;
-    if (existing(gpa, io, path, d, s, &m, why)) |kept| {
-        if (kept) return .kept;
-    } else |err| switch (err) {
-        error.CardFileTruncated, error.CardFileDamaged => {
-            std.log.warn("{s}: {s}; writing it again", .{ path, why.text() });
-            why.len = 0;
-            outcome = .replaced;
-        },
-        else => return err,
-    }
+    if (try standing(gpa, io, path, d, s, &m, why) == .kept) return .kept;
+    why.len = 0;
+    return writeNew(gpa, io, path, d, s, &m, o, why);
+}
 
+/// write's second half: takes the partial name, which one run holds at a time, and looks at `path` again under it, since
+/// another run may have finished there after the first look.
+fn writeNew(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *const Sources, m: *Maker, o: WriteOptions, why: *Why) !Outcome {
     const folder = std.fs.path.dirname(path) orelse ".";
     var dir = Io.Dir.cwd().openDir(io, folder, .{}) catch |err| {
         why.set("cannot open the folder {s}: {t}", .{ folder, err });
@@ -998,6 +1051,10 @@ pub fn write(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *cons
     var renamed = false;
     defer if (!renamed) dir.deleteFile(io, partial) catch {};
     defer file.close(io);
+    const outcome = try standing(gpa, io, path, d, s, m, why);
+    if (outcome == .kept) return .kept;
+    if (outcome == .replaced) std.log.warn("{s}: {s}; replacing it", .{ path, why.text() });
+    why.len = 0;
 
     // the places first: the index's length does not depend on the hashes
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1038,7 +1095,7 @@ pub fn write(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *cons
         defer gpa.free(whole);
         var f = try File.open(gpa, io, whole, .{ .dims = d, .keys = .{ s.keys[0], s.keys[1] } }, why);
         defer f.close(io);
-        if (o.read_back) try f.verify(io, m.in, pace, why);
+        if (o.read_back) try f.verify(io, m.in, m.pace, why);
     }
     try dir.rename(partial, dir, base, io);
     renamed = true;
@@ -1051,6 +1108,15 @@ pub fn write(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *cons
         },
     };
     return outcome;
+}
+
+/// What a run finds under the name: a good file of these sources (kept), one to replace (`why` says what is wrong with
+/// it), or nothing (written). Any other file is an error.
+fn standing(gpa: std.mem.Allocator, io: Io, path: []const u8, d: Dims, s: *const Sources, m: *Maker, why: *Why) !Outcome {
+    return if (existing(gpa, io, path, d, s, m, why)) |kept| (if (kept) .kept else .written) else |err| switch (err) {
+        error.CardFileTruncated, error.CardFileDamaged, error.CardFileOld => .replaced,
+        else => err,
+    };
 }
 
 /// Whether the name already holds a good file of these sources (every byte checked); false when the name is free.
@@ -1105,7 +1171,7 @@ const Fake = struct {
     paths: [2][]const u8 = undefined,
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
 
-    const Change = struct { rank: u1 = 0, leave_out: ?[]const u8 = null, flip: ?[]const u8 = null, name: ?[]const u8 = null };
+    const Change = struct { rank: u1 = 0, leave_out: ?[]const u8 = null, flip: ?[]const u8 = null, flip_at: usize = 0, name: ?[]const u8 = null };
 
     fn init(f: *Fake) !void {
         f.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .arena = .init(std.testing.allocator) };
@@ -1146,7 +1212,7 @@ const Fake = struct {
                 for (0..len / 4) |_| try body.appendSlice(a, std.mem.asBytes(&@as(f32, @as(f16, @floatFromInt(rng.random().intRangeAtMost(i16, -2000, 2000))) / 512)));
             } else rng.random().bytes(try body.addManyAsSlice(a, len));
             if (c.flip) |k| if (std.mem.eql(u8, k, x.key)) {
-                body.items[at] ^= 1;
+                body.items[at + @min(c.flip_at, len - 1)] ^= 1;
             };
             try f.values.put(a, try std.fmt.allocPrint(a, "{d} {s}", .{ c.rank, x.key }), try a.dupe(u8, body.items[at..]));
             try index.writer.writeAll(", ");
@@ -1165,6 +1231,19 @@ const Fake = struct {
         try body.appendSlice(a, rank_cache.magic);
         try f.tmp.dir.writeFile(io, .{ .sub_path = name, .data = body.items });
         f.paths[c.rank] = try f.path(name);
+    }
+
+    /// A rank's fingerprint, made with no other rank's cache in the folder.
+    fn print(f: *Fake, rank: u1, why: *Why) !u64 {
+        const io = std.testing.io;
+        const other = std.fs.path.basename(f.paths[1 - rank]);
+        try f.tmp.dir.rename(other, f.tmp.dir, "away", io);
+        defer f.tmp.dir.rename("away", f.tmp.dir, other, io) catch {};
+        const cache = try Io.Dir.cwd().openFile(io, f.paths[rank], .{});
+        defer cache.close(io);
+        var ix = try rank_cache.open(std.testing.allocator, io, f.tmp.dir, std.fs.path.basename(f.paths[rank]));
+        defer ix.deinit();
+        return fingerprint(std.testing.allocator, io, cache, &ix, rank, small, why);
     }
 
     fn path(f: *Fake, name: []const u8) ![]const u8 {
@@ -1279,12 +1358,58 @@ test "a card file from two rank caches: halves joined, strips, conversions, look
     try t.expect(c.linear(2, .comp_wgate) != null and c.tensor(null, .norm) != null and c.tensor(null, .attn_norm) == null);
     for (c.tensors) |x| try t.expect(std.mem.indexOf(u8, x.name, "embed") == null);
 
-    // a start's fingerprint of its own cache
-    const cache = try Io.Dir.cwd().openFile(io, f.paths[0], .{});
-    defer cache.close(io);
-    var ix = try rank_cache.open(t.allocator, io, f.tmp.dir, std.fs.path.basename(f.paths[0]));
-    defer ix.deinit();
-    try t.expectEqual(c.header.prints[0], try fingerprint(t.allocator, io, cache, &ix, 0, small, &why));
+    // each rank's fingerprint of its own cache, the other's gone
+    for (0..2) |r| try t.expectEqual(c.header.prints[r], try f.print(@intCast(r), &why));
+    try t.expect(c.header.prints[0] != c.header.prints[1]);
+}
+
+test "a fingerprint sees a change at a source's start, end and between, on either rank" {
+    const t = std.testing;
+    var f: Fake = undefined;
+    try f.init();
+    defer f.deinit();
+    var why: Why = .{};
+    // fp32 [24, 1024]: 98,304 bytes, longer than all its places; the head's halves: 16 x 16 tiles of 192 bytes
+    const Case = struct { rank: u1, key: []const u8, len: usize };
+    for ([_]Case{
+        .{ .rank = 0, .key = "layers.0.hc_attn_fn|torch.float32", .len = 98304 },
+        .{ .rank = 1, .key = "head|(256, 512)|None|tr", .len = 49152 },
+        .{ .rank = 1, .key = "head|(256, 512)|None|suh", .len = 512 },
+    }) |x| {
+        try t.expectEqual(x.len, f.value(x.rank, x.key).len);
+        const good = try f.print(x.rank, &why);
+        const other = try f.print(1 - x.rank, &why);
+        for ([_]usize{ 0, (x.len - @min(x.len, print_bytes)) * 3 / 7 + 5, x.len - 1 }) |at| {
+            try f.put(.{ .rank = x.rank, .flip = x.key, .flip_at = at });
+            try t.expect(try f.print(x.rank, &why) != good);
+            try t.expectEqual(other, try f.print(1 - x.rank, &why));
+        }
+        try f.put(.{ .rank = x.rank });
+        try t.expectEqual(good, try f.print(x.rank, &why));
+    }
+}
+
+test "two runs that both found the name free: the second looks again and leaves the first one's file" {
+    const t = std.testing;
+    const io = t.io;
+    var f: Fake = undefined;
+    try f.init();
+    defer f.deinit();
+    var why: Why = .{};
+    _ = try f.write_(&why);
+    const inode = (try f.tmp.dir.statFile(io, "card.bin", .{})).inode;
+    for ([_]bool{ false, true }) |other| {
+        if (other) try f.put(.{ .rank = 1, .flip = "layers.0.attn.wo_a.slice.6|None|None|tr" });
+        var s: Sources = try .open(t.allocator, io, f.paths, small, &why);
+        defer s.close(io);
+        var pace: Pace = .init(io, 0);
+        var m: Maker = try .init(t.allocator, io, &s, &pace, null);
+        defer m.deinit(t.allocator);
+        const got = writeNew(t.allocator, io, try f.path("card.bin"), small, &s, &m, .{}, &why);
+        if (other) try t.expectError(error.CardFileOtherSource, got) else try t.expectEqual(Outcome.kept, try got);
+        try t.expectEqual(inode, (try f.tmp.dir.statFile(io, "card.bin", .{})).inode);
+        try t.expectError(error.FileNotFound, f.tmp.dir.statFile(io, ".card.bin.partial", .{}));
+    }
 }
 
 test "a good card file is kept, a damaged one replaced, any other refused; no partial file stays" {
@@ -1310,6 +1435,9 @@ test "a good card file is kept, a damaged one replaced, any other refused; no pa
         try t.expectError(error.CardFileDamaged, c.check(&c.tensors[c.tensors.len - 1], &why));
         try expectWhy(&why, "head.svh");
     }
+    try t.expectEqual(Outcome.replaced, try f.write_(&why));
+    // an older version's file
+    try f.damage(8, &.{version - 1}, null);
     try t.expectEqual(Outcome.replaced, try f.write_(&why));
     // the same layout, so the same key, with other weights
     try f.put(.{ .rank = 1, .flip = "layers.0.attn.wo_a.slice.6|None|None|tr" });
@@ -1352,7 +1480,8 @@ test "what open refuses: truncated, damaged, another version, another source, an
     }
     for ([_]struct { at: u64, bytes: []const u8, err: anyerror, says: []const u8 }{
         .{ .at = 0, .bytes = "X", .err = error.NotACardFile, .says = "not a card file" },
-        .{ .at = 8, .bytes = &.{version + 1}, .err = error.CardFileVersion, .says = "version 2, this build reads version 1" },
+        .{ .at = 8, .bytes = &.{version + 1}, .err = error.CardFileVersion, .says = "version 3, this build reads version 2" },
+        .{ .at = 8, .bytes = &.{version - 1}, .err = error.CardFileOld, .says = "version 1, older than this build's 2" },
         .{ .at = 70, .bytes = "x", .err = error.CardFileDamaged, .says = "header" },
         .{ .at = page + 40, .bytes = "~", .err = error.CardFileDamaged, .says = "index" },
     }) |x| {
