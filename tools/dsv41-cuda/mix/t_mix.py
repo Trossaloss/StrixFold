@@ -91,7 +91,7 @@ def launch(mod, st, site, how="site", rot=0, tap=False, inplace=False, poison=0x
     r, n = st.R, st.g.shape[0]
     x = Buf.of(st.x)
     b = dict(xo=x if inplace else Buf(r * WIDE * 2, poison), post=Buf.of(st.post), comb=Buf.of(st.comb), pre_out=Buf(r * 16, poison),
-             out=Buf(r * D * 2, poison), part=Buf(r * NB * 128, poison), cnt=Buf(64, 0), tap=Buf(r * 3 * D * 2, poison))
+             out=Buf(r * D * 2, poison), part=Buf(r * NB * 128, poison), cnt=Buf(128, 0), tap=Buf(r * 3 * D * 2, poison))
     g = [Buf.of(st.g[i]) for i in range(n)]
     ro = [Buf(r * D * 2, poison) for _ in range(rot)]
     pre = Buf.of(st.pre)
@@ -101,9 +101,9 @@ def launch(mod, st, site, how="site", rot=0, tap=False, inplace=False, poison=0x
              rot_s=K.P4(*[SUH_B[j].p for j in range(rot)]), rot_o=K.P4(*[v.p for v in ro]))
     mix = (r + 7) // 8 * 40
     if how == "site":
-        mod.run("hc_site", mix + r, a)
+        mod.run("hc_site", mix + 5 * r, a)
     else:
-        mod.run("hc_row", r, a)
+        mod.run("hc_row", 5 * r, a)
         a.x = b["xo"].p if n else x.p
         mod.run("hc_coef", mix, a)
     o = dict(pre=b["pre_out"].get((r, 4), np.float32), post=b["post"].get((r, 4), np.float32), comb=b["comb"].get((r, 4, 4), np.float32),
@@ -115,7 +115,7 @@ def launch(mod, st, site, how="site", rot=0, tap=False, inplace=False, poison=0x
         t = b["tap"].get((r, 3, D), np.uint16)
         o["tap"] = t[:, 1]
         assert (t[:, ::2] == poison * 257).all()
-    assert (b["cnt"].get((16,), np.int32) == 0).all(), "a counter is not zero"
+    assert (b["cnt"].get((32,), np.int32) == 0).all(), "a counter is not zero"
     return o
 
 
@@ -125,15 +125,17 @@ def same(a, b):
 
 def walk(mod, rng, rows, sites, n, hard=False):
     """The states a round meets: the streams start as real token embeddings and pass `sites` with random partials of
-    the streams' own size (hard: a few columns a thousand times larger, as massive activations are)."""
+    the embeddings' own size (hard: a few columns a thousand times larger, as massive activations are)."""
     e = W("embed.weight")[rng.integers(0, 129280, rows)]
     x = np.repeat(e[:, None], 4, 1)
     st = State(x, np.zeros((0, rows, D), np.float32), np.zeros((rows, 4), np.float32), np.zeros((rows, 4, 4), np.float32),
                np.tile(np.float32([1, 0, 0, 0]), (rows, 1)))
+    rms = np.sqrt((up(x) ** 2).mean((1, 2)))[:, None]
     for s in sites:
+        assert np.isfinite(up(st.x)).all() and np.isfinite(st.comb).all()
         yield s, st
         o = launch(mod, st, s)
-        size = np.sqrt((up(o["xo"]) ** 2).mean((1, 2)))[:, None] * np.exp(rng.standard_normal((rows, 1)) * .5)
+        size = rms * np.exp(rng.standard_normal((rows, 1)) * .5)
         g = rng.standard_normal((n, rows, D)) * size / np.sqrt(n)
         if hard:
             g[:, :, rng.integers(0, D, 3)] *= 1000
@@ -239,7 +241,7 @@ def t_same(mod):
         q = st.rows(list(range(r)))
         x, g = Buf.of(q.x), [Buf.of(v) for v in q.g]
         po, co = Buf.of(q.post), Buf.of(q.comb)
-        mod.run("hc_post", r, K.Hc(x=x.p, xo=x.p, g=K.P4(*[v.p for v in g]), post=po.p, comb=co.p, rows=r, np=4))
+        mod.run("hc_post", 5 * r, K.Hc(x=x.p, xo=x.p, g=K.P4(*[v.p for v in g]), post=po.p, comb=co.p, rows=r, np=4))
         good &= say(x.get((r, 4, D), np.uint16).tobytes() == launch(mod, q, s)["xo"].tobytes(), f"hc_post in place = hc_site's streams rows={r}")
     return good
 
@@ -314,7 +316,7 @@ def t_small(mod):
     ids = rng.integers(0, 4096, 16)
     for r in ROWS:
         i, h, p = Buf.of(ids[:r].astype(np.int64)), Buf(r * WIDE * 2, 0xff), Buf(r * 16, 0xff)
-        mod.run("embed_init", r, K.Embed(emb=emb.p, ids=i.p, h=h.p, pre=p.p, rows=r))
+        mod.run("embed_init", 5 * r, K.Embed(emb=emb.p, ids=i.p, h=h.p, pre=p.p, rows=r))
         want = np.repeat(W("embed.weight")[ids[:r]][:, None], 4, 1)
         good &= say(np.array_equal(h.get((r, 4, D), np.uint16), want) and (p.get((r, 4), np.float32) == [1, 0, 0, 0]).all(), f"embed_init rows={r}")
     x = bits(rng.standard_normal((16, 4, D)))
@@ -324,7 +326,7 @@ def t_small(mod):
         def f(idx):
             r = len(idx)
             b, p, o = Buf.of(x[idx]), Buf.of(pre[idx]), Buf(r * 2 * D * 2, 0xff)
-            mod.run(name, r, K.Collapse(h=b.p, pre=p.p, out=o.p, ld=2 * D, rows=r))
+            mod.run(name, 5 * r, K.Collapse(h=b.p, pre=p.p, out=o.p, ld=2 * D, rows=r))
             y = o.get((r, 2, D), np.uint16)
             assert (y[:, 1] == 0xffff).all()
             return dict(out=y[:, 0])
@@ -365,12 +367,39 @@ def t_small(mod):
     return good
 
 
+def t_order(mod):
+    """np 2, 3, 4 = np 1 with the partials summed beforehand in fp32, in mix_abi.h's order (the pair's for np 2 and 4)."""
+    good = True
+    for np_ in (2, 3, 4):
+        bad, other = [], 0
+        for s, st in walk(mod, np.random.default_rng(40 + np_), 3, sites_all()[::7], np_):
+            g = [v.astype(np.float32) for v in st.g]
+            if not g:   # (the walk's first site: nothing pending)
+                continue
+            y = post_sum(g)
+            bad += same(launch(mod, st, s), launch(mod, State(st.x, y[None], st.post, st.comb, st.pre), s))
+            if np_ == 4:
+                other += int((y != ((g[0] + g[1]) + g[2]) + g[3]).sum())
+        good &= say(not bad and (np_ < 4 or other > 0), f"the order of {np_} partials", bad=bad[:4], fp32_sums_another_order_changes=other)
+    return good
+
+
 BROKEN = {   # what a broken kernel looks like, and the test that must see it
-    "the ranks' order (np 4 left to right)": (("if (np == 4) s = add4(s, add4(q.g[2], q.g[3]));", "if (np == 4) s = add4(add4(s, q.g[2]), q.g[3]);"), t_accuracy),
+    "the ranks' order (np 4 left to right)": (("if (np == 4) s = add4(s, add4(q.g[2], q.g[3]));", "if (np == 4) s = add4(add4(s, q.g[2]), q.g[3]);"), t_order),
     "comb transposed": (("k.c[j] = gp<const float>(comb)[row * 16 + j * 4 + s];", "k.c[j] = gp<const float>(comb)[row * 16 + s * 4 + j];"), t_accuracy),
     "one Sinkhorn round fewer": (("for (int it = 1; it < a.iters; ++it)", "for (int it = 2; it < a.iters; ++it)"), t_accuracy),
-    "a tile of the dots lost": (("acc[m] = acc[m] + warp_sum(", "if (t < 3 || i < 2) acc[m] = acc[m] + warp_sum("), t_same),
+    "a tile of the dots lost": (("d[j][k] = fmaf(", "d[j][k] = k == 3 && i > 1 ? 0.f : fmaf("), t_same),
+    "a row's norm before its last chunk": (("last_of(a, ROW_CNT + row, NQ, last)) return;", "last_of(a, ROW_CNT + row, NQ - 1, last)) return;"), t_same),
 }
+
+
+def t_arch(mod):
+    """The sm_86 build run on this card: the sm_89 build's bits."""
+    m86, bad = K.Module(work=WORK, arch="86"), []
+    for r in ROWS:
+        for s, st in walk(mod, np.random.default_rng(r), r, sites_all()[::7], 4):
+            bad += same(launch(mod, st, s, rot=4, tap=True), launch(m86, st, s, rot=4, tap=True))
+    return say(not bad, "sm_86 build = sm_89 build", bad=bad[:4])
 
 
 def t_broken(_mod):
@@ -379,8 +408,12 @@ def t_broken(_mod):
     for name, (edit, test) in BROKEN.items():
         keep, FAILS = FAILS, []
         m = K.Module(work=WORK, edits=[edit])
-        res = test(m, [Site(0, 0), Site(0, 1), Site(1, 0)], (3,), "  broken") if test is t_accuracy else test(m)
+        try:
+            res = test(m, [Site(0, 0), Site(0, 1), Site(1, 0)], (3,), "  broken") if test is t_accuracy else test(m)
+        except AssertionError as e:   # (launch() found a counter not zero)
+            res = print("  broken:", e)
         FAILS = keep
+        K.ck(K.L.cuCtxSynchronize())
         good &= say(not res, f"broken variant seen: {name}")
     return good
 
@@ -388,7 +421,7 @@ def t_broken(_mod):
 if __name__ == "__main__":
     m = K.Module(work=WORK)
     want = sys.argv[3:]
-    for t in (t_accuracy, t_same, t_small, t_hip, t_broken):
+    for t in (t_accuracy, t_same, t_small, t_hip, t_order, t_arch, t_broken):
         if not want or t.__name__ in want:
             t(m)
     print("failures:", len(FAILS), FAILS[:10])

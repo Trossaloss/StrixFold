@@ -19,14 +19,14 @@ template <class T> __device__ __forceinline__ T* gp(uint64_t a) { return reinter
 __device__ __forceinline__ float lo_f(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi_f(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
 
-// fp32 -> bf16 bits, to nearest even; every NaN is 0x7fff (Triton's and the HIP kernels' conversion)
-__device__ __forceinline__ uint32_t bf16_rne(float f) {
-    const uint32_t u = __float_as_uint(f);
-    if (f != f) return 0x7fffu;
-    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+// fp32 -> bf16 in the high half, to nearest even. f comes out of arithmetic, so a NaN is NVIDIA's 0x7fffffff, which the signed
+// minimum keeps a NaN (0x7fff, Triton's and the HIP kernels'); every other value is below the minimum
+__device__ __forceinline__ uint32_t rne_hi(float f) {
+    const int u = min(__float_as_int(f), 0x7fff0000);
+    return (uint32_t)u + 0x7fffu + (((uint32_t)u >> 16) & 1u);
 }
 __device__ __forceinline__ uint2 pack(const float (&v)[4]) {
-    return make_uint2(bf16_rne(v[0]) | (bf16_rne(v[1]) << 16), bf16_rne(v[2]) | (bf16_rne(v[3]) << 16));
+    return make_uint2(__byte_perm(rne_hi(v[0]), rne_hi(v[1]), 0x7632), __byte_perm(rne_hi(v[2]), rne_hi(v[3]), 0x7632));
 }
 __device__ __forceinline__ void unpack(uint2 u, float (&v)[4]) {
     v[0] = lo_f(u.x); v[1] = hi_f(u.x); v[2] = lo_f(u.y); v[3] = hi_f(u.y);
@@ -38,6 +38,25 @@ __device__ __forceinline__ float exp_(float x) { return exp2f(fmaf(x, 1.44269502
 template <int O> __device__ __forceinline__ float xadd(float v) { return v + __shfl_xor_sync(ALL, v, O); }
 // a warp's sum in the HIP kernels' order (row_shr 8, 4, 2, 1, then the halves); every lane gets it
 __device__ __forceinline__ float warp_sum(float v) { return xadd<16>(xadd<1>(xadd<2>(xadd<4>(xadd<8>(v))))); }
+
+// Two sums' next tree level in one shuffle: lanes without bit O go on with a, lanes with it with b
+template <int O> __device__ __forceinline__ float two(float a, float b) {
+    const bool up = (threadIdx.x & O) != 0;
+    return (up ? b : a) + __shfl_xor_sync(ALL, up ? a : b, O);
+}
+// warp_sum of v[m][t], 12 sums in 13 shuffles, the same trees (so the same bits): lane l gets sum m = l & 3 (3: again 2),
+// t = (l >> 2) & 3
+__device__ __forceinline__ float warp_sum12(const float (&v)[3][4]) {
+    float b[3][2], c[3];
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        b[m][0] = two<8>(v[m][0], v[m][2]);
+        b[m][1] = two<8>(v[m][1], v[m][3]);
+        c[m] = two<4>(b[m][0], b[m][1]);
+    }
+    // lanes l & 1: sum 1; else l & 2: sum 2 (kept by both halves of the last level), else sum 0
+    return xadd<16>(two<1>(two<2>(c[0], c[2]), xadd<2>(c[1])));
+}
 
 // The post's inputs of one row's column quad: the partials and the old streams
 struct Quad { float4 g[4]; uint2 x[4]; };
@@ -75,25 +94,38 @@ __device__ __forceinline__ uint2 post_stream(const Coef& k, const float (&y)[4],
     return pack(v);
 }
 
-// EXL3's input rotation of a 128-column block held by a warp, a quad a lane (Triton's _rot128 bits), stored as fp16
+// A butterfly over lane bit O for two values: the lanes without the bit take a's pair (sum, difference), those with it b's
+template <int O> __device__ __forceinline__ void bfly(float& a, float& b) {
+    const bool up = (threadIdx.x & O) != 0;
+    const float mine = up ? b : a, other = __shfl_xor_sync(ALL, up ? a : b, O);
+    const float lo = up ? other : mine, hi = up ? mine : other;   // (the pair's value at the lower column first)
+    a = lo + hi;
+    b = lo - hi;
+}
+// EXL3's input rotation of a 128-column block held by a warp, a quad a lane (Triton's _rot128 bits: the butterflies in column bit
+// order), stored as fp16. Each lane butterfly also swaps its lane bit with one of the two bits of the place in the quad, so
+// lane l ends with columns l, l + 32, l + 64, l + 96. dst: the block's first column
 __device__ __forceinline__ void rot128_store(const float (&v)[4], uint2 sw, uint16_t* dst) {
     const float s0 = __half2float(__ushort_as_half(sw.x & 0xffffu)), s1 = __half2float(__ushort_as_half(sw.x >> 16));
     const float s2 = __half2float(__ushort_as_half(sw.y & 0xffffu)), s3 = __half2float(__ushort_as_half(sw.y >> 16));
     const float p1 = v[1] * s1, p3 = v[3] * s3;
     const float a0 = fmaf(v[0], s0, p1), a1 = fmaf(v[0], s0, -p1), a2 = fmaf(v[2], s2, p3), a3 = fmaf(v[2], s2, -p3);
-    float b[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
+    float b[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};   // place: column bits (0, 1)
+    bfly<1>(b[0], b[1]);   // place bit 0 <-> lane bit 0
+    bfly<1>(b[2], b[3]);
+    bfly<2>(b[0], b[2]);   // place bit 1 <-> lane bit 1
+    bfly<2>(b[1], b[3]);
+    bfly<4>(b[0], b[1]);
+    bfly<4>(b[2], b[3]);
+    bfly<8>(b[0], b[2]);
+    bfly<8>(b[1], b[3]);
+    bfly<16>(b[0], b[1]);
+    bfly<16>(b[2], b[3]);
+    // now the lane's bits are column bits 0, 1, 2, 3, 4 and place bits 1, 0 are column bits 5, 6
     const int lane = threadIdx.x & 31;
 #pragma unroll
-    for (int o = 1; o < 32; o <<= 1)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const float w = __shfl_xor_sync(ALL, b[e], o);
-            b[e] = (lane & o) ? w - b[e] : b[e] + w;
-        }
-    uint32_t h[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) h[e] = __half_as_ushort(__float2half_rn(b[e] * 0.08838834764831845f));
-    *reinterpret_cast<uint2*>(dst) = make_uint2(h[0] | (h[1] << 16), h[2] | (h[3] << 16));
+    for (int e = 0; e < 4; ++e)
+        dst[lane + 32 * ((e >> 1) + 2 * (e & 1))] = __half_as_ushort(__float2half_rn(b[e] * 0.08838834764831845f));
 }
 
 // 1 / rms of a row of n columns from each thread's share, summed in the HIP finish's order
@@ -105,52 +137,57 @@ __device__ __forceinline__ float rms_inv(float share, int n, float eps, float (&
     return 1.0f / sqrtf(t / (float)n + eps);
 }
 
-// One row: the post (np > 0), the collapse with pre_in, the norm, its rotations and the tap
-template <bool STORE_XO>
-__device__ __forceinline__ void row_block(const tf_ds_card_hc_args& a, int row, float (&sh)[8]) {
-    const int tid = threadIdx.x;
-    Quad q[NQ];
-    uint2 nw[NQ], cc[NQ];
+// 1024 columns of a row, all four streams: the post (np > 0), the tap and the collapse with pre_in, left in `out` before its norm
+__device__ __forceinline__ void chunk_block(const tf_ds_card_hc_args& a, int row, int c) {
+    const int col = c * 1024 + threadIdx.x * 4;
+    Quad q;
+    load_quad(a.g, a.np, a.x, row, col, q);
+    float pi[4], x[4][4], v[4];
 #pragma unroll
-    for (int c = 0; c < NQ; ++c) {
-        load_quad(a.g, a.np, a.x, row, c * 1024 + tid * 4, q[c]);
-        nw[c] = gp<const uint2>(a.nw)[c * 256 + tid];
+    for (int s = 0; s < 4; ++s) pi[s] = gp<const float>(a.pre_in)[row * 4 + s];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) unpack(q.x[j], x[j]);
+    if (a.np > 0) {
+        Coef k[4];
+        float y[4];
+        uint2 o[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) k[s] = load_coef(a.post, a.comb, row, s);
+        post_y(q, a.np, y);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) o[s] = post_stream(k[s], y, x);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + col) = o[s];
+            unpack(o[s], x[s]);
+        }
     }
-    float pi[4];
-    Coef k[4];
+    if (a.tap) {
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        pi[s] = gp<const float>(a.pre_in)[row * 4 + s];
-        if (a.np > 0) k[s] = load_coef(a.post, a.comb, row, s);
+        for (int e = 0; e < 4; ++e) v[e] = (((x[0][e] + x[1][e]) + x[2][e]) + x[3][e]) * 0.25f;
+        *reinterpret_cast<uint2*>(gp<uint16_t>(a.tap) + (int64_t)row * a.tap_ld + col) = pack(v);
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) v[e] = fmaf(pi[3], x[3][e], fmaf(pi[2], x[2][e], fmaf(pi[0], x[0][e], pi[1] * x[1][e])));
+    *reinterpret_cast<uint2*>(gp<uint16_t>(a.out) + (int64_t)row * D + col) = pack(v);
+}
+
+// The norm of a row whose collapse is in `out`, and its rotations, by one block
+__device__ __forceinline__ void norm_row(const tf_ds_card_hc_args& a, int row, float (&sh)[8]) {
+    const int tid = threadIdx.x;
+    uint2 nw[NQ], cc[NQ];
+    uint2* out = gp<uint2>(a.out) + (int64_t)row * (D / 4) + tid;
+#pragma unroll
+    for (int c = 0; c < NQ; ++c) {   // (volatile: other blocks of this launch wrote it)
+        const volatile uint2* p = out + c * 256;
+        cc[c].x = p->x;
+        cc[c].y = p->y;
+        nw[c] = gp<const uint2>(a.nw)[c * 256 + tid];
     }
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int c = 0; c < NQ; ++c) {
-        const int col = c * 1024 + tid * 4;
-        float x[4][4], v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) unpack(q[c].x[j], x[j]);
-        if (a.np > 0) {
-            float y[4];
-            uint2 o[4];
-            post_y(q[c], a.np, y);
-#pragma unroll
-            for (int s = 0; s < 4; ++s) o[s] = post_stream(k[s], y, x);
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                if (STORE_XO) *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + col) = o[s];
-                unpack(o[s], x[s]);
-            }
-        }
-        if (a.tap) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) v[e] = (((x[0][e] + x[1][e]) + x[2][e]) + x[3][e]) * 0.25f;
-            *reinterpret_cast<uint2*>(gp<uint16_t>(a.tap) + (int64_t)row * a.tap_ld + col) = pack(v);
-        }
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-            v[e] = fmaf(pi[3], x[3][e], fmaf(pi[2], x[2][e], fmaf(pi[0], x[0][e], pi[1] * x[1][e])));
-        cc[c] = pack(v);
+        float v[4];
         unpack(cc[c], v);
 #pragma unroll
         for (int e = 0; e < 4; ++e) acc[e] = fmaf(v[e], v[e], acc[e]);
@@ -163,10 +200,9 @@ __device__ __forceinline__ void row_block(const tf_ds_card_hc_args& a, int row, 
         unpack(nw[c], w);
 #pragma unroll
         for (int e = 0; e < 4; ++e) v[e] = w[e] * (v[e] * rinv);
-        cc[c] = pack(v);
-        gp<uint2>(a.out)[(int64_t)row * (D / 4) + c * 256 + tid] = cc[c];
+        out[c * 256] = cc[c] = pack(v);
     }
-#pragma unroll
+#pragma unroll 1
     for (int j = 0; j < 4; ++j) {
         if (!a.rot_s[j]) continue;
         uint2 sw[NQ];
@@ -176,48 +212,55 @@ __device__ __forceinline__ void row_block(const tf_ds_card_hc_args& a, int row, 
         for (int c = 0; c < NQ; ++c) {
             float v[4];
             unpack(cc[c], v);
-            rot128_store(v, sw[c], gp<uint16_t>(a.rot_o[j]) + (int64_t)row * D + c * 1024 + tid * 4);
+            rot128_store(v, sw[c], gp<uint16_t>(a.rot_o[j]) + (int64_t)row * D + c * 1024 + (tid >> 5) * 128);
         }
     }
 }
 
-// A row's coefficients from its 40 blocks' partial sums, by one warp (aux.hc_finish's Sinkhorn)
-__device__ __forceinline__ void sinkhorn_row(const tf_ds_card_hc_args& a, int row) {
-    const int lane = threadIdx.x & 31;
+// a / b, correctly rounded for the Sinkhorn's operands (a in [0, 2], b near 1: no scaling, no special cases)
+__device__ __forceinline__ float div_(float a, float b) {
+    float r;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(b));
+    r = fmaf(fmaf(-b, r, 1.f), r, r);
+    const float q = a * r;
+    return fmaf(fmaf(-q, b, a), r, q);
+}
+
+// The coefficients of row group g's rows from their 40 blocks' partial sums (aux.hc_finish's Sinkhorn), a warp a row
+__device__ __forceinline__ void sinkhorn_rows(const tf_ds_card_hc_args& a, int g) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, row = g * RB + w;
+    if (w >= RB || row >= a.rows) return;
+    const float *sc = gp<const float>(a.scale), base = lane < 24 ? gp<const float>(a.base)[lane] : 0.f, s0 = sc[0], s1 = sc[1], s2 = sc[2];
     // volatile: other blocks of this launch wrote them (never a line this SM's cache already held)
-    const volatile float* pr = gp<const volatile float>(a.part) + (int64_t)row * NB * 32;
-    const float s0 = gp<const float>(a.scale)[0], s1 = gp<const float>(a.scale)[1], s2 = gp<const float>(a.scale)[2];
-    const float base = lane < 24 ? gp<const float>(a.base)[lane] : 0.f;
-    float m[NB];
+    const volatile float* pr = gp<const volatile float>(a.part) + (int64_t)row * NB * 32 + min(lane, 24);
+    float m[NB], mix = 0.f;
 #pragma unroll
-    for (int b = 0; b < NB; ++b) m[b] = lane < 25 ? pr[b * 32 + lane] : 0.f;
-    float mix = 0.f;
+    for (int b = 0; b < NB; ++b) m[b] = pr[b * 32];
 #pragma unroll
     for (int b = 0; b < NB; ++b) mix = mix + m[b];
-    const float ss = __shfl_sync(ALL, mix, 24);
-    mix = mix * (1.0f / sqrtf(ss / (float)WIDE + a.eps));
+    mix = mix * (1.0f / sqrtf(__shfl_sync(ALL, mix, 24) / (float)WIDE + a.eps));
     const float pre_l = fmaf(s0, mix, base), post_l = __shfl_sync(ALL, fmaf(s1, mix, base), (lane & 3) + 4);
+    const float cl = __shfl_sync(ALL, fmaf(s2, mix, base), (lane & 15) + 8);   // lane i * 4 + j: comb[i][j]
     if (lane < 4) {
         gp<float>(a.pre_out)[row * 4 + lane] = 1.0f / (1.0f + exp_(-pre_l)) + a.hc_eps;
         gp<float>(a.post)[row * 4 + lane] = 2.0f * (1.0f / (1.0f + exp_(-post_l)));
     }
-    const float cl = __shfl_sync(ALL, fmaf(s2, mix, base), (lane & 15) + 8);   // lane i * 4 + j: comb[i][j]
     float cmax = fmaxf(cl, __shfl_xor_sync(ALL, cl, 2));
     cmax = fmaxf(cmax, __shfl_xor_sync(ALL, cmax, 1));
     const float ce = exp_(cl - cmax);
-    float comb = ce / xadd<1>(xadd<2>(ce)) + a.hc_eps;
-    comb = comb / (xadd<4>(xadd<8>(comb)) + a.hc_eps);
+    float comb = div_(ce, xadd<1>(xadd<2>(ce))) + a.hc_eps;
+    comb = div_(comb, xadd<4>(xadd<8>(comb)) + a.hc_eps);
     for (int it = 1; it < a.iters; ++it) {
-        comb = comb / (xadd<1>(xadd<2>(comb)) + a.hc_eps);
-        comb = comb / (xadd<4>(xadd<8>(comb)) + a.hc_eps);
+        comb = div_(comb, xadd<1>(xadd<2>(comb)) + a.hc_eps);
+        comb = div_(comb, xadd<4>(xadd<8>(comb)) + a.hc_eps);
     }
     if (lane < 16) gp<float>(a.comb)[row * 16 + lane] = comb;
 }
 
-// Up to 8 rows' dots of the 24 mixing rows with block b of the (posted) streams: a warp makes a row's block, then a warp
-// takes 3 mixing rows for every row. Sums as collect_hc_mix_part: 128 columns a tree, 4 trees in order.
-template <bool STORE_XO>
-__device__ __forceinline__ void mix_block(const tf_ds_card_hc_args& a, int g, int b, float (&xs)[RB][KB]) {
+// Up to 8 rows' dots of the 24 mixing rows with block b of the (posted) streams, and their sums of squares. The warps share
+// out the rows' 128-column tiles, two each at a time, and put them in xs; then a warp takes 3 mixing rows for every row.
+// Sums as collect_hc_mix_part: a tree over a tile's lanes, the 4 tiles in order.
+__device__ __forceinline__ void mix_block(const tf_ds_card_hc_args& a, int g, int b, float (&xs)[RB][KB], float (&ts)[RB][24][4]) {
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, s = b / 10, col = (b % 10) * KB + lane * 4;
     const int r0 = g * RB, nr = min(RB, a.rows - r0);
     float4 fw[4][3];
@@ -226,122 +269,137 @@ __device__ __forceinline__ void mix_block(const tf_ds_card_hc_args& a, int g, in
 #pragma unroll
         for (int m = 0; m < 3; ++m)
             fw[t][m] = *reinterpret_cast<const float4*>(gp<const float>(a.fn) + (3 * w + m) * WIDE + b * KB + t * 128 + lane * 4);
-    if (w < nr) {
-        const int row = r0 + w;
-        float sq[4] = {0.f, 0.f, 0.f, 0.f};
-        Quad q[4];
-        uint2 o[4];
-        if (a.np > 0) {
-            const Coef k = load_coef(a.post, a.comb, row, s);
+#pragma unroll 1
+    for (int h = 0; h < nr * 4; h += 16) {
+        Quad q[2];
+        Coef k[2];
+        uint2 o[2];
 #pragma unroll
-            for (int t = 0; t < 4; ++t) load_quad(a.g, a.np, a.x, row, col + t * 128, q[t]);
+        for (int i = 0; i < 2; ++i) {
+            const int item = h + w + 8 * i, row = r0 + (item >> 2), c = col + (item & 3) * 128;
+            if (item >= nr * 4) continue;
+            if (a.np > 0) {
+                k[i] = load_coef(a.post, a.comb, row, s);
+                load_quad(a.g, a.np, a.x, row, c, q[i]);
+            } else {
+                o[i] = *reinterpret_cast<const uint2*>(gp<const uint16_t>(a.x) + (int64_t)row * WIDE + s * D + c);
+            }
+        }
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
+        for (int i = 0; i < 2; ++i) {
+            const int item = h + w + 8 * i;
+            if (item >= nr * 4) continue;
+            if (a.np > 0) {
                 float x[4][4], y[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) unpack(q[t].x[j], x[j]);
-                post_y(q[t], a.np, y);
-                o[t] = post_stream(k, y, x);
-                if (STORE_XO) *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + col + t * 128) = o[t];
+                for (int j = 0; j < 4; ++j) unpack(q[i].x[j], x[j]);
+                post_y(q[i], a.np, y);
+                o[i] = post_stream(k[i], y, x);
             }
-        } else {
-#pragma unroll
-            for (int t = 0; t < 4; ++t)
-                o[t] = *reinterpret_cast<const uint2*>(gp<const uint16_t>(a.x) + (int64_t)row * WIDE + s * D + col + t * 128);
-        }
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
             float v[4];
-            unpack(o[t], v);
-            *reinterpret_cast<float4*>(&xs[w][t * 128 + lane * 4]) = make_float4(v[0], v[1], v[2], v[3]);
-#pragma unroll
-            for (int e = 0; e < 4; ++e) sq[e] = fmaf(v[e], v[e], sq[e]);
+            unpack(o[i], v);
+            *reinterpret_cast<float4*>(&xs[item >> 2][(item & 3) * 128 + lane * 4]) = make_float4(v[0], v[1], v[2], v[3]);
         }
-        // the sum of squares: columns 0..63 (lanes 0..15) and 64..127 each a tree, then the two
-        const float sp = xadd<1>(xadd<2>(xadd<4>(sq[0] + sq[1]))) + xadd<1>(xadd<2>(xadd<4>(sq[2] + sq[3])));
-        const float ss = xadd<16>(xadd<8>(sp));
-        if (lane == 0) gp<float>(a.part)[((int64_t)row * NB + b) * 32 + 24] = ss;
     }
     __syncthreads();
+    // lane l keeps mixing row 3 w + m of tile t: m 0 for l & 3 == 0, 1 for 1, 2 for 2
+    const int m = lane & 3, t = (lane >> 2) & 3;
     for (int i = 0; i < nr; ++i) {
-        float acc[3] = {0.f, 0.f, 0.f};
+        float d[3][4], sq[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const float4 x = *reinterpret_cast<const float4*>(&xs[i][t * 128 + lane * 4]);
+        for (int k = 0; k < 4; ++k) {
+            const float4 x = *reinterpret_cast<const float4*>(&xs[i][k * 128 + lane * 4]);
+            sq[0] = fmaf(x.x, x.x, sq[0]);
+            sq[1] = fmaf(x.y, x.y, sq[1]);
+            sq[2] = fmaf(x.z, x.z, sq[2]);
+            sq[3] = fmaf(x.w, x.w, sq[3]);
 #pragma unroll
-            for (int m = 0; m < 3; ++m) {
-                const float4 f = fw[t][m];
-                acc[m] = acc[m] + warp_sum(fmaf(f.x, x.x, f.y * x.y) + fmaf(f.z, x.z, f.w * x.w));
+            for (int j = 0; j < 3; ++j) {
+                const float4 f = fw[k][j];
+                d[j][k] = fmaf(f.x, x.x, f.y * x.y) + fmaf(f.z, x.z, f.w * x.w);
             }
         }
-        if (lane < 3) gp<float>(a.part)[((int64_t)(r0 + i) * NB + b) * 32 + 3 * w + lane] = lane == 0 ? acc[0] : lane == 1 ? acc[1] : acc[2];
+        const float v = warp_sum12(d);
+        if (lane < 16 && m < 3) ts[i][3 * w + m][t] = v;
+        if (w == i) {   // columns 0..63 (lanes 0..15) and 64..127 each a tree, then the two
+            const float ss = xadd<16>(xadd<8>(xadd<1>(xadd<2>(xadd<4>(sq[0] + sq[1]))) + xadd<1>(xadd<2>(xadd<4>(sq[2] + sq[3])))));
+            if (lane == 0) gp<float>(a.part)[((int64_t)(r0 + i) * NB + b) * 32 + 24] = ss;
+        }
+    }
+    __syncthreads();
+    for (int k = tid; k < nr * 24; k += NT) {
+        const float* v = ts[k / 24][k % 24];
+        gp<float>(a.part)[((int64_t)(r0 + k / 24) * NB + b) * 32 + k % 24] = (((0.f + v[0]) + v[1]) + v[2]) + v[3];
     }
 }
 
-// A block of row group g has finished its stores (and its reads of post / comb): the last of `want` makes the group's
-// coefficients and leaves the counter zero
-__device__ __forceinline__ void arrive(const tf_ds_card_hc_args& a, int g, int want, int& last) {
+// Everything this block did so far is seen by the block that gets true: the last of `want` to come to counter i, which it
+// leaves zero
+__device__ __forceinline__ bool last_of(const tf_ds_card_hc_args& a, int i, int want, int& last) {
+    int* c = gp<int>(a.cnt) + i;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(gp<int>(a.cnt) + g, 1) == want - 1;
+    if (threadIdx.x == 0) {
+        last = atomicAdd(c, 1) == want - 1;
+        if (last) *c = 0;
+    }
     __syncthreads();
-    if (!last) return;
+    const bool l = last != 0;
     __threadfence();
-    const int w = threadIdx.x >> 5, row = g * RB + w;
-    if (row < a.rows && w < RB) sinkhorn_row(a, row);
-    if (threadIdx.x == 0) gp<int>(a.cnt)[g] = 0;
+    __syncthreads();
+    return l;
 }
+constexpr int ROW_CNT = TF_DS_CARD_MIX_ROWS / RB;   // cnt: the row groups' counters, then the rows'
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_hc_site(tf_ds_card_hc_args a) {
+extern "C" __global__ __launch_bounds__(NT, 2) void tf_ds_card_hc_site(tf_ds_card_hc_args a) {
     __shared__ __align__(16) float xs[RB][KB];
+    __shared__ float ts[RB][24][4];
     __shared__ float sh[8];
     __shared__ int last;
-    const int nmix = (int)gridDim.x - a.rows, bid = blockIdx.x;
-    int g;
+    const int nmix = (int)gridDim.x - NQ * a.rows, bid = blockIdx.x, row = (bid - nmix) / NQ;
+    const int g = bid < nmix ? bid / NB : row / RB, want = NB + min(RB, a.rows - g * RB);
     if (bid < nmix) {
-        g = bid / NB;
-        mix_block<false>(a, g, bid % NB, xs);
+        mix_block(a, g, bid % NB, xs, ts);
     } else {
-        g = (bid - nmix) / RB;
-        row_block<true>(a, bid - nmix, sh);
+        chunk_block(a, row, (bid - nmix) % NQ);
+        if (!last_of(a, ROW_CNT + row, NQ, last)) return;
     }
-    arrive(a, g, NB + min(RB, a.rows - g * RB), last);
+    // the group's 40 blocks have stored their sums and its rows' blocks have read post / comb: the last overwrites them
+    if (last_of(a, g, want, last)) sinkhorn_rows(a, g);
+    if (bid >= nmix) norm_row(a, row, sh);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_hc_row(tf_ds_card_hc_args a) {
     __shared__ float sh[8];
-    row_block<true>(a, blockIdx.x, sh);
+    __shared__ int last;
+    const int row = blockIdx.x / NQ;
+    chunk_block(a, row, blockIdx.x % NQ);
+    if (last_of(a, ROW_CNT + row, NQ, last)) norm_row(a, row, sh);
 }
 
 // a.np is ignored: the streams are x
-extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_hc_coef(tf_ds_card_hc_args a) {
+extern "C" __global__ __launch_bounds__(NT, 2) void tf_ds_card_hc_coef(tf_ds_card_hc_args a) {
     __shared__ __align__(16) float xs[RB][KB];
+    __shared__ float ts[RB][24][4];
     __shared__ int last;
     a.np = 0;
     const int g = blockIdx.x / NB;
-    mix_block<false>(a, g, blockIdx.x % NB, xs);
-    arrive(a, g, NB, last);
+    mix_block(a, g, blockIdx.x % NB, xs, ts);
+    if (last_of(a, g, NB, last)) sinkhorn_rows(a, g);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_hc_post(tf_ds_card_hc_args a) {
-    const int row = blockIdx.x, tid = threadIdx.x;
-    Coef k[4];
+    const int row = blockIdx.x / NQ, col = (blockIdx.x % NQ) * 1024 + threadIdx.x * 4;
+    Quad q;
+    load_quad(a.g, a.np, a.x, row, col, q);
+    float x[4][4], y[4];
 #pragma unroll
-    for (int s = 0; s < 4; ++s) k[s] = load_coef(a.post, a.comb, row, s);
-    Quad q[NQ];
+    for (int j = 0; j < 4; ++j) unpack(q.x[j], x[j]);
+    post_y(q, a.np, y);
 #pragma unroll
-    for (int c = 0; c < NQ; ++c) load_quad(a.g, a.np, a.x, row, c * 1024 + tid * 4, q[c]);
-#pragma unroll
-    for (int c = 0; c < NQ; ++c) {
-        float x[4][4], y[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) unpack(q[c].x[j], x[j]);
-        post_y(q[c], a.np, y);
-#pragma unroll
-        for (int s = 0; s < 4; ++s)
-            *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + c * 1024 + tid * 4) = post_stream(k[s], y, x);
-    }
+    for (int s = 0; s < 4; ++s)
+        *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + col) = post_stream(load_coef(a.post, a.comb, row, s), y, x);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_rmsnorm(tf_ds_card_rmsnorm_args a) {
@@ -378,43 +436,34 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_rmsnorm(tf_ds_card_r
                 if (c * 256 + tid < n4) {   // (d is a multiple of 128: a warp in or out as one)
                     unpack(x[c], v);
                     rot128_store(v, gp<const uint2>(a.rot_s[j])[c * 256 + tid],
-                                 gp<uint16_t>(a.rot_o[j]) + (int64_t)row * a.d + c * 1024 + tid * 4);
+                                 gp<uint16_t>(a.rot_o[j]) + (int64_t)row * a.d + c * 1024 + (tid >> 5) * 128);
                 }
 }
 
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_embed_init(tf_ds_card_embed_args a) {
-    const int row = blockIdx.x, tid = threadIdx.x;
+    const int row = blockIdx.x / NQ, c = blockIdx.x % NQ, tid = threadIdx.x;
     const uint2* e = gp<const uint2>(a.emb) + gp<const int64_t>(a.ids)[row] * (D / 4);
     uint2* h = gp<uint2>(a.h) + (int64_t)row * D;
-    uint2 v[NQ];
+    const uint2 v = e[c * 256 + tid];
 #pragma unroll
-    for (int c = 0; c < NQ; ++c) v[c] = e[c * 256 + tid];
-#pragma unroll
-    for (int c = 0; c < NQ; ++c)
-#pragma unroll
-        for (int s = 0; s < 4; ++s) h[s * (D / 4) + c * 256 + tid] = v[c];
-    if (tid < 4) gp<float>(a.pre)[row * 4 + tid] = tid == 0 ? 1.f : 0.f;
+    for (int s = 0; s < 4; ++s) h[s * (D / 4) + c * 256 + tid] = v;
+    if (c == 0 && tid < 4) gp<float>(a.pre)[row * 4 + tid] = tid == 0 ? 1.f : 0.f;
 }
 
 template <bool TAP>
 __device__ __forceinline__ void collapse_block(const tf_ds_card_collapse_args& a) {
-    const int row = blockIdx.x, tid = threadIdx.x;
-    const uint2* h = gp<const uint2>(a.h) + (int64_t)row * D;
-    float p[4] = {0.f, 0.f, 0.f, 0.f};
-    if (!TAP)
+    const int row = blockIdx.x / NQ, col = (blockIdx.x % NQ) * 1024 + threadIdx.x * 4;
+    float p[4] = {0.f, 0.f, 0.f, 0.f}, x[4][4], v[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) p[j] = gp<const float>(a.pre)[row * 4 + j];
-#pragma unroll
-    for (int c = 0; c < NQ; ++c) {
-        float x[4][4], v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) unpack(h[j * (D / 4) + c * 256 + tid], x[j]);
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-            v[e] = TAP ? (((x[0][e] + x[1][e]) + x[2][e]) + x[3][e]) * 0.25f
-                       : fmaf(p[3], x[3][e], fmaf(p[2], x[2][e], fmaf(p[0], x[0][e], p[1] * x[1][e])));
-        *reinterpret_cast<uint2*>(gp<uint16_t>(a.out) + (int64_t)row * a.ld + c * 1024 + tid * 4) = pack(v);
+    for (int j = 0; j < 4; ++j) {
+        if (!TAP) p[j] = gp<const float>(a.pre)[row * 4 + j];
+        unpack(gp<const uint2>(a.h)[(int64_t)row * D + j * (D / 4) + col / 4], x[j]);
     }
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+        v[e] = TAP ? (((x[0][e] + x[1][e]) + x[2][e]) + x[3][e]) * 0.25f
+                   : fmaf(p[3], x[3][e], fmaf(p[2], x[2][e], fmaf(p[0], x[0][e], p[1] * x[1][e])));
+    *reinterpret_cast<uint2*>(gp<uint16_t>(a.out) + (int64_t)row * a.ld + col) = pack(v);
 }
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_tap(tf_ds_card_collapse_args a) { collapse_block<true>(a); }
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_collapse(tf_ds_card_collapse_args a) { collapse_block<false>(a); }

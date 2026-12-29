@@ -23,7 +23,7 @@
 #define TF_DS_CARD_MIX_BLOCK 256   /* threads a block, every kernel here */
 #define TF_DS_CARD_MIX_ROWS 16     /* most rows of a launch */
 #define TF_DS_CARD_HC_PART_BYTES(rows) ((uint64_t)(rows) * 40 * 32 * 4)   /* part: scratch, as the HIP kernels' */
-#define TF_DS_CARD_HC_CNT_BYTES 64 /* cnt: scratch, zeroed once when allocated; every launch leaves it zero */
+#define TF_DS_CARD_HC_CNT_BYTES 128 /* cnt: scratch, zeroed once when allocated; every launch leaves it zero */
 
 typedef struct {
     uint64_t x;            /* bf16 [R, 4, D]  the streams */
@@ -54,13 +54,13 @@ typedef struct {
     int32_t rows, d, pad0;
 } tf_ds_card_rmsnorm_args;
 
-/* embed_init: h [R, 4, D] = the token's row in every stream, pre [R, 4] = 1, 0, 0, 0. emb may be host-mapped. grid R. */
+/* embed_init: h [R, 4, D] = the token's row in every stream, pre [R, 4] = 1, 0, 0, 0. emb may be host-mapped. grid hc_post_grid. */
 typedef struct {
     uint64_t emb, ids, h, pre; /* bf16 [V, D], int64 [R], bf16, fp32 */
     int32_t rows, pad0;
 } tf_ds_card_embed_args;
 
-/* tap: out [R, ld] = the mean of the 4 streams; collapse: out [R, ld] = sum_j pre[j] h_j. grid R. */
+/* tap: out [R, ld] = the mean of the 4 streams; collapse: out [R, ld] = sum_j pre[j] h_j. grid hc_post_grid. */
 typedef struct {
     uint64_t h, pre, out; /* bf16 [R, 4, D], fp32 [R, 4] (collapse), bf16 */
     int64_t ld;
@@ -79,8 +79,9 @@ typedef struct {
 /* Launch geometry: grid.x (grid.y = grid.z = 1). */
 #define TF_DS_CARD_HC_RB 8
 static inline uint32_t tf_ds_card_hc_coef_grid(int32_t rows) { return (uint32_t)((rows + TF_DS_CARD_HC_RB - 1) / TF_DS_CARD_HC_RB) * 40u; }
-static inline uint32_t tf_ds_card_hc_site_grid(int32_t rows) { return tf_ds_card_hc_coef_grid(rows) + (uint32_t)rows; }
-static inline uint32_t tf_ds_card_hc_row_grid(int32_t rows) { return (uint32_t)rows; }
-static inline uint32_t tf_ds_card_hc_post_grid(int32_t rows) { return (uint32_t)rows; }
+static inline uint32_t tf_ds_card_hc_site_grid(int32_t rows) { return tf_ds_card_hc_coef_grid(rows) + 5u * (uint32_t)rows; }
+static inline uint32_t tf_ds_card_hc_row_grid(int32_t rows) { return 5u * (uint32_t)rows; }
+/* hc_post, embed_init, tap, collapse */
+static inline uint32_t tf_ds_card_hc_post_grid(int32_t rows) { return 5u * (uint32_t)rows; }
 
 #endif
