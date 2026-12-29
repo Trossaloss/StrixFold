@@ -6,8 +6,9 @@
 //! their place. igpu, state and rounds are plain functions: the stubs below fix their signatures; the real ones live in
 //! card/igpu.zig, card/state.zig and card/forward.zig, each with `comptime { api.same(@This(), api.igpu); }`.
 //!
-//! Threads. ONE host thread per rank (the one that runs Model.verify) makes every call here. Besides it there are only
-//! the link's threads, which touch the slab and the socket, never a GPU driver.
+//! Threads. ONE host thread per rank (the one that runs Model.verify) makes every call here. Besides it there are
+//! the link's threads, which touch the slab and the socket, never a GPU driver, and the card's one, which queues a
+//! round's launches and nothing else: they take 2 ms, and the iGPU must start beside them.
 //!
 //! Errors. A failure once a round is published ends the pair: write the slab fault (slab.fail) so every waiter returns,
 //! then return error.CollectiveFailed, which lanes.zig's broken() and ended() already take. An error before publish()
@@ -31,14 +32,16 @@ pub const Card = struct {
 
     pub const Dir = enum { from_card, to_card };
     pub const VTable = struct {
-        /// The whole round queued on both streams: embedding, 40 layers a group, taps, head. Waits for nothing. Call after
+        /// Hands the whole round to the card's thread, which queues it on both streams (embedding, 40 layers a group, taps, head),
+        /// and returns at once: a launch refused there is a slab fault by .host, logged by name, and check's error. Call after
         /// slab.publish and after the embedding rows are in the slab; the Engram rows may still be on their way (their
-        /// flags hold the card's Engram layers back). d is only read during the call. Nothing may be loaded or
+        /// flags hold the card's Engram layers back). d is copied. Nothing may be loaded or
         /// allocated here: a module load behind a waiting kernel hangs.
         queueRound: *const fn (ptr: *anyopaque, d: *const Desc) anyerror!void,
-        /// Blocks until both streams are idle. Bounded, because every kernel's wait is.
+        /// Blocks until everything is queued and both streams are idle. Bounded, because every kernel's wait is.
         finish: *const fn (ptr: *anyopaque) anyerror!void,
-        /// After finish: a driver error or a kernel's own err word since the last check (also as a slab fault, by .card).
+        /// After finish: a driver error, a refused launch, a kernel's own err word, or a NaN or infinite logit
+        /// since the last check (also as a slab fault, by .host), each named on a line.
         check: *const fn (ptr: *anyopaque) coll.Error!void,
         /// After finish of a .candidates round whose rows carry a NaN flag: the round's logits [rows, vocab] to
         /// slab.logits_off. They stay on the card until the next queueRound. Blocks.
@@ -84,6 +87,7 @@ pub const CardOptions = struct {
     context: usize, // the most positions a stream reaches (the RoPE tables, which need 17 rows more; the index's buckets)
     tables: []const u8, // the directory of rope-{plain,compressed}-{cos,sin}.f32 (Options.kit_dir)
     print: ?u64, // cache.fingerprint of rank 0's open cache, which the file must name; null: a test without the caches
+    print1: ?u64 = null,
     engram: bool = true, // false: a test without the Engram layers' weights
 };
 /// card.zig's `open`, given to the model by the server's root (as Options.open_coll). It registers `mem` with CUDA, loads every
