@@ -48,6 +48,7 @@ pub const round = @import("round.zig");
 pub const capture = @import("capture.zig");
 pub const card = @import("card/api.zig");
 pub const card_state = @import("card/state.zig");
+pub const card_rounds = @import("card/forward.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
