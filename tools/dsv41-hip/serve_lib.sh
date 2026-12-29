@@ -277,7 +277,7 @@ serve_card_load() {
   [ -z "$CARD_CHECK" ] || [ "$SERVE_PORT" != 8731 ] || die "CARD_CHECK is a test setting: refused on port $SERVE_PORT"
   # libcuda and the joined weight file, on rank 0's box
   CARD_LIB=${CARD_LIB:-/usr/local/lib/strixfold-card/driver/lib/libcuda.so.1}
-  CARD_WEIGHTS=${CARD_WEIGHTS:-'$HOME/models/tf-port/card-nixlab1214-31507125/card.bin'}
+  CARD_WEIGHTS=${CARD_WEIGHTS:-'$HOME/models/tf-port/card-nixlab1214-31507125/card2.bin'}
   for v in CARD_LIB CARD_WEIGHTS; do
     eval "$v=\"${!v}\""
     [[ ${!v} = /* ]] || die "$v must be an absolute path, not ${!v}"

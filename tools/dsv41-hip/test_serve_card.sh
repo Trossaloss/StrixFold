@@ -58,7 +58,7 @@ check() {
   if [ "$good" = 1 ]; then ok "$name"; else bad "$name (status $st)" "$out"; fi
 }
 
-w=$HOME/models/tf-port/card-nixlab1214-31507125/card.bin
+w=$HOME/models/tf-port/card-nixlab1214-31507125/card2.bin
 for r in 0 1; do
   check "nothing exported by default, the shell's own CARD ignored (rank $r)" 0 "ENV TF_DS_AUX=.*" ".*(CARD|card).*" $r
   check "CARD=0 exports nothing whatever the other keys say (rank $r)" 0 "ENV TF_DS_AUX=.*" ".*(CARD|card).*" $r CARD=0 CARD_LIB=x CARD_PORT=x CARD_SEND_CPU=1 HEAD_ARGMAX=check
