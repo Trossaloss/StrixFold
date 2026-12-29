@@ -12,7 +12,7 @@
  *                                                has the kernel's K2; at most TF_DS_EXL3_GMAX (8) layers, M = 1..16 rows.
  *   tf_ds_card_glinear_pair_k<K2>(tf_ds_card_pair_args, int32_t* ctl)   K2 10, 12: a group and, last in the args, the linear
  *                                                that reads the rows its folds rotate (wo_a 0-7 then wo_b), one launch.
- *                                                Every layer of it needs K splits (tf_ds_card_dense_sk > 1); same grid,
+ *                                                Only where tf_ds_card_pair_ok says so, else two launches; same grid,
  *                                                block, shared memory and Z as glinear. ctl: int32 [TF_DS_CARD_PAIR_CTL],
  *                                                zero before the first launch, left zero; not shared by overlapping launches.
  * Trellis words are weights.zig's strips layout: int32 [N / 128][K / 16][8 tiles][4 K2 words].
@@ -21,6 +21,12 @@
  * 1280 x 32768, wo_b 8192 x 5120, shared w1 / w3 5120 x 2304, w2 2304 x 5120, engram.wkv 6144 x 25600, head 5120 x
  * 129280). A K-split tensor (wo_b, w2, engram.wkv) then needs no sum of two partial outputs. The halves also work as two
  * layers of one launch; for K-split tensors the caller then adds the two fp32 outputs.
+ *
+ * Limits. K a multiple of 128 for rot_many and of 16 for the linears, N a multiple of 128. fp16 / bf16 rows are read and
+ * written 8 bytes at a time and fp32 rows 16: x, y, rxh, suh, svh, bias start on such a boundary and ldx (rot_many), ldy,
+ * ldr, roff are multiples of 4; a linear's xh and its row stride need 4 bytes, T 16. RoPE: rhd and rrd multiples of 4. A
+ * pair: tf_ds_card_pair_ok. The add helpers refuse a layer outside the shape and stride limits by making the grid (or
+ * warps) negative, which the driver rejects at the launch; the _ok functions, called on the finished args, check it all.
  *
  * Scratch: Z, fp32, tf_ds_card_dense_z_floats() of the launch, 128-byte aligned, no initial value; counters, int32
  * [N / 128] a layer, zero before the first launch ever, left zero by every launch. Two launches that may overlap in time
@@ -77,6 +83,48 @@ TF_DS_CARD_FN int64_t tf_ds_card_dense_z_floats(int K, int N, int M) {
     return sk > 1 ? (int64_t)sk * M * N : 0;
 }
 
+/* The guards (Limits, above). */
+#define TF_DS_CARD_REFUSED (-(1 << 30)) /* a grid no launch accepts, also after further adds and rot_many's / 4 */
+TF_DS_CARD_FN int tf_ds_card_wide(int dt) { return dt == TF_DS_CARD_F32 ? 16 : 8; } /* bytes of four values */
+TF_DS_CARD_FN int tf_ds_card_rot_layer_ok(int M, int K, uint64_t x, int64_t ldx, int x_dtype, uint64_t suh, uint64_t xh) {
+    return M >= 1 && M <= TF_DS_CARD_DENSE_ROWS && K > 0 && K % 128 == 0 && x % tf_ds_card_wide(x_dtype) == 0 &&
+           (M == 1 || ldx % 4 == 0) && suh % 8 == 0 && xh % 8 == 0;
+}
+TF_DS_CARD_FN int tf_ds_card_glayer_ok(const tf_ds_exl3_glayer* l, int M) {
+    if (M < 1 || M > TF_DS_CARD_DENSE_ROWS || l->K <= 0 || l->K % 16 || l->N <= 0 || l->N % 128) return 0;
+    if (l->SK < 1 || l->K / 16 % l->SK) return 0;
+    if (l->T % 16 || l->xh % 4 || l->svh % 8 || l->bias % 8 || l->y % tf_ds_card_wide(l->y_dtype)) return 0;
+    if (M > 1 && (l->ldx % 2 || l->ldy % 4)) return 0;
+    if (l->rcos && (l->rhd <= 0 || l->rhd % 4 || l->rrd <= 0 || l->rrd % 4 || l->rrd > l->rhd)) return 0;
+    if (l->rsuh && (l->rsuh % 8 || l->rxh % 8 || l->roff % 4 || (M > 1 && l->ldr % 4))) return 0;
+    return 1;
+}
+TF_DS_CARD_FN int tf_ds_card_glinear_ok(const tf_ds_exl3_gargs* a) {
+    if (a->n < 1 || a->n > TF_DS_EXL3_GMAX) return 0;
+    for (int i = 0; i < a->n; ++i)
+        if (!tf_ds_card_glayer_ok(&a->l[i], a->M) || a->l[i].stride_k != a->l[0].stride_k) return 0;
+    return 1;
+}
+/* Whether one launch can run a group and the linear reading its rows: the writers have split partials (a block without them
+ * counts nothing) and rotate exactly the rows the reader takes, every column once; each split of the reader starts and
+ * ends on their blocks of 128 columns. */
+TF_DS_CARD_FN int tf_ds_card_pair_ok(const tf_ds_card_pair_args* a) {
+    if (a->n < 2 || a->n > TF_DS_CARD_PAIR_MAX) return 0;
+    const tf_ds_exl3_glayer* r = &a->l[a->n - 1];
+    int cols = 0;
+    for (int i = 0; i < a->n; ++i) {
+        const tf_ds_exl3_glayer* w = &a->l[i];
+        if (!tf_ds_card_glayer_ok(w, a->M) || w->stride_k != r->stride_k) return 0;
+        if (w == r) break;
+        if (w->SK < 2 || !w->rsuh || w->rxh != r->xh || (a->M > 1 && w->ldr != r->ldx)) return 0;
+        if (w->roff < 0 || w->roff % 128 || w->roff + w->N > r->K) return 0;
+        for (int j = 0; j < i; ++j)
+            if (w->roff < a->l[j].roff + a->l[j].N && a->l[j].roff < w->roff + w->N) return 0;
+        cols += w->N;
+    }
+    return cols == r->K && r->K / r->SK % 128 == 0 && r->SK <= TF_DS_CARD_PAIR_CTL - 2;
+}
+
 /* Appends a layer to a glinear launch (start from a zeroed args). grid: the launch's blocks so far (start 0), its grid.x
  * at the end. z: the launch's scratch, advanced past this layer's part. Returns the layer, for the optional folds:
  *   bias                              fp16 [N]
@@ -92,7 +140,7 @@ TF_DS_CARD_FN tf_ds_exl3_glayer* tf_ds_card_glayer_set(tf_ds_exl3_glayer* l, int
     l->stride_nb = (int64_t)(K / 16) * 8 * 4 * K2;
     l->K = K; l->N = N; l->SK = tf_ds_card_dense_sk(K, N);
     l->first = *grid;
-    *grid += N / 128 * l->SK;
+    *grid = *grid >= 0 && tf_ds_card_glayer_ok(l, M) ? *grid + N / 128 * l->SK : TF_DS_CARD_REFUSED;
     if (l->SK > 1) { l->Z = *z; *z += (uint64_t)tf_ds_card_dense_z_floats(K, N, M) * 4; }
     return l;
 }
@@ -121,7 +169,7 @@ TF_DS_CARD_FN void tf_ds_card_rot_add(tf_ds_exl3_rargs* a, int* warps, int M, in
     a->M = M;
     l->x = x; l->suh = suh; l->xh = xh; l->ldx = ldx; l->x_dtype = x_dtype; l->K = K;
     l->first = *warps;
-    *warps += M * (K / 128);
+    *warps = *warps >= 0 && tf_ds_card_rot_layer_ok(M, K, x, ldx, x_dtype, suh, xh) ? *warps + M * (K / 128) : TF_DS_CARD_REFUSED;
 }
 
 #endif

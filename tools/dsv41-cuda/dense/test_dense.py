@@ -1,18 +1,19 @@
-"""The card's dense linears on the packs' real tensors. test_dense.py FATBIN [decode|full|folds|quick ...] (default: the first three; quick: one tensor; part=0/3: a third of them)
+"""The card's dense linears on the packs' real tensors. test_dense.py FATBIN [decode|full|folds|pair|quick ...] (default: the first four; quick: one tensor; part=0/3: a third of them)
 decode  every weight of the tensors read back through the production kernel (one-hot rows, the K split's partials) = the CPU decode, bit for bit
 full    error against float64; a row's bits for 1..16 rows, any place, any neighbours; 20 repeats
-folds   RoPE, the next layer's rotation, bias, output types, row strides, a group of 8 (wo_a 0-7) into wo_b
-broken  the same checks must fail (a fatbin built with TF_DS_CARD_DENSE_BREAK=1, 2 or 3)"""
-import sys, time
+folds   RoPE, bias, output and input types
+pair    a group of 8 (wo_a 0-7) with the next rotation folded in, into wo_b: in two launches and in one (stress=N launches a row count)
+expect=RE;RE  for a build broken on purpose: exit 0 only if every pattern matches a failed check and no other check failed"""
+import re, sys, time
 from common import *
 
 cu = Cuda()
 kit = Kit(cu, sys.argv[1])
-what = sys.argv[2:] or ["decode", "full", "folds"]
+what = sys.argv[2:] or ["decode", "full", "folds", "pair"]
 pack = Pack(PACK)
 rng = np.random.default_rng(7)
 fails = []
-ROWS = (1, 2, 3, 4, 5, 6, 8, 11, 16)
+ROWS = range(1, 17)
 
 
 def check(name, ok, note=""):
@@ -150,41 +151,66 @@ def t_folds():
     yb = L.run(x, bias=cu.up(bias))
     check("bias", np.allclose(yb, plain.astype(np.float64) + bias, rtol=1e-6, atol=1e-5) and not np.array_equal(yb, plain))
     L.close()
-    # wo_a's eight slices in one launch into u [M, 8192] and wo_b's rotated input, then wo_b; against rot_many of u, and one launch a slice
-    A = [Lin((f"layers.12.attn.wo_a.slice.{i}", i // 4), False) for i in range(8)]
-    B = Lin("layers.12.attn.wo_b", False)
-    for M in (1, 2, 3, 4, 16):
-        x = [rows_of(rng, M, 4096) for _ in A]
-        u, xb, xb2, y, y2, z = [cu.alloc(16 * 8192 * 4) for _ in range(5)] + [cu.alloc(sum(sk_of(4096, 1024) for _ in A) * M * 1024 * 4 + sk_of(8192, 5120) * M * 5120 * 4)]
-        xh = [cu.alloc(M * 4096 * 2) for _ in A]
-        gx = [cu.up(v) for v in x]
-        kit.rot_many(M, [(gx[i], 4096, BF16, a.gsuh, xh[i], 4096) for i, a in enumerate(A)])
-        kit.glinear(A[0].k2, M, [dict(xh=xh[i], T=a.gT, svh=a.gsvh, y=u + i * 2048, ldy=8192, y_dtype=BF16, counters=a.cnt, K=4096, N=1024,
-                                      rsuh=B.gsuh, rxh=xb, ldr=8192, roff=1024 * i) for i, a in enumerate(A)], z)
-        kit.rot_many(M, [(u, 8192, BF16, B.gsuh, xb2, 8192)])
-        for src, dst in ((xb, y), (xb2, y2)):
-            kit.glinear(B.k2, M, [dict(xh=src, T=B.gT, svh=B.gsvh, y=dst, y_dtype=F32, counters=B.cnt, K=8192, N=5120)], z)
-        check(f"wo_b, {M}", np.array_equal(cu.get(y, (M, 5120), np.uint32), cu.get(y2, (M, 5120), np.uint32)))
-        # wo_a and wo_b in one launch: the same bits, whatever order its blocks run in; the rows start poisoned each time
-        ctl, want, bad = cu.up(np.zeros(66, np.int32)), cu.get(y, (M, 5120), np.uint32), 0
-        for _ in range(40):
-            cu.fill(xb2, 0x7E, M * 8192 * 2)
+    # heads narrower than a block: a head's own rotary suffix, twice in 128 columns; the tables end at the last position used
+    L = Lin("layers.20.attn.indexer.wk", False)
+    x = rows_of(rng, 16, L.K)
+    plain = L.run(x)
+    for hd, rd in ((64, 32), (64, 64), (128, 64)):
+        for M in (1, 3, 16):
+            q = pos[:M] % 7
+            y = L.run(x[:M], ydt=BF16, rcos=cu.up(cos[:, :rd // 2]), rsin=cu.up(sin[:, :rd // 2]), rpos=cu.up(q.astype(np.int64)), rhd=hd, rrd=rd)
+            check(f"rope heads of {hd}, {M}", np.array_equal(y, bf16_bits(rope_ref(plain[:M], cos[:, :rd // 2], sin[:, :rd // 2], q, hd, rd))))
+    L.close()
+    print("folds  RoPE, output and input types, bias: done", flush=True)
+
+
+def t_pair(layer, k2):
+    """wo_a's eight slices into u [M, 8192] and wo_b's rotated input, then wo_b; against rot_many of u, and one launch a slice.
+    Then both in one launch: the bits of two, over poison and over another input's old rows, the rows' buffer 0, 8 or 24 bytes
+    past a 512-byte boundary (a reader's sector then holds words of the next split too)."""
+    A = [Lin((f"layers.{layer}.attn.wo_a.slice.{i}", i // 4), False) for i in range(8)]
+    B = Lin(f"layers.{layer}.attn.wo_b", False)
+    check(f"layer {layer} is K2 {k2}", all(l.k2 == k2 for l in A + [B]))
+    u, y, y2 = (cu.alloc(16 * 8192 * 4) for _ in range(3))
+    xb, xb2 = (cu.alloc(16 * 8192 * 2 + 512) for _ in range(2))
+    z, ctl = cu.alloc(16 * 4 * (16 * 8192 + 16 * 5120)), cu.up(np.zeros(66, np.int32))
+    gx, xh = ([[cu.alloc(16 * 4096 * 2) for _ in A] for _ in range(2)] for _ in range(2))
+    x = [[rows_of(rng, 16, 4096) for _ in A] for _ in range(2)]
+    for t in range(2):
+        for i in range(8):
+            cu.put(gx[t][i], x[t][i])
+    whole = np.concatenate([a.run(x[0][i], ydt=BF16) for i, a in enumerate(A)], 1)
+    bad = runs = 0
+    for M in range(1, 17):
+        group = lambda t, dst: [dict(xh=xh[t][i], T=a.gT, svh=a.gsvh, y=u + i * 2048, ldy=8192, y_dtype=BF16, counters=a.cnt, K=4096, N=1024,
+                                     rsuh=B.gsuh, rxh=dst, ldr=8192, roff=1024 * i) for i, a in enumerate(A)]
+        last = lambda src, dst: [dict(xh=src, T=B.gT, svh=B.gsvh, y=dst, y_dtype=F32, counters=B.cnt, K=8192, N=5120)]
+        want = []
+        for t in (1, 0):
+            kit.rot_many(M, [(gx[t][i], 4096, BF16, a.gsuh, xh[t][i], 4096) for i, a in enumerate(A)])
+            kit.glinear(k2, M, group(t, xb), z)
+            kit.rot_many(M, [(u, 8192, BF16, B.gsuh, xb2, 8192)])
+            kit.glinear(k2, M, last(xb, y), z)
+            kit.glinear(k2, M, last(xb2, y2), z)
+            want.insert(0, cu.get(y, (M, 5120), np.uint32))
+            check(f"wo_b, layer {layer}, {M}", np.array_equal(want[0], cu.get(y2, (M, 5120), np.uint32)))
+            check(f"fold = rot_many, layer {layer}, {M}", np.array_equal(cu.get(xb, (M, 8192), np.uint16), cu.get(xb2, (M, 8192), np.uint16)))
+        check(f"group of 8 = one launch each, layer {layer}, {M}", np.array_equal(cu.get(u, (M, 8192), np.uint16), whole[:M]))
+        for i in range(STRESS if M <= 4 else STRESS // 4):
+            t, rows = i & 1, xb2 + (0, 8, 24)[i % 3]
+            if i % 8 == 7:
+                cu.fill(xb2, 0x7E, 16 * 8192 * 2 + 512)
             cu.fill(y2, 0xFF, M * 5120 * 4)
-            kit.glinear(B.k2, M, [dict(xh=xh[i], T=a.gT, svh=a.gsvh, y=u + i * 2048, ldy=8192, y_dtype=BF16, counters=a.cnt, K=4096, N=1024,
-                                       rsuh=B.gsuh, rxh=xb2, ldr=8192, roff=1024 * i) for i, a in enumerate(A)]
-                        + [dict(xh=xb2, T=B.gT, svh=B.gsvh, y=y2, y_dtype=F32, counters=B.cnt, K=8192, N=5120)], z, ctl=ctl)
-            bad += not np.array_equal(cu.get(y2, (M, 5120), np.uint32), want)
-        check(f"pair = two launches, {M}", bad == 0 and not cu.get(ctl, (66,), np.int32).any(), f"{bad} of 40")
-        cu.free(ctl)
-        U = cu.get(u, (M, 8192), np.uint16)
-        one = np.concatenate([a.run(x[i], ydt=BF16) for i, a in enumerate(A)], 1)
-        check(f"group of 8 = one launch each, {M}", np.array_equal(U, one))
-        check(f"fold = rot_many, {M}", np.array_equal(cu.get(xb, (M, 8192), np.uint16), cu.get(xb2, (M, 8192), np.uint16)))
-        for p in [u, xb, xb2, y, y2, z] + xh + gx:
-            cu.free(p)
+            kit.glinear(k2, M, group(t, rows) + last(rows, y2), z, ctl=ctl)
+            bad += not np.array_equal(cu.get(y2, (M, 5120), np.uint32), want[t])
+            runs += 1
+    check(f"pair = two launches, layer {layer}", bad == 0, f"{bad} of {runs}")
+    check(f"pair leaves ctl zero, layer {layer}", not cu.get(ctl, (66,), np.int32).any())
+    for p in [u, y, y2, xb, xb2, z, ctl] + sum(gx + xh, []):
+        cu.free(p)
     for a in A + [B]:
         a.close()
-    print("folds  RoPE, output and input types, bias, wo_a 0-7 -> wo_b in two launches and in one (40 times at 1, 2, 3, 4, 16 rows): done", flush=True)
+    print(f"pair   layer {layer}, K2 {k2}: {runs} fused launches at 1-16 rows, {bad} differ from two launches", flush=True)
 
 
 t0 = time.time()
@@ -199,5 +225,14 @@ if "decode" in what or "full" in what:
         L.close()
 if "folds" in what:
     t_folds()
+STRESS = next((int(w[7:]) for w in what if w.startswith("stress=")), 48)
+if "pair" in what:
+    t_pair(12, 10)
+    t_pair(0, 12)
 print(f"{len(fails)} failures, {time.time() - t0:.0f} s")
-sys.exit(bool(fails))
+want = next((w[7:].split(";") for w in what if w.startswith("expect=")), None)
+if want is None:
+    sys.exit(bool(fails))
+ok = all(any(re.search(p, f) for f in fails) for p in want) and all(any(re.search(p, f) for p in want) for f in fails)
+print("caught, by the checks it should be" if ok else f"NOT caught as expected: wanted {want}, failed {sorted(set(fails))}")
+sys.exit(not ok)
