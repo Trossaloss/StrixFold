@@ -129,7 +129,7 @@ SHAPES = dict(moe=((D,), "bf16"), h1=((4, D), "bf16"), h2=((4, D), "bf16"), pre_
 NP = dict(bf16=np.uint16, f16=np.float16, f32=np.float32, i64=np.int64, i32=np.int32, u32=np.uint32)
 
 
-def read(t, k, R, ratio):
+def read(t, k, R, ratio, pos=range(P0, P0 + S.MAXR)):
     """a step output by name, the first axis the rows"""
     if k == "ckv":
         return t.b[k].down((R, 512), np.uint16 if ratio == 1 else np.float32)
@@ -141,7 +141,7 @@ def read(t, k, R, ratio):
     if k == "s":
         return t.b["G"].down((R, D), np.float32, R * D * 4)
     if k == "ringrows":
-        return np.stack([t.b["ring"].down((512,), np.uint16, int(p % S.RING) * 1024) for p in range(P0, P0 + R)])
+        return np.stack([t.b["ring"].down((512,), np.uint16, int(p % S.RING) * 1024) for p in pos[:R]])
     sh, f = SHAPES[k]
     return t.b[k].down((R, *sh), NP[f])
 
@@ -166,7 +166,7 @@ def compare(got, o, frac=0.01):
 class Refs:
     def __init__(s, st, c, R):
         s.st, s.c, s.R, s.l = st, c, R, c.l
-        s.pos = np.arange(P0, P0 + R)
+        s.pos = np.asarray(c.a["pos"][:R])
         s.cs, s.sn = c.cos[s.pos], c.sin[s.pos]
         s.L = {}
 
@@ -245,7 +245,7 @@ class Refs:
 
     def once(s):
         tg = s.c.a["ctarget"]
-        return [i for i in range(s.R) if (tg == tg[i]).sum() == 1]
+        return [i for i in range(s.R) if (tg == tg[i]).sum() == 1 and tg[i] != getattr(s.c, "scratch", None)]
 
     def unstore(s, raw, d):
         q = raw[s.once()]
@@ -435,7 +435,7 @@ def run_card(k, w, tabs, c, R, brk=None):
                     (o == "cblk" and c.l != 20) or (o == "h1" and c.l == 0):
                 continue
             else:
-                raw[n][o] = read(t, o, R, c.ratio)
+                raw[n][o] = read(t, o, R, c.ratio, c.a["pos"])
                 if o == "xa":
                     raw[n][o] = raw[n][o][:, :len(s.dense_names())]
     if t.b["err"].down((1,), np.uint32)[0]:
@@ -453,7 +453,8 @@ def spoil(t, step, c):
 
 
 def judge(st, c, R, raw):
-    """Every output of a run against the reference on the card's own inputs: [(step, output, verdict)]."""
+    """Every output of a run against the reference on the card's own inputs: [(step, output, verdict)]. What a run does not
+    hold (a capture lacks some) is the reference's own value for the steps after it."""
     F, I, res = Refs(st, c, R), start(c, R), []
     for n, outs in raw.items():
         if n == "publish":
@@ -471,8 +472,10 @@ def judge(st, c, R, raw):
                 I[o[:-1] + "_rows" if o == "ikeys" else "comp_rows"] = {int(tg[i]): g[j] for j, i in enumerate(F.once())}
             else:
                 I[o] = v if o in ("top", "cblk", "pick") else to64(v)
-        if "value:h1" in E:
-            I["h1"] = E["value:h1"]
+        for o, v in E.items():
+            o = o.removeprefix("value:")
+            if o not in outs and not callable(v):
+                I[o] = v.value if isinstance(v, X.Out) else v
     return res
 
 
