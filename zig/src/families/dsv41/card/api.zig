@@ -84,6 +84,7 @@ pub const CardOptions = struct {
     context: usize, // the most positions a stream reaches (the RoPE tables, which need 17 rows more; the index's buckets)
     tables: []const u8, // the directory of rope-{plain,compressed}-{cos,sin}.f32 (Options.kit_dir)
     print: ?u64, // cache.fingerprint of rank 0's open cache, which the file must name; null: a test without the caches
+    print1: ?u64 = null, // and rank 1's, which it sends over the control link
     engram: bool = true, // false: a test without the Engram layers' weights
 };
 /// card.zig's `open`, given to the model by the server's root (as Options.open_coll). It registers `mem` with CUDA, loads every

@@ -1859,8 +1859,11 @@ pub const Lanes = struct {
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
             try self.flush();
         }
-        // (a failure here ends the pair, so no snap_drop)
-        if (self.m.card) |x| try card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at);
+        // (a failure here ends the pair, so no snap_drop; the exit starts before the errdefers, whose free could wait forever)
+        if (self.m.card) |x| card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at) catch |err| {
+            ended(err);
+            return err;
+        };
         self.m.snapCopy(l.slot, sn.buf.ptr, true) catch |err| {
             // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
             self.sendDrop(sn.id) catch {};
@@ -2832,12 +2835,11 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                var b = try m.snapTake();
                 if (m.card) |x| card_state.beforeSave(&x.side, &m.eng, &m.caches, m.rings, s, 0) catch |err| {
                     try refused(m, err);
-                    b.free();
                     continue;
                 };
+                var b = try m.snapTake();
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
                     b.free();

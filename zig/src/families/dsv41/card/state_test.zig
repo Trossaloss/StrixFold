@@ -155,6 +155,9 @@ const Drv = struct {
     }
 };
 
+/// The waits' limit: a busy machine takes tens of milliseconds for a move of a debug build.
+const limit = std.time.ns_per_s;
+
 /// Both ranks: rank 0's HIP memory and card, rank 1's HIP memory, a slab each, the link a queue between them.
 const Pair = struct {
     d: gpu.Driver,
@@ -182,7 +185,7 @@ const Pair = struct {
         for (&p.side, &p.cs, &p.hip, 0..) |*s, *cs, *h, r| {
             cs.* = h.caches();
             const mem = try api.Slab.map();
-            mem.init(@intCast(r), 20 * std.time.ns_per_ms);
+            mem.init(@intCast(r), limit);
             s.* = .{
                 .gpa = gpa,
                 .rank = @intCast(r),
@@ -212,7 +215,7 @@ const Pair = struct {
         p.fail_push = null;
         p.fail_card = null;
         for (&p.side, 0..) |*s, r| {
-            s.mem.init(@intCast(r), 20 * std.time.ns_per_ms);
+            s.mem.init(@intCast(r), limit);
             s.slots = @splat(.{});
         }
     }

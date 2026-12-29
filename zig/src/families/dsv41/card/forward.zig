@@ -232,7 +232,7 @@ fn number(name: [:0]const u8) !?u16 {
 }
 
 fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
-    std.log.err("dsv41: CARD=1: " ++ fmt, args);
+    std.log.warn("dsv41: CARD=1: " ++ fmt, args);
     return error.BadSetting;
 }
 
@@ -287,6 +287,7 @@ pub const Join = struct {
     check: ?Check = null,
     /// A round is queued and settle has not run.
     live: bool = false,
+    hung: bool = false,
 
     /// The last step of Model.open, on both ranks at once: rank 1 waits for rank 0's word that the card is open. A rank 0
     /// that fails closes the control link, which ends that wait at once.
@@ -302,23 +303,26 @@ pub const Join = struct {
         errdefer mem.unmap();
         mem.init(o.rank, limits.gpu_wait_ns);
         j.* = .{ .side = undefined, .pinned = gpu.HostBuffer.register(m.ctx.d, mem.mem) catch |err| {
-            std.log.err("dsv41: CARD=1: HIP does not register {d} MiB of host memory ({s}): is the memlock limit unlimited?", .{ slab.bytes >> 20, @errorName(err) });
+            std.log.warn("dsv41: CARD=1: HIP does not register {d} MiB of host memory ({s}): is the memlock limit unlimited?", .{ slab.bytes >> 20, @errorName(err) });
             return err;
         } };
         errdefer j.pinned.free();
         j.side = .{ .gpa = gpa, .rank = o.rank, .mem = mem, .hip = try j.pinned.device(), .kernels = try igpu.load(m.kit), .link = undefined, .card = null };
 
-        // rank 1's cache key: the card's file was made from both caches
         const control = m.fan.links[0] orelse return error.NoControlLink;
         const name = try rank_cache.find(gpa, m.io, m.cache_dir, o.rank, o.world);
         defer gpa.free(name);
-        const own = try cache.sourceKey(name, @intCast(o.rank));
-        if (o.rank != 0) try control.send(&own);
+        var why_not: cache.Why = .{};
+        const print = cache.fingerprint(gpa, m.io, m.cache_file, &m.ix, @intCast(o.rank), .of(c.*), &why_not) catch |err| {
+            std.log.warn("dsv41: CARD=1: rank {d}'s cache cannot be compared with the card's file ({s}): {s}", .{ o.rank, @errorName(err), why_not.text() });
+            return err;
+        };
+        const own: Source = .{ .key = try cache.sourceKey(name, @intCast(o.rank)), .print = std.mem.toBytes(print) };
+        if (o.rank != 0) try control.send(std.mem.asBytes(&own));
         errdefer j.closeRank0();
         if (o.rank == 0) {
-            var key: [40]u8 = undefined;
-            key[0..20].* = own;
-            try peerFrame(control, key[20..40], "rank 1's cache key");
+            var theirs: Source = undefined;
+            try peerFrame(control, std.mem.asBytes(&theirs), "rank 1's cache key");
             try j.mapEmbedding(m);
             const eh = &(m.eh orelse return error.NoEngramTables);
             j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
@@ -332,10 +336,13 @@ pub const Join = struct {
             j.side.card = try o.open_card.?(gpa, m.io, mem, &.{
                 .lib = x.lib.?,
                 .weights = x.weights.?,
-                .key = try m.host.allocator().dupe(u8, &key),
+                .key = try std.mem.concat(m.host.allocator(), u8, &.{ &own.key, &theirs.key }),
                 .streams = m.streams,
                 .pool = m.pool_cap,
                 .context = m.context_cap,
+                .tables = m.kit_dir,
+                .print = print,
+                .print1 = std.mem.bytesToValue(u64, &theirs.print),
             });
         }
         errdefer if (j.side.card) |k| k.close();
@@ -370,6 +377,16 @@ pub const Join = struct {
         j.pinned.free();
         j.side.mem.unmap();
         gpa.destroy(j);
+    }
+
+    /// After a failure (Model.contextFailed): this rank's stream does not come to its end, so nothing may wait for it.
+    /// The failed move or round has waited its whole limit already.
+    pub fn stuck(j: *Join, stream: gpu.Stream) bool {
+        if (!j.side.mem.failed()) return false;
+        if (!j.hung) gpu.synchronizeFor(stream, std.time.ns_per_s) catch {
+            j.hung = true;
+        };
+        return j.hung;
     }
 
     fn closeRank0(j: *Join) void {
@@ -424,6 +441,9 @@ pub const Join = struct {
     }
 };
 
+/// Rank 1's first frame: its cache, for the card's file, which was made from both ranks'.
+const Source = extern struct { key: [20]u8, print: [8]u8 };
+
 /// Rank 0's frame to rank 1 once the card is open.
 const card_open = "card open".*;
 
@@ -434,11 +454,11 @@ pub fn peerFrame(l: @import("../link.zig").Link, out: []u8, what: []const u8) !v
         const r = std.c.poll(&p, 1, fan.link_wait_s * std.time.ms_per_s);
         if (r > 0) break;
         if (r < 0 and std.c.errno(r) == .INTR) continue;
-        std.log.err("dsv41: CARD=1: waited {d} s for {s}", .{ fan.link_wait_s, what });
+        std.log.warn("dsv41: CARD=1: waited {d} s for {s}", .{ fan.link_wait_s, what });
         return error.Timeout;
     }
     const got = l.recv(out) catch |err| {
-        std.log.err("dsv41: CARD=1: the other rank ended while this one waited for {s} ({s}): its log says why", .{ what, @errorName(err) });
+        std.log.warn("dsv41: CARD=1: the other rank ended while this one waited for {s} ({s}): its log says why", .{ what, @errorName(err) });
         return err;
     };
     if (got.len != out.len) return error.Mismatch;
@@ -492,7 +512,7 @@ const Check = struct {
         }
         x.rounds += 1;
         x.past += @intFromBool(bad > 0);
-        std.log.info("dsv41: TF_DS_CARD_CHECK: round {d} ({s}, {d} rows): {s}, {d} rows past the bounds; logits differ by {d:.2e} at most, {d} other first tokens", .{ epoch, @tagName(head), n, if (bad == 0) "GOOD" else "BAD", bad, worst, flips });
+        std.log.info("dsv41: TF_DS_CARD_CHECK: round {d} ({s}, {d} rows): {s}, {d} rows past the bounds; logits differ by {e:.2} at most, {d} other first tokens", .{ epoch, @tagName(head), n, if (bad == 0) "GOOD" else "BAD", bad, worst, flips });
     }
 
     /// nrmse: |card - hip| / |hip|. lead: hip's logit of its own first token over that of the card's.

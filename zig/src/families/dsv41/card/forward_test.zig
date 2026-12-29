@@ -67,6 +67,7 @@ const Rig = struct {
     arena: std.heap.ArenaAllocator,
     embed: []u16,
     cand: [slab.max_rows * 2 * round.cand_stride]u8 align(64),
+    ctx: gpu.Context,
     m: Model,
     j: forward.Join,
 
@@ -107,6 +108,7 @@ const Rig = struct {
         m.ch.xsd = exl3_experts.FakeDecode.scratch;
         inline for (.{ "x", "pick", "mw", "pm", "taps", "hcr", "logits" }, 1..) |name, i| @field(m.rd, name) = i << 24;
         m.amax = 0x9000000;
+        m.io = t.io;
         m.head_argmax = .on;
         m.tile_select = .off;
         m.dense_fuse = .off;
@@ -123,7 +125,8 @@ const Rig = struct {
         m.context_cap = cap;
         m.streams = 4;
         m.spans = .empty;
-        m.ctx = &.{ .d = &r.f.driver, .handle = undefined, .device = undefined };
+        r.ctx = .{ .d = &r.f.driver, .device = 0 };
+        m.ctx = &r.ctx;
         m.logits = try a.alloc(f32, slab.max_rows * slab.vocab);
         r.cand = @splat(0);
         m.cand_buf = .{ .d = &r.f.driver, .bytes = &r.cand };
@@ -149,7 +152,7 @@ const Rig = struct {
         r.embed = try a.alloc(u16, 64 * slab.hidden);
         for (r.embed, 0..) |*v, i| v.* = @truncate(i *% 40503);
         const mem = try api.Slab.map();
-        mem.init(rank, 50 * std.time.ns_per_ms);
+        mem.init(rank, 500 * std.time.ns_per_ms);
         r.j = .{ .pinned = undefined, .side = .{
             .gpa = gpa,
             .rank = rank,
@@ -507,7 +510,6 @@ const Chat = struct {
             try r.init(@intCast(rank));
             try r.verify(Two.rows(), .argmax);
             const m = &r.m;
-            m.io = t.io;
             m.cfg = r.c;
             m.world = 2;
             m.fan = .{};
@@ -516,6 +518,7 @@ const Chat = struct {
             m.snap_spare = null;
             m.snap_reuse = false;
             m.short = null;
+            m.eprefetch = null;
             m.ahead = null;
             m.ahead_planned = false;
             m.fill_seq = &.{};
@@ -605,19 +608,56 @@ test "a state of a prompt, or with the card off, is copied as ever: no byte on t
     }
 }
 
-test "a move that fails while a reply's state is kept ends the pair: nothing copied, nothing kept, no drop sent" {
-    if (gpu.backend != .hip) return error.SkipZigTest;
+/// Rank 0 with a state move that fails and a device that never comes to its end: every free would wait forever.
+fn failedMove() noreturn {
     var x: Chat = undefined;
-    try x.init();
-    defer x.deinit();
+    x.init() catch std.c._exit(90);
+    x.r[0].f.driver.api.hipFree = struct {
+        fn never(_: ?*anyopaque) callconv(.c) gpu.abi.Result {
+            for (Log.got[0..Log.n]) |e| if (e == .kept) std.c._exit(91); // (copied all the same)
+            while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+        }
+    }.never;
     Log.fail = .image_back;
-    try t.expectError(error.CollectiveFailed, x.save(130, 128));
-    try t.expect(x.ln.snaps.items.len == 0 and x.r[0].j.side.mem.failed());
-    for (Log.got[0..Log.n]) |e| try t.expect(e != .kept);
-    try t.expectEqual(1, x.ln.step); // the snap_save frame alone
-    try t.expectEqual(1, Rig.wire.items.len); // rank 1 gets the Move and no more
-    try t.expectError(error.CollectiveFailed, x.follow());
-    for (Log.got[0..Log.n]) |e| try t.expect(e != .kept);
+    x.save(130, 128) catch {};
+    std.c._exit(92);
+}
+
+test "rank 0: a move that fails while a reply's state is kept ends the pair before anything waits for the device" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const pair_exit = @import("../pair_exit.zig");
+    try t.expectEqual(@as(?u8, pair_exit.code), try pair_exit.statusUnderHeldFini(failedMove, 10_000));
+}
+
+test "rank 1: a move that fails keeps nothing and takes no buffer; with its stream stuck the device counts as failed" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Stuck = struct {
+        var on = false;
+        var buffers: usize = 0;
+        fn query(_: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            return if (on) gpu.abi.error_not_ready else 0;
+        }
+        fn take(p: *?*anyopaque, n: usize) callconv(.c) gpu.abi.Result {
+            buffers += 1;
+            return Rig.malloc(p, n);
+        }
+    };
+    for ([_]bool{ false, true }) |stuck| {
+        var x: Chat = undefined;
+        try x.init();
+        defer x.deinit();
+        try x.save(130, 128);
+        if (!stuck) Rig.wire.items.len = 1; // rank 1 gets the Move and no more
+        Stuck.on = stuck;
+        Stuck.buffers = 0;
+        x.r[1].f.driver.api.hipStreamQuery = Stuck.query;
+        x.r[1].f.driver.api.hipMalloc = Stuck.take;
+        try t.expect(!x.r[1].m.contextFailed());
+        try t.expectError(error.CollectiveFailed, x.follow());
+        try t.expect(Stuck.buffers == 0 and x.r[1].j.side.mem.failed());
+        for (Log.got[0..Log.n]) |e| try t.expect(e != .kept);
+        try t.expectEqual(stuck, x.r[1].m.contextFailed()); // (lanes_main then leaves without Model.close)
+    }
 }
 
 test "land's limit: Engram reads that do not come end the round at the slab's limit" {
@@ -638,7 +678,7 @@ test "land's limit: Engram reads that do not come end the round at the slab's li
     const t0 = std.Io.Timestamp.now(t.io, .awake);
     try t.expectError(error.CollectiveFailed, r.verify(Two.rows(), .argmax));
     const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds, std.time.ns_per_ms);
-    try t.expect(ms >= 50 and ms < 5000);
+    try t.expect(ms >= 500 and ms < 10_000);
     const f = r.j.side.mem.fault(.host).?;
     try t.expect(f.why == .timeout and f.at == .engram and f.layer == r.c.engram_layers.slice()[0]);
     var it = r.j.aio.?.batches.valueIterator();

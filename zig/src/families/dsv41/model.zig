@@ -216,7 +216,7 @@ pub const Options = struct {
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
     reply_states: bool = false, // prompt states kept inside replies too (TF_DS_REPLY_STATES; the plan's " reply_states=1")
     open_card: ?card_api.OpenCard = null, // TF_DS_CARD=1: rank 0's card (null: a build without its kernels)
-    open_link: ?card_api.OpenLink = if (gpu.backend == .hip) @import("card/link.zig").open else null, // the ranks' second connection
+    open_link: ?card_api.OpenLink = null, // and the ranks' second connection, on both ranks
 };
 
 pub const Model = struct {
@@ -1321,6 +1321,7 @@ pub const Model = struct {
     pub fn contextFailed(m: *Model) bool {
         if (gpu.health() != null) return true;
         _ = m.stream.done() catch return true;
+        if (m.card) |x| return x.stuck(m.stream);
         return false;
     }
 
