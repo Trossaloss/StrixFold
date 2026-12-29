@@ -20,12 +20,14 @@ the verdict is the worst line. "Exact" is float64 with every stored value correc
                 production's error counted as at least 2.5e-4 there (a quarter of what storing in bf16 costs by itself).
   3 choices     card and production differ in at most 2 x as many ids (or experts) as exact and production do, plus 2 a round: GOOD;
                 more than 4 x plus 8: BAD.
-  4 free run    distance of the card's logits from production's / exact's from production's. GOOD <= 2, BAD > 4.
+  4 free run    distance of the card's logits from production's / exact's from production's (at least the same 2.5e-4). GOOD <= 2, BAD > 4.
+                The same for the head alone on production's last streams.
   5 top-1       the same token in every row, or production's own lead over the card's token is under 2 x the largest change exact
                 makes to production's logits in that row: GOOD. A flip with a lead over 4 x that: BAD.
   6 reference   production itself is within 2 % (nrmse) of exact in every step. Else UNSETTLED: this file and production then disagree
                 about a definition, and no statement about the card holds from there on.
-GOOD does not say the replies are the same: two correct roundings differ, and some tokens will."""
+GOOD does not say the replies are the same: two correct roundings differ, and some tokens will.
+Both floors of 2.5e-4 were added after synthetic captures (stand-in kernels, no pair) gave false alarms at errors of 1e-6 to 7e-5."""
 import argparse, hashlib, json, sys, time
 from pathlib import Path
 import numpy as np
@@ -458,7 +460,7 @@ def verdict(book, heads, limits=LIMITS):
         book.add("3 choices", grade(n[0], (g, b)), f"{q}: card and production differ in {n[0]}, exact and production in {n[1]}, card and exact in {n[2]}")
     for hd in heads:
         cp, ep, ce = nr(hd["card"], hd["prod"]), nr(hd["exact"], hd["prod"]), nr(hd["card"], hd["exact"])
-        q = ratio(cp, ep)
+        q = cp / max(ep, limits["floor"])
         book.add(hd["what"], grade(q, limits["free"]), f"round {hd['round']}: logits card to production {cp:.2e}, exact to production {ep:.2e} (ratio {q:.2f}), card to exact {ce:.2e}")
         for r in range(len(hd["prod"])):
             p, a, e = (hd[x][r].astype(np.float64) for x in ("prod", "card", "exact"))
