@@ -7,8 +7,8 @@
 //!   time    --case DIR     the host's time to queue a round, the round's own time
 //!   memory                 opens with the start's checks, prints the card memory in use, closes
 //!   weights N              reads the weights and tables back from the card N times, against their files
-//!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index: each must end in check()'s error, then close()
-//! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K (default: the file's own).
+//!   fault   KIND --case DIR   timeout, peer, gpu, refused, round, index, nan, inf: each must end in check()'s error, then close()
+//! Options: --arch 86|89, --streams N, --pool N, --context N, --wait-ms N, --lib libcuda, --key K, --print HEX, --print1 HEX (default: the file's own).
 //! The cubins: DIR/<mix|dense|attn|index|route|link>.<arch>.cubin.
 const std = @import("std");
 const cuda = @import("cuda");
@@ -35,6 +35,8 @@ const Opts = struct {
     case: []const u8 = "",
     rounds: [:0]const u8 = "",
     chain: [:0]const u8 = "",
+    print: []const u8 = "",
+    print1: []const u8 = "",
     key: []const u8 = "",
     lib: [:0]const u8 = "libcuda.so.1",
     arch: []const u8 = "89",
@@ -102,7 +104,16 @@ const Round = struct {
     jitter: u32 = 0,
     /// Every answer to group A this much later, us: B's launches of a layer are ready before A's.
     hold_a: u32 = 0,
+    /// The iGPU's work for an answer, us, one after the other as on its one stream.
+    work: u32 = 0,
+    /// When the iGPU's side begins, and with it the Engram rows: at once; `igpu_queue` us after the round's start; as long after
+    /// queueRound's return (rounds.forward's order).
+    begin: enum { at_once, beside, after } = .at_once,
+    /// The card held until everything is queued, the time taken from its release: a round that loses nothing to queueing.
+    held: bool = false,
 };
+/// igpu.queue's 322 launches on superai, us.
+const igpu_queue = 250;
 
 /// What a round leaves for the host, a row after the other.
 const Result = struct {
@@ -151,6 +162,7 @@ const Host = struct {
     round_us: f64 = 0,
     /// false: the thread gives no answer (the fault tests).
     answer: bool = true,
+    returned: std.atomic.Value(bool) = .init(false),
 
     fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, o: *const Opts, case: *const Case, selftest: bool) !Host {
         var images: cardz.Images = undefined;
@@ -161,10 +173,12 @@ const Host = struct {
         var why: cache.Why = .{};
         var f = try cache.File.open(gpa, io, o.weights, .{}, &why);
         const own = try std.mem.concat(a, u8, &.{ &f.header.keys[0], &f.header.keys[1] });
-        const print = f.header.prints[0];
+        const print = if (o.print.len > 0) try std.fmt.parseInt(u64, o.print, 16) else f.header.prints[0];
+        const print1 = if (o.print1.len > 0) try std.fmt.parseInt(u64, o.print1, 16) else f.header.prints[1];
         f.close(io);
-        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print };
+        const opts: api.CardOptions = .{ .lib = o.lib, .weights = o.weights, .key = if (o.key.len > 0) o.key else own, .streams = try std.fmt.parseInt(usize, o.streams, 10), .pool = try std.fmt.parseInt(usize, o.pool, 10), .context = try std.fmt.parseInt(usize, o.context, 10), .tables = o.tables, .print = print, .print1 = print1 };
         const c = try cardz.openImpl(gpa, io, mem, &opts, &.{ .images = &images, .selftest = selftest });
+        if (c.s.broken != .no) return error.SchedulerNotWhole;
         return .{ .a = a, .io = io, .mem = mem, .c = c, .card = c.card(), .case = case };
     }
 
@@ -263,10 +277,24 @@ const Host = struct {
         const m = h.mem;
         for (0..d.rows) |i| @memcpy(m.span(.{ .off = slab.emb_off + i * slab.x_row, .len = slab.x_row }), h.case.emb[caseRow(r, i) * slab.x_row ..][0..slab.x_row]);
         m.publish(d);
+        h.returned.store(false, .release);
+        if (r.held) for (0..d.groups) |g| { // (R1's flag of layer 39: unused on the card)
+            var gate = glue.pollSum(.{ .slab = h.c.s.slab_at, .state = h.c.s.status, .wait_ns = h.c.s.wait_ns, .epoch = d.epoch, .group = @intCast(g), .start = d.start[g], .rows = d.count[g] }, slab.layers - 1, h.c.s.grp[g].xd);
+            gate.flag = @intCast(slab.flagAt(.r1, g, slab.layers - 1));
+            gate.bytes = 16;
+            try h.c.ctx.makeCurrent();
+            try h.c.s.poll(g, gate);
+        };
         const t = try std.Thread.spawn(.{}, igpu, .{ h, r, &d, out });
-        const t0 = h.now();
+        var t0 = h.now();
         const queued = h.card.queueRound(&d);
         h.queue_us = h.since(t0);
+        h.returned.store(true, .release);
+        if (r.held) {
+            h.pause(5000);
+            t0 = h.now();
+            for (0..d.groups) |g| m.raise(slab.flagAt(.r1, g, slab.layers - 1), d.epoch);
+        }
         queued catch |err| {
             t.join();
             h.card.finish() catch {};
@@ -296,6 +324,14 @@ const Host = struct {
         if (!h.answer) return;
         h.seed += 1;
         var rng: std.Random.DefaultPrng = .init(h.seed);
+        switch (r.begin) {
+            .at_once => {},
+            .beside => h.pause(igpu_queue),
+            .after => {
+                while (!h.returned.load(.acquire)) std.atomic.spinLoopHint();
+                h.pause(igpu_queue);
+            },
+        }
         var next: [slab.max_groups]usize = @splat(0);
         var due: ?Io.Timestamp = null;
         var engram: usize = if (d.engram != 0) 0 else slab.engram_layers;
@@ -330,6 +366,7 @@ const Host = struct {
                     if (h.since(due.?) < @as(f64, @floatFromInt(r.hold_a))) continue;
                     due = null;
                 }
+                if (r.work > 0) h.pause(r.work);
                 m.raise(slab.flagAt(.ret, g, l), d.epoch);
                 next[g] += 1;
             }
@@ -565,6 +602,23 @@ fn headRight(r: *const Result, head: slab.HeadOut, i: usize) bool {
 fn check(h: *Host, o: *const Opts) !bool {
     const say = std.debug.print;
     var bad: usize = 0;
+    // a clear is over when it returns: nothing is left on the stream the rounds' streams do not wait for
+    for (0..5) |_| {
+        try h.c.ctx.makeCurrent();
+        try h.c.clear();
+        if (h.c.d.api.cuStreamQuery(null) != 0) bad += 1;
+        try h.c.zeroStore();
+        if (h.c.d.api.cuStreamQuery(null) != 0) bad += 1;
+    }
+    // no position in its extent's last pair, the open pairs' scratch row
+    {
+        var d = try h.desc(&.{ .parts = &.{.{ .n = 5 }} });
+        d.end[4] = d.base[4] + d.pos[4] + 3;
+        if (!h.c.s.accepts(&d, h.c.context, h.c.pool, h.c.streams)) bad += 1;
+        d.end[4] -= 1;
+        if (h.c.s.accepts(&d, h.c.context, h.c.pool, h.c.streams)) bad += 1;
+    }
+    say("clears waited for, an extent's last pair refused: {d} failures\n", .{bad});
     var ref = try Reference.init(h, o);
     var one = try Result.init(h.a);
     var two = try Result.init(h.a);
@@ -857,12 +911,12 @@ fn replay(h: *Host, o: *const Opts) !bool {
             if (v.head == .argmax) first.tok[i] = r.tok[i];
         }
     }
-    if (!try readBack(h, o)) good = false;
+    const kept = try readBack(h, o);
     try write(h, o.case, "logits.out", std.mem.sliceAsBytes(first.logits[0 .. n * slab.vocab]));
     try write(h, o.case, "taps.out", first.taps[0 .. n * slab.taps_row]);
     try write(h, o.case, "tok.out", std.mem.sliceAsBytes(first.tok[0..n]));
-    std.debug.print("{d} rows at {d}: unsplit, split, 1 + rest and another slot and extent: {s}\n", .{ n, h.case.pos0, if (good) "equal" else "DIFFER" });
-    return good;
+    std.debug.print("{d} rows at {d}: unsplit, split, 1 + rest and another slot and extent: {s}; weights and tables on the card: {s}\n", .{ n, h.case.pos0, if (good) "equal" else "DIFFER", if (kept) "the files'" else "DIFFER from the files" });
+    return good and kept;
 }
 
 fn median(v: []f64) f64 {
@@ -870,20 +924,27 @@ fn median(v: []f64) f64 {
     return v[v.len / 2];
 }
 
+/// The host's time to queue a round and what the round loses to it. Every way of a row count in turn, 40 times.
 fn time(h: *Host) !void {
-    for ([_]usize{ 1, 4, 5, 8, 11, 14, 16 }) |n| for ([_]slab.HeadOut{ .argmax, .candidates }) |head| {
-        if (head == .candidates and n != 5) continue;
-        var q: [40]f64 = undefined;
-        var r: [40]f64 = undefined;
-        for (0..45) |i| {
-            try h.run(&.{ .parts = &.{.{ .n = n }}, .head = head }, null);
-            if (i < 5) continue;
-            q[i - 5] = h.queue_us;
-            r[i - 5] = h.round_us;
+    const Way = struct { name: []const u8, held: bool = false, begin: @FieldType(Round, "begin") = .at_once };
+    const ways = [_]Way{ .{ .name = "all queued before", .held = true }, .{ .name = "at once" }, .{ .name = "beside", .begin = .beside }, .{ .name = "after queueRound", .begin = .after } };
+    for ([_]u32{ 0, 150 }) |work| {
+        std.debug.print("the iGPU's side begins ..; {d} us an answer; medians of 40, us\n", .{work});
+        for ([_]usize{ 1, 4, 5, 8, 11, 16 }) |n| {
+            var q: [40]f64 = undefined;
+            var r: [ways.len][40]f64 = undefined;
+            for (0..43) |i| for (ways, 0..) |w, j| {
+                try h.run(&.{ .parts = &.{.{ .n = n }}, .work = work, .held = w.held, .begin = w.begin }, null);
+                if (i < 3) continue;
+                if (j == 1) q[i - 3] = h.queue_us;
+                r[j][i - 3] = h.round_us;
+            };
+            const longest = std.mem.max(f64, &q);
+            std.debug.print("  {d:>2} rows, {d} launches, queueRound {d:.0} (longest {d:.0}); round:", .{ n, h.c.s.launches, median(&q), longest });
+            for (ways, &r) |w, *x| std.debug.print(" {s} {d:.0}", .{ w.name, median(x) });
+            std.debug.print("\n", .{});
         }
-        const longest = std.mem.max(f64, &q);
-        std.debug.print("{d} rows, head {t}: {d} launches, queued in {d:.0} us (median of 40, longest {d:.0}); round with immediate answers {d:.0} us\n", .{ n, head, h.c.s.launches, median(&q), longest, median(&r) });
-    };
+    }
 }
 
 fn fault(h: *Host, kind: []const u8) !bool {
@@ -910,21 +971,13 @@ fn fault(h: *Host, kind: []const u8) !bool {
     // the index kernel's err word of group B, set by hand: that the kernel sets it is its own test's business
     if (eql(u8, kind, "index")) {
         try h.c.ctx.makeCurrent();
-        try h.c.status.upload(@offsetOf(sched.Status, "err") + 4, std.mem.asBytes(&@as(u32, 1)));
+        try h.c.status.upload(@offsetOf(sched.Status, "own") + @sizeOf(sched.Own), std.mem.asBytes(&@as(u32, 1)));
     }
-    if (eql(u8, kind, "nan")) { // no fault of the card's: what a round makes of NaN embeddings, said and not judged
-        const nan = try h.a.alloc(u8, other_case.emb.len);
-        @memset(nan, 0xff);
-        other_case.emb = nan;
+    if (eql(u8, kind, "nan") or eql(u8, kind, "inf")) { // the embedding of the last row alone
+        const emb = try h.a.dupe(u8, other_case.emb);
+        for (std.mem.bytesAsSlice(u16, emb[4 * slab.x_row ..][0..slab.x_row])) |*x| x.* = if (kind[0] == 'n') 0x7fc0 else 0x7f80;
+        other_case.emb = emb;
         h.case = &other_case;
-        var r: Result = try .init(h.a);
-        try h.runOnly(&.{ .parts = &.{.{ .n = 5 }}, .a = 3 }, &r);
-        for (0..5) |i| {
-            var many: usize = 0;
-            for (r.logitRow(i)) |v| many += @intFromBool(std.math.isNan(v));
-            std.debug.print("NaN embeddings, row {d}: no error, {d} of {d} logits are NaN, token {d}\n", .{ i, many, slab.vocab, r.tok[i] });
-        }
-        return true;
     }
     const got = h.runOnly(&.{ .parts = parts }, null);
     if (other) |x| x.join();
@@ -933,6 +986,12 @@ fn fault(h: *Host, kind: []const u8) !bool {
         std.debug.print("fault {s}: the round ended WITHOUT an error\n", .{kind});
         return false;
     } else |err| std.debug.print("fault {s}: {t} after {d:.0} ms (wait limit {d:.0} ms)\n", .{ kind, err, ms, want_ms });
+    // what the host saw is on the host's line, what a kernel saw on the card's
+    const by_host = !eql(u8, kind, "timeout") and !eql(u8, kind, "peer");
+    if (by_host != (h.mem.fault(.host) != null) or (by_host and !eql(u8, kind, "gpu") and if (h.mem.fault(.card)) |f| f.why != .stopped else false)) {
+        std.debug.print("fault {s}: on the wrong line\n", .{kind});
+        return false;
+    }
     const again = h.card.check();
     const next = h.runOnly(&.{ .parts = parts }, null);
     if (again) |_| return false else |err| std.debug.print("check again: {t}\n", .{err});

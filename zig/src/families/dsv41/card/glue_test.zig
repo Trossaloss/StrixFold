@@ -19,11 +19,11 @@ const structs = .{
     .{ glue.KvStoreArgs, "tf_ds_card_kv_store_args" },       .{ glue.RopeQdArgs, "tf_ds_card_rope_qd_args" },
     .{ glue.IndexArgs, "tf_ds_card_index_args" },            .{ glue.IndexSelectArgs, "tf_ds_card_index_select_args" },
     .{ glue.GateLogitsArgs, "tf_ds_card_gate_logits_args" }, .{ glue.RoutePartsArgs, "tf_ds_card_route_parts_args" },
-    .{ glue.SwigluArgs, "tf_ds_card_swiglu_args" },          .{ glue.HeadArgmaxArgs, "tf_ds_card_head_argmax_args" },
-    .{ glue.HeadTopkArgs, "tf_ds_card_head_topk_args" },     .{ glue.PollArgs, "tf_ds_card_poll_args" },
-    .{ glue.Part, "tf_ds_card_part" },                       .{ glue.PublishArgs, "tf_ds_card_publish_args" },
-    .{ glue.Span, "tf_ds_card_span" },                       .{ glue.SpansArgs, "tf_ds_card_spans_args" },
-    .{ glue.Grid, "tf_ds_card_grid" },
+    .{ glue.HeadFiniteArgs, "tf_ds_card_head_finite_args" }, .{ glue.SwigluArgs, "tf_ds_card_swiglu_args" },
+    .{ glue.HeadArgmaxArgs, "tf_ds_card_head_argmax_args" }, .{ glue.HeadTopkArgs, "tf_ds_card_head_topk_args" },
+    .{ glue.PollArgs, "tf_ds_card_poll_args" },              .{ glue.Part, "tf_ds_card_part" },
+    .{ glue.PublishArgs, "tf_ds_card_publish_args" },        .{ glue.Span, "tf_ds_card_span" },
+    .{ glue.SpansArgs, "tf_ds_card_spans_args" },            .{ glue.Grid, "tf_ds_card_grid" },
 };
 
 test "every struct has the C compiler's size, fields and offsets" {
@@ -143,6 +143,7 @@ test "each limit answers as the header's does, both ways" {
         .{ glue.GateLogitsArgs, C.tf_ds_card_gate_logits_args, glue.gateLogitsOk, C.tf_ds_card_gate_logits_ok },
         .{ glue.RoutePartsArgs, C.tf_ds_card_route_parts_args, glue.routePartsOk, C.tf_ds_card_route_parts_ok },
         .{ glue.SwigluArgs, C.tf_ds_card_swiglu_args, glue.swigluOk, C.tf_ds_card_swiglu_rot_ok },
+        .{ glue.HeadFiniteArgs, C.tf_ds_card_head_finite_args, glue.headFiniteOk, C.tf_ds_card_head_finite_ok },
         .{ glue.HeadArgmaxArgs, C.tf_ds_card_head_argmax_args, glue.headArgmaxOk, C.tf_ds_card_head_argmax_ok },
         .{ glue.HeadTopkArgs, C.tf_ds_card_head_topk_args, glue.headTopkOk, C.tf_ds_card_head_topk_ok },
         .{ glue.PollArgs, C.tf_ds_card_poll_args, glue.pollOk, C.tf_ds_card_poll_ok },

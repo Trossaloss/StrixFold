@@ -382,6 +382,12 @@ pub fn swigluOk(a: *const SwigluArgs) bool {
 pub fn swigluGrid(rows: i32, width: i32) u32 {
     return @intCast(@divTrunc(rows * @divTrunc(width, 128) + 3, 4));
 }
+pub const HeadFiniteArgs = extern struct { logits: u64 = 0, out: u64 = 0, ld: i64 = 0, n: i32 = 0, rows: i32 = 0 };
+pub const finite_block = 256;
+pub fn headFiniteOk(a: *const HeadFiniteArgs) bool {
+    return (a.logits | a.out) % 4 == 0 and a.n >= 1 and a.n <= 131072 and a.rows >= 1 and a.rows <= 16;
+}
+
 pub fn headArgmaxOk(a: *const HeadArgmaxArgs) bool {
     return (a.logits | a.out) % 4 == 0 and a.scratch % 8 == 0 and a.n >= 1 and a.rows >= 1;
 }
