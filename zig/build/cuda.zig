@@ -35,7 +35,7 @@ const kernels = [_]Kernel{
 
 /// The kernels of the decode rounds' card (zig/kernels/cuda/dsv41_card), with the flags their tests build them with
 /// (tools/dsv41-cuda/chain/build.py): none of torch's defines.
-const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link" };
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link", "fill_mix", "fill_gemm", "fill_attn", "fill_link" };
 const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
@@ -229,6 +229,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_card.addImport("dsv41", withCard(b, engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
     ds_card.addImport("cuda", cuda);
     b.step("tf-dsv41-card-round", "Whole rounds through the card's scheduler: against rounds.cpp, captured rounds, faults, times").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = ds_card }), .{}).step);
+    // the same for a prompt chunk (card/fill_card.zig)
+    const ds_fill = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/fill_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_fill.addImport("dsv41", ds_card.import_table.get("dsv41").?);
+    ds_fill.addImport("cuda", cuda);
+    b.step("tf-dsv41-card-fill", "Whole prompt chunks through the card's scheduler: cuts, faults, times").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-fill", .root_module = ds_fill }), .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 

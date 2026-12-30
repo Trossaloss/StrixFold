@@ -15,6 +15,19 @@ pub const Stream = struct {
         return .{ .d = d, .handle = s };
     }
 
+    /// A non-blocking stream whose kernels' waiting blocks go before other streams' (-1; the driver keeps it inside its range).
+    pub fn initFirst(d: *const Driver) Error!Stream {
+        var s: abi.Stream = null;
+        try d.check(d.api.cuStreamCreateWithPriority(&s, abi.stream_non_blocking, -1), "cuStreamCreateWithPriority");
+        return .{ .d = d, .handle = s };
+    }
+
+    /// Stores a word from the stream itself, no kernel. A system-wide fence goes before it: what the stream wrote so far is
+    /// visible everywhere when the word is.
+    pub fn writeValue(self: Stream, at: abi.DevicePtr, value: u32) Error!void {
+        try self.d.check(self.d.api.cuStreamWriteValue32_v2(self.handle, at, value, 0), "cuStreamWriteValue32");
+    }
+
     pub fn deinit(self: *Stream) void {
         _ = self.d.api.cuStreamDestroy_v2(self.handle);
         self.* = undefined;
