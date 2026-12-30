@@ -25,7 +25,10 @@
 //!   TF_COLL_GPU_WAIT_S  a GPU wait longer than this many seconds fails the collective (1-600, default 10): tcp_host's
 //!                     host waits (this rank's block reaching pinned memory, the previous upload) and tcp_proxy's
 //!                     device waits (a free slot, the peer's block); plus TF_COLL_PROGRESS_MS: a late peer's limit
-//! and one that is this rank's own (not compared): TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
+//!   TF_COLL_PROMPT_THREADS  2: a striped exchange's second half moves on a thread of its own, so each cable has one
+//!                     (1, the default: this thread moves both). The same bytes under the same headers either way
+//! and two that are this rank's own (not compared): TF_COLL_PROMPT_CPU, that thread's core (default 23, the SMT sibling
+//! of the second proxy thread's core: the two never have work at once; -1: none), and TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
 //! than this many seconds is logged when it ends, one line (rank, operation, site, bytes, chunk, ms, outcome)
 const std = @import("std");
 const gpu = @import("gpu");
@@ -53,6 +56,9 @@ pub const Settings = struct {
     gpu_wait_ns: u64 = 10 * std.time.ns_per_s,
     /// a GPU wait longer than this is logged when it ends (TF_COLL_GPU_WARN_S; 0: never); not in the handshake
     gpu_warn_ns: u64 = 2 * std.time.ns_per_s,
+    /// a second thread for the striped exchanges (TF_COLL_PROMPT_THREADS=2), and its core (not in the handshake)
+    two_threads: bool = false,
+    second_cpu: i32 = 23,
 };
 
 /// One GPU wait's clock, GPU-free (the host tests drive it): past `limit_ns` it has expired; `slow` once it is past
@@ -97,6 +103,8 @@ pub const TcpColl = struct {
     /// device addresses of tx and rx (blit staging: mapped pinned memory)
     tx_dev: u64 = 0,
     rx_dev: u64 = 0,
+    /// the striped exchanges' second thread (w.second points here while it runs)
+    second: wire.Second = .{},
     gpu_failed: std.atomic.Value(u32) = .init(0),
     reason: std.atomic.Value(u32) = .init(0),
     /// the gather begun by gatherBegin, which gatherEnd exchanges
@@ -167,6 +175,14 @@ pub const TcpColl = struct {
     fn status(t: *TcpColl) ?coll.Error {
         if (t.gpu_failed.load(.acquire) != 0) return error.CollectiveFailed;
         return if (t.w.status()) |e| t.mapWire(e) else null;
+    }
+
+    /// The second thread awake for a gather's exchanges, when some will be striped: before the wait for the GPU's bytes.
+    fn attend(t: *TcpColl, bytes: usize) ?*wire.Second {
+        const s = t.w.second orelse return null;
+        if (bytes < t.w.opt.stripe_min) return null;
+        s.begin();
+        return s;
     }
 
     /// What a GPU wait is for, for its log line: this rank's block reaching pinned memory (staged), a pipelined
@@ -261,6 +277,8 @@ pub const TcpColl = struct {
         }
         try t.ensure(bytes);
         try t.waitUploaded(); // rx is about to be overwritten
+        const second = t.attend(bytes);
+        defer if (second) |s| s.end();
         const tx = t.tx.?.bytes[0..bytes];
         const rx = t.rx.?.bytes[0..bytes];
         // this rank's block, once the stream reaches it
@@ -327,6 +345,8 @@ pub const TcpColl = struct {
         if (t.status()) |e| return e;
         if (b.whole) return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
         try t.waitUploaded(); // rx is about to be overwritten
+        const second = t.attend(b.bytes);
+        defer if (second) |s| s.end();
         const tx = t.tx.?.bytes[0..b.bytes];
         const rx = t.rx.?.bytes[0..b.bytes];
         const peer: u64 = 1 - t.rank;
@@ -354,6 +374,7 @@ pub const TcpColl = struct {
     fn close(ptr: *anyopaque) void {
         const t: *TcpColl = @ptrCast(@alignCast(ptr));
         t.w.close(std.time.ns_per_s);
+        if (t.w.second) |s| s.stop();
         // the copy stream may still write tx (a begun or failed chunked gather's copies) or read rx: a bounded wait
         // for it before the buffers go, else they leak below
         const copy_idle = if (t.copy.synchronizeFor(2 * std.time.ns_per_s)) |_| true else |_| false;
@@ -404,6 +425,16 @@ pub fn settingsFromEnv(control_port: u16) !Settings {
     s.gpu_wait_ns = try envSeconds("TF_COLL_GPU_WAIT_S", 10, 1, 600);
     s.opt.arrival_ns = s.gpu_wait_ns + s.opt.progress_ns; // a late peer's own GPU wait expires before this
     s.gpu_warn_ns = try envSeconds("TF_COLL_GPU_WARN_S", 2, 0, 600);
+    s.two_threads = switch (try envInt(u8, "TF_COLL_PROMPT_THREADS", 1)) {
+        1 => false,
+        2 => true,
+        else => return error.BadSetting,
+    };
+    if (s.two_threads) s.second_cpu = try envInt(i32, "TF_COLL_PROMPT_CPU", 23);
+    if (s.two_threads and s.stripe == null) {
+        std.log.err("collectives: TF_COLL_PROMPT_THREADS=2 needs the second cable (TF_TP_STRIPE)", .{});
+        return error.BadSetting;
+    }
     return s;
 }
 
@@ -431,15 +462,17 @@ fn controlEnds(fd: c.fd_t, rank: u32) !struct { ip: [4]u8, port: u16 } {
     return .{ .ip = @bitCast(a.addr), .port = std.mem.bigToNative(u16, a.port) };
 }
 
+const threads_on = " prompt_threads=2"; // (as the margin: nothing when off)
 const margin_on = "draft_margin=1"; // a rank without margins says nothing: its text is the one before the setting
 
 /// This rank's handshake text: the identity and the transport settings, as space-separated key=value pairs.
 fn identityText(buf: []u8, id: *const coll.Identity, s: Settings, data_links: usize) ![]u8 {
     var vb: [32]u8 = undefined; // (nothing without a list, as the margin)
     const vocab: []const u8 = if (id.draft_vocab == 0) "" else try std.fmt.bufPrint(&vb, " draft_vocab={x:0>16}", .{id.draft_vocab});
-    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
+    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}{s}", .{
         id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", vocab, wire.version, s.data_port, data_links,
         s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20,
+        if (s.two_threads) threads_on else "",
     });
 }
 
@@ -533,7 +566,7 @@ fn agree(fan: *const Fan, id: *const coll.Identity, extra: []const u8, why: *Ref
     std.mem.writeInt(u32, hello[4..8], id.rank, .little);
     @memcpy(hello[8..24], &nonce);
     try link.send(&hello);
-    var text_buf: [2560]u8 = undefined; // (the line is printed twice into it; the line itself stays under the peer's 1280)
+    var text_buf: [3072]u8 = undefined; // (the line is printed twice into it; the line itself stays under the peer's 1536)
     const base = try identityText(&text_buf, id, se.settings, se.links);
     const mine = try std.fmt.bufPrint(text_buf[base.len..], "{s} {s}", .{ base, extra });
     // bufPrint into the tail of the same buffer: copy the whole line to the front first
@@ -546,7 +579,7 @@ fn agree(fan: *const Fan, id: *const coll.Identity, extra: []const u8, why: *Ref
         std.mem.readInt(u32, peer_hello[4..8], .little) != 1 - id.rank) return error.Mismatch;
     for (&se.epoch, nonce, peer_hello[8..24]) |*e, a, b| e.* = a ^ b;
     if (std.mem.allEqual(u8, &se.epoch, 0)) return error.Mismatch;
-    var peer_buf: [1280]u8 = undefined;
+    var peer_buf: [1536]u8 = undefined;
     const theirs = try link.recv(&peer_buf);
     try why.compare(id.rank, line, theirs);
     if (why.differ) return error.Mismatch;
@@ -573,6 +606,12 @@ pub fn openHost(gpa: std.mem.Allocator, d: *const gpu.Driver, rank: u32, se: Ses
     errdefer for (ready[0..made]) |*e| e.deinit();
     while (made < ready.len) : (made += 1) ready[made] = try gpu.Event.init(d, false);
     t.* = .{ .gpa = gpa, .d = d, .rank = rank, .w = w, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
+    if (s.two_threads and se.links > 1) {
+        t.second.cpu = s.second_cpu;
+        try t.second.start();
+        t.w.second = &t.second;
+        std.log.info("collectives: tcp_host moves striped exchanges on two threads, the second on core {d} (TF_COLL_PROMPT_THREADS=2)", .{s.second_cpu});
+    }
     std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20 });
     return t;
 }
@@ -723,4 +762,38 @@ test "the GPU wait deadline is in the handshake, the warn threshold is not" {
     var loud = base;
     loud.gpu_warn_ns = 0;
     try std.testing.expect(compareText(ten, try identityText(&b1, &id, loud, 1)));
+}
+
+test "TF_COLL_PROMPT_THREADS: off leaves the handshake's text as it was, ranks that differ are refused, the core is each rank's own" {
+    const id: coll.Identity = .{ .rank = 0, .world = 2, .kit_abi = 1, .kit_sha256 = @splat('0'), .modalities = 0, .plan = "p=1" };
+    const base: Settings = .{ .data_port = 29616, .stripe = null, .opt = .{} };
+    var b: [3][1280]u8 = undefined;
+    const off = try identityText(&b[0], &id, base, 2);
+    try std.testing.expect(std.mem.endsWith(u8, off, " chunk_mib=4"));
+    var two = base;
+    two.two_threads = true;
+    const on = try identityText(&b[1], &id, two, 2);
+    try std.testing.expect(std.mem.endsWith(u8, on, " chunk_mib=4 prompt_threads=2"));
+    try std.testing.expect(!compareText(off, on) and !compareText(on, off));
+    two.second_cpu = 9;
+    try std.testing.expect(compareText(on, try identityText(&b[2], &id, two, 2)));
+
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = env.unsetenv("TF_COLL_PROMPT_THREADS");
+    defer _ = env.unsetenv("TF_TP_STRIPE");
+    _ = env.setenv("TF_TP_STRIPE", "10.40.1.1", 1);
+    _ = env.unsetenv("TF_COLL_PROMPT_THREADS");
+    try std.testing.expect(!(try settingsFromEnv(29600)).two_threads);
+    _ = env.setenv("TF_COLL_PROMPT_THREADS", "1", 1);
+    try std.testing.expect(!(try settingsFromEnv(29600)).two_threads);
+    _ = env.setenv("TF_COLL_PROMPT_THREADS", "2", 1);
+    const s = try settingsFromEnv(29600);
+    try std.testing.expect(s.two_threads and s.second_cpu == 23);
+    for ([_][:0]const u8{ "0", "3", "", "on" }) |bad| {
+        _ = env.setenv("TF_COLL_PROMPT_THREADS", bad, 1);
+        try std.testing.expectError(error.BadSetting, settingsFromEnv(29600));
+    }
 }
