@@ -291,7 +291,7 @@ pub const Wire = struct {
                             if (call.arrived.load(.monotonic) == never_arrived) {
                                 const now = monotonicNs();
                                 // first: who sees the peer's arrival judges progress from here, not from the call's start
-                                call.last.store(now, .monotonic);
+                                _ = call.last.fetchMax(now, .monotonic); // (never back: the other thread's may be newer)
                                 const first = call.arrived.cmpxchgStrong(never_arrived, now - call.t0, .release, .monotonic) == null;
                                 holdAt(.peer_arrived);
                                 if (first) if (w.trace) |tr| tr.record(.tcp_peer_seen, w.trace_seq, p.hdr_out.site, p.hdr_out.bytes, w.trace_part);
@@ -314,7 +314,7 @@ pub const Wire = struct {
             if (w.state.load(.monotonic) != 0) return w.status().?;
             if (moved) {
                 idle = 0;
-                call.last.store(monotonicNs(), .monotonic);
+                _ = call.last.fetchMax(monotonicNs(), .monotonic);
                 continue;
             }
             idle +%= 1;
