@@ -98,7 +98,7 @@ fn card(e: End, d: *const slab.Desc, how: How) !void {
                 try (if (at[g] == 0) &s.first else &s.trip).append(t - up[g]);
                 if (how.clock) |k| try s.part.append(t - k.part[g][at[g]].load(.acquire));
             }
-            if (how.check and !holds(e.mem, d.epoch, &slab.toRank0(d, i).?)) return error.WrongBytes;
+            if (how.check and !holds(e.mem, d.epoch, &slab.part1(d, g, at[g]))) return error.WrongBytes;
             left -= 1;
             at[g] += 1;
             if (at[g] < slab.layers) due[g] = t + how.gap_ns;
@@ -107,6 +107,10 @@ fn card(e: End, d: *const slab.Desc, how: How) !void {
         if (turns % 1024 == 0 and broken(e, t0, how.limit_ns)) return error.Broken;
         std.atomic.spinLoopHint();
     }
+    var r: usize = 0;
+    while (slab.toRank0(d, r)) |m| : (r += 1) if (m.site.kind == .engram) {
+        if (!e.mem.isUp(m.flag, d.epoch) or (how.check and !holds(e.mem, d.epoch, &m))) return error.WrongBytes;
+    };
     if (d.taps != 0) for (0..n) |g| {
         const m = slab.toRank1(d, n * slab.layers + g).?;
         if (how.check) fill(e.mem, d.epoch, &m);
@@ -114,7 +118,7 @@ fn card(e: End, d: *const slab.Desc, how: How) !void {
     };
 }
 
-/// Rank 1's iGPU: a part for every x, in its stream's order.
+/// Rank 1's iGPU: a part for every x, in its stream's order; and its host: the Engram rows.
 fn experts(e: End, d: *const slab.Desc, how: How) !void {
     var turns: u32 = 0;
     var i: usize = 0;
@@ -122,13 +126,19 @@ fn experts(e: End, d: *const slab.Desc, how: How) !void {
     while (slab.toRank0(d, i)) |m| {
         const g = m.site.group;
         const l = m.site.layer;
+        if (m.site.kind == .engram) {
+            if (how.check) fill(e.mem, d.epoch, &m);
+            e.mem.raise(m.flag, d.epoch);
+            i += 1;
+            continue;
+        }
         if (e.mem.isUp(slab.flagAt(.pub_x, g, l), d.epoch)) {
             const t = now();
             if (how.times) |s| {
                 if (l == 0) try s.first.append(t - t0);
                 if (how.clock) |k| try k.x_took.append(t - k.x[g][l].load(.acquire));
             }
-            if (how.check and !holds(e.mem, d.epoch, &slab.toRank1(d, i).?)) return error.WrongBytes;
+            if (how.check and !holds(e.mem, d.epoch, &slab.toRank1(d, l * d.groups + g).?)) return error.WrongBytes;
             if (how.check) fill(e.mem, d.epoch, &m);
             if (how.clock) |k| k.part[g][l].store(now(), .release);
             e.mem.raise(m.flag, d.epoch);

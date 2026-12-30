@@ -342,7 +342,7 @@ test "a half that does not follow the other is given up after progress_ns, not a
     for (0..4) |k| {
         const way: u1 = @intCast(k % 2);
         const cable = k / 2;
-        const i = 5; // B of layer 2
+        const i = 5 + @as(usize, way); // B of layer 2 (rank 1's first message is Engram's)
         const Watch = struct {
             var up: bool = false;
             fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
@@ -391,7 +391,7 @@ test "a header with any byte wrong is a mismatch that names its message, and its
     defer t.log_level = level;
     for (0..@sizeOf(slab.Wire)) |k| {
         const way: u1 = @intCast(k % 2);
-        const i = 5; // B of layer 2
+        const i = 5 + @as(usize, way); // B of layer 2 (rank 1's first message is Engram's)
         const cable = k / 2 % 2;
         const Watch = struct {
             var up: bool = false;

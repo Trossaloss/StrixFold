@@ -33,38 +33,43 @@ comptime {
 
 pub fn forward(s: *Side, in: *const In) anyerror!void {
     const card = s.card orelse return error.NoCard;
-    const eh = in.eh orelse return error.NoEngramTables;
     const d = try prepare(s, in);
     for (0..d.rows) |i| {
         const to = std.mem.bytesAsSlice(u16, s.mem.span(.{ .off = slab.emb_off + i * slab.x_row, .len = slab.x_row }));
         @memcpy(to, s.embed[@as(usize, @intCast(d.id[i])) * slab.hidden ..][0..slab.hidden]);
     }
     publish(s, in, &d);
-    var at: slab.Fault = .{ .why = .driver };
-    queueAll(s, in, card, eh, &d, &at) catch |err| return giveUp(s, in.e.s, at, err);
+    queueAll(s, in, card, &d) catch |err| return giveUp(s, in.e.s, .{ .why = .driver }, err);
 }
 
-fn queueAll(s: *Side, in: *const In, card: api.Card, eh: *prompt.EngramHost, d: *const slab.Desc, at: *slab.Fault) !void {
+fn queueAll(s: *Side, in: *const In, card: api.Card, d: *const slab.Desc) !void {
+    try s.link.begin(d);
+    try card.queueRound(d);
+    try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
+}
+
+/// Rank 1 reads the round's Engram rows, both ranks' columns, and the link takes them to the card: rank 0's drive also
+/// has the token tables' slow stretches (7 ms a read for half a minute at a time), and its page cache does not help here.
+pub fn follow(s: *Side, in: *const In) anyerror!void {
+    const eh = in.eh orelse return error.NoEngramTables;
+    const d = try prepare(s, in);
+    publish(s, in, &d);
+    var at: slab.Fault = .{ .why = .driver };
+    followAll(s, in, eh, &d, &at) catch |err| return giveUp(s, in.e.s, at, err);
+}
+
+fn followAll(s: *Side, in: *const In, eh: *prompt.EngramHost, d: *const slab.Desc, at: *slab.Fault) !void {
     try s.link.begin(d);
     at.at = .engram;
     const reads = try startReads(eh, in.e.c, in.rows);
     at.at = .none;
-    try card.queueRound(d);
     try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
-    // nothing above waits for these rows: the card's Engram layers do, by their flags
+    // nothing above waits for these rows: the link's senders do, by their flags, and then the card's Engram layers
     at.at = .engram;
     for (in.e.c.engram_layers.slice(), 0..) |li, j| {
         at.layer = @intCast(li);
         try land(s, eh, &reads, li, j, d);
     }
-}
-
-pub fn follow(s: *Side, in: *const In) anyerror!void {
-    const d = try prepare(s, in);
-    publish(s, in, &d);
-    const at: slab.Fault = .{ .why = .driver };
-    s.link.begin(&d) catch |err| return giveUp(s, in.e.s, at, err);
-    igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, &d) catch |err| return giveUp(s, in.e.s, at, err);
 }
 
 pub fn settle(s: *Side) anyerror!void {
@@ -330,15 +335,6 @@ pub const Join = struct {
             var theirs: Source = undefined;
             try peerFrame(control, std.mem.asBytes(&theirs), "rank 1's cache key", fan.link_wait_s);
             try j.mapEmbedding(m);
-            const eh = &(m.eh orelse return error.NoEngramTables);
-            j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
-            for (c.engram_layers.slice()) |li| {
-                const t = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
-                if ((j.eh.hi - j.eh.lo) * t.row_w != slab.engram_k) return error.EngramShape;
-            }
-            // two layers of 2 x 24 reads a row
-            j.aio = try engram_aio.Aio.init(gpa, m.io, 2048);
-            j.eh.aio = j.aio;
             j.side.card = try o.open_card.?(gpa, m.io, mem, &.{
                 .lib = x.lib.?,
                 .weights = x.weights.?,
@@ -350,6 +346,16 @@ pub const Join = struct {
                 .print = print,
                 .print1 = std.mem.bytesToValue(u64, &theirs.print),
             });
+        } else {
+            const eh = &(m.eh orelse return error.NoEngramTables);
+            j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
+            for (c.engram_layers.slice()) |li| {
+                const t = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+                if ((j.eh.hi - j.eh.lo) * t.row_w != slab.engram_k) return error.EngramShape;
+            }
+            // two layers of 2 x 24 reads a row
+            j.aio = try engram_aio.Aio.init(gpa, m.io, 2048);
+            j.eh.aio = j.aio;
         }
         errdefer if (j.side.card) |k| k.close();
         // after the card: its start checks run rounds of their own in the slab
@@ -408,7 +414,7 @@ pub const Join = struct {
     }
 
     fn inputs(j: *Join, m: *Model, rows: round.Rows) In {
-        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 0) &j.eh else null, .taps = m.dr != null };
+        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null };
     }
 
     /// In round.forward's place: the round queued.

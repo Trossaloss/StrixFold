@@ -212,7 +212,7 @@ pub const Range = struct { start: usize, n: usize };
 /// Bytes of the slab: a message's part or a region.
 pub const Span = struct { off: usize, len: usize };
 
-pub const Kind = enum(u8) { x = 1, part1 = 2, taps = 3, state = 4, _ };
+pub const Kind = enum(u8) { x = 1, part1 = 2, taps = 3, state = 4, engram = 5, _ };
 /// What a link message carries, in its header as a u32.
 pub const Site = packed struct(u32) { kind: Kind, group: u8 = 0, layer: u8 = 0, pad: u8 = 0 };
 /// Before every message on the wire, little-endian. epoch: the round's; for state, the last round's.
@@ -254,11 +254,30 @@ pub fn toRank1(d: *const Desc, i: usize) ?Message {
     };
 }
 
-/// Rank 1's i-th message of a round: its partials of A0, B0, A1, .. B39; null: no more.
+/// The Engram layers of the model, in the slab's order.
+pub const engram_at = [engram_layers]usize{ 1, 14 };
+
+/// Rank 1's i-th message of a round: its partials of A0, B0, A1, .. B39, and all rows of an Engram layer (rank 1 reads
+/// them: forward.zig), each before the first partial that is made while they may still be on their way: the first layer's
+/// before all, the second's before the partials of the layer ahead of it. null: no more.
 pub fn toRank0(d: *const Desc, i: usize) ?Message {
-    if (i >= layers * d.groups) return null;
-    const g = i % d.groups;
-    const l = i / d.groups;
+    var k = i;
+    if (d.engram != 0) for (engram_at, 0..) |l, j| {
+        const at = if (j == 0) 0 else j + (l - 1) * d.groups;
+        if (i == at) return engramRows(d, j);
+        if (i > at) k -= 1;
+    };
+    if (k >= layers * d.groups) return null;
+    return part1(d, k % d.groups, k / d.groups);
+}
+
+fn engramRows(d: *const Desc, j: usize) Message {
+    const part: Span = .{ .off = engram_off + j * engram_step, .len = d.rows * engram_row };
+    return .{ .site = .{ .kind = .engram, .layer = @intCast(engram_at[j]) }, .flag = flagAt(.engram, 0, j), .parts = .{ part, undefined, undefined }, .n = 1 };
+}
+
+/// Rank 1's partials of a group at a layer.
+pub fn part1(d: *const Desc, g: usize, l: usize) Message {
     const part: Span = .{ .off = part1_off + g * part_step, .len = d.count[g] * part_row };
     return .{ .site = .{ .kind = .part1, .group = @intCast(g), .layer = @intCast(l) }, .flag = flagAt(.r1, g, l), .parts = .{ part, undefined, undefined }, .n = 1 };
 }
