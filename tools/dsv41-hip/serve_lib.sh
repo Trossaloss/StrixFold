@@ -285,18 +285,18 @@ serve_card_load() {
     [ "$FORCE_REF" != "$FORCE_OUT" ] || die "FORCE_REF is FORCE_OUT, which the start empties"
   fi
   # PREFILL_KL=LIST, a test of how prompts are read (prefill_kl.zig, tools/dsv41-cuda/kl/pkl.py), on both ranks: FORCE's texts
-  # are read once for every entry (-: as this server reads, N: nudged with seed N, eLAYER:FROM:TO:STEPS: a planted error),
+  # are read once for every entry (-: as this server reads, N: nudged with seed N, the others: prefill_kl.zig),
   # each into its own file of FORCE_OUT, a comma list
   PREFILL_KL=${PREFILL_KL:-}
   if [ -n "$PREFILL_KL" ]; then
     [ "$SERVE_PORT" != 8731 ] || die "PREFILL_KL is a test setting: refused on port $SERVE_PORT"
-    [[ $PREFILL_KL =~ ^(-|[0-9]{1,5}|e[0-9]+:[0-9]+:[0-9]+:[0-9]+)(,(-|[0-9]{1,5}|e[0-9]+:[0-9]+:[0-9]+:[0-9]+))*$ ]] || die "PREFILL_KL is a list of -, seeds and eLAYER:FROM:TO:STEPS, not $PREFILL_KL"
+    [[ $PREFILL_KL =~ ^([-h]|[0-9]{0,5}[eso][0-9]+(:[0-9]+){1,3}|[0-9]{1,5})(,([-h]|[0-9]{0,5}[eso][0-9]+(:[0-9]+){1,3}|[0-9]{1,5}))*$ ]] || die "PREFILL_KL is a list of -, h, seeds and planted errors (prefill_kl.zig), not $PREFILL_KL"
     [ -n "$FORCE" ] || die "PREFILL_KL needs FORCE and FORCE_OUT"
     local passes=${PREFILL_KL//[^,]/} outs=${FORCE_OUT//[^,]/}
     [ "${#passes}" = "${#outs}" ] || die "PREFILL_KL=$PREFILL_KL needs a file in FORCE_OUT for every entry"
     # a changed prompt's kept states must never be found by a server that did not make them
     ! serve_disk_on || die "PREFILL_KL needs PROMPT_DISK_GIB=0"
-    case ${CARD_PREFILL:-} in ""|0) ;; *) [[ $PREFILL_KL =~ ^-(,-)*$ ]] || die "PREFILL_KL=$PREFILL_KL changes the iGPUs' prompt pass: with CARD_PREFILL=1 only -";; esac
+    case ${CARD_PREFILL:-} in ""|0) ;; *) [[ $PREFILL_KL =~ ^[-h](,[-h])*$ ]] || die "PREFILL_KL=$PREFILL_KL changes the iGPUs' prompt pass: with CARD_PREFILL=1 only - and h";; esac
   elif [[ $FORCE_OUT = *,* ]]; then die "FORCE_OUT takes several files with PREFILL_KL only"; fi
   [ "$CARD" = 1 ] || return 0
   local v

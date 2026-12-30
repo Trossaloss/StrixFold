@@ -127,11 +127,13 @@ done
   check "PREFILL_KL with the disk cache refused (rank $r)" 1 ".*needs PROMPT_DISK_GIB=0.*" "" $r PREFILL_KL=-,0,1 "${pk[@]}" PROMPT_CACHE_GIB=2 PROMPT_DISK_GIB=1
 done
 check "a planted error" 0 "ENV TF_DS_PREFILL_KL=e7:0:2048:4" "" 0 PREFILL_KL=e7:0:2048:4 FORCE=/t FORCE_OUT=/a SERVE_PORT=18731
+check "planted errors on a nudge" 0 "ENV TF_DS_PREFILL_KL=5e7:0:2048:4,5s7:767:768,5o7:20" "" 1 PREFILL_KL=5e7:0:2048:4,5s7:767:768,5o7:20 "${pk[@]}"
+check "every second chunk on HIP" 0 "ENV TF_DS_PREFILL_KL=-,h" "" 0 CARD=1 CARD_PREFILL=1 PREFILL_KL=-,h FORCE=/t FORCE_OUT=/a,/b SERVE_PORT=18731
 check "PREFILL_KL without FORCE refused" 1 ".*PREFILL_KL needs FORCE and FORCE_OUT.*" "" 0 PREFILL_KL=- SERVE_PORT=18731
 check "a file too few refused" 1 ".*a file in FORCE_OUT for every entry.*" "" 0 PREFILL_KL=-,0,1,2 "${pk[@]}"
 check "no list refused" 1 ".*PREFILL_KL is a list of.*" "" 0 PREFILL_KL=on "${pk[@]}"
 check "several files without PREFILL_KL refused" 1 ".*takes several files with PREFILL_KL only.*" "" 0 "${pk[@]}"
-check "a nudge with CARD_PREFILL refused" 1 ".*with CARD_PREFILL=1 only -.*" "" 0 CARD=1 CARD_PREFILL=1 PREFILL_KL=-,0,1 "${pk[@]}"
+check "a nudge with CARD_PREFILL refused" 1 ".*with CARD_PREFILL=1 only - and h.*" "" 0 CARD=1 CARD_PREFILL=1 PREFILL_KL=-,0,1 "${pk[@]}"
 check "CARD_PREFILL read plainly" 0 "ENV TF_DS_PREFILL_KL=-" "" 1 CARD=1 CARD_PREFILL=1 PREFILL_KL=- FORCE=/t FORCE_OUT=/a SERVE_PORT=18731
 check "a bad core refused" 1 ".*CARD_SEND_CPU must be a core number.*" "" 0 CARD=1 CARD_SEND_CPU=a
 check "WORLD=1 refused" 1 ".*TP2 pair.*" "" 0 CARD=1 WORLD=1

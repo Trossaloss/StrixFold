@@ -11,6 +11,7 @@ const prompt = @import("../prompt.zig");
 const engram_prefetch = @import("../engram_prefetch.zig");
 const coll = @import("../coll.zig");
 const model = @import("../model.zig");
+const prefill_kl = @import("../prefill_kl.zig");
 const slab = api.slab;
 const Chunk = api.Chunk;
 const Model = model.Model;
@@ -448,5 +449,20 @@ test "an Engram read that never ends holds a failed chunk no longer than any oth
         x.r.j.hung = false;
         try t.expect(took < 4 * std.time.ns_per_s);
         try t.expect(left and failed and x.r.j.side.mem.failed());
+    }
+}
+
+test "TF_DS_PREFILL_KL's pass h keeps every second chunk on HIP, the others go where they would without it" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var x: Rig = undefined;
+    try x.init(0, true);
+    defer x.deinit();
+    const m = &x.r.m;
+    m.prefill_kl = null;
+    defer m.prefill_kl = null;
+    for ([_]?u8{ null, 0, 1, prefill_kl.no_pass }) |pass| {
+        m.prefill_kl = if (pass) |p| .{ .set = try prefill_kl.Settings.parse("-,h", 20), .pass = p } else null;
+        for (0..4) |k| try t.expectEqual(pass == null or pass.? != 1 or k % 2 == 0, m.cardTakes(k * 2048, 2048, 1 << 20, true));
+        try t.expect(!m.cardTakes(0, 1000, 1 << 20, true));
     }
 }
