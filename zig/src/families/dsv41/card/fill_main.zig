@@ -8,7 +8,7 @@
 //!                  every card (out/.../w2-kit compares them with the 4090's)
 //!   dump DIR       one chunk (--start, --rows) with its state before and after, for tools/dsv41-cuda/fill/chunk.py
 //!   time           chunks whose partials are there at once, and with --work us an iGPU part; memory
-//!   fault KIND     own0, own1 (these never come), emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
+//!   fault KIND     rebase (a first three-part chunk after two-part ones, the epoch past 2^31, its first flag missing), own0, own1 (these never come), emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
 //! Options: round_main.zig's; no --cubins: the kernels built into the program (step tf-dsv41-card-kit).
 const std = @import("std");
 const cuda = @import("cuda");
@@ -370,6 +370,16 @@ fn fault(h: *Host, kind: []const u8) !bool {
     var q: Run = .{ .start = 0, .rows = 2048 };
     try h.chunk(&q, null);
     const eql = std.mem.eql;
+    if (eql(u8, kind, "rebase")) {
+        // the card's words as if parts 2 never ran, and the slab's flags as publish leaves them then
+        try h.r.c.ctx.makeCurrent();
+        try h.f.status.fill8(0, null);
+        try h.r.c.ctx.synchronize();
+        h.epoch = 0x8000_0000;
+        h.m.setFlags(h.epoch);
+        try h.chunk(&.{ .start = 0, .rows = 1024 }, null);
+        q.stop = .{ .r = .emb, .p = 0, .i = 0 };
+    }
     if (eql(u8, kind, "own0")) q.stop = .{ .r = .own0, .p = 1, .i = 5 };
     if (eql(u8, kind, "own1")) q.stop = .{ .r = .own1, .p = 2, .i = 19 };
     if (eql(u8, kind, "emb")) q.stop = .{ .r = .emb, .p = 0, .i = 0 };
@@ -385,6 +395,19 @@ fn fault(h: *Host, kind: []const u8) !bool {
         std.debug.print("{s}: {t} after {d:.0} ms\n", .{ kind, err, h.r.since(t) / 1e3 });
     };
     if (h.c.check()) |_| ended = false else |_| {}
+    // no x that a missing flag was for, none after it, and nothing for the decoder's layers
+    var silent = !h.m.s.isUp(fs.flagAt(.back, 0, 0), h.epoch);
+    if (q.stop) |x| for (0..fs.layers + 1) |l| for (0..fs.max_parts) |p| {
+        const first: [2]usize = switch (x.r) {
+            .own0, .own1 => .{ x.i + 1, x.p },
+            .eg0, .eg1 => if (x.i == 0) .{ 1, x.p } else .{ fs.engram_at[1] - 3 + x.p, 0 },
+            else => .{ x.i, x.p },
+        };
+        const after = l > first[0] or (l == first[0] and p >= first[1]);
+        if (h.m.s.isUp(fs.flagAt(.xf, p, l), h.epoch) == after) silent = false;
+    };
+    if (!silent) std.debug.print("FAIL {s}: a flag is up that waited for the missing one, or one before it is not\n", .{kind});
+    ended = ended and silent;
     var again = false;
     var c = h.m.chunk().*;
     c.epoch += 1;
