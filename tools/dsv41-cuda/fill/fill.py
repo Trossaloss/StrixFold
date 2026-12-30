@@ -466,7 +466,7 @@ class Layer:
             for r in range(R):
                 p = np.arange(max(start + r - 127, s.floor), start + r + 1)
                 kk = [np.where((p >= start)[:, None], win[np.maximum(p - start, 0)], ring[p % RING])]
-                if nidx: i = ids[r][ids[r] >= 0]; kk.append(RF.fp4_unpack(c[i], sc[i], 16, True))
+                if nidx: i = np.minimum(ids[r][ids[r] >= 0], len(c) - 1); kk.append(RF.fp4_unpack(c[i], sc[i], 16, True))
                 yield np.concatenate(kk)
         o = X.attention(q, keys(), s.st.plain(s.l, "attn.attn_sink").astype(np.float64), cs, sn)
         got = s.dn("o", (R, 64, 512), np.uint16); s.cmp("attention", got, o, None)
