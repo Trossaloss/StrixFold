@@ -222,6 +222,12 @@ pub const Settings = struct {
         const v = x orelse return "";
         return if (v.check) " card=check" else " card=1";
     }
+
+    /// The Round's buffers this configuration needs: with the card round.forward runs in the check mode alone.
+    pub fn roundPart(x: ?Settings) round.Part {
+        const v = x orelse return .all;
+        return if (v.check) .all else .card;
+    }
 };
 
 fn env(name: [:0]const u8) ?[:0]const u8 {

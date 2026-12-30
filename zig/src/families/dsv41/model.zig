@@ -831,7 +831,10 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
-        m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        const part = card_rounds.Settings.roundPart(m.card_set);
+        m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap, part); // buckets to the context
+        // without them what follows (the drafter's) fills less than half of a 256 MiB block
+        if (part == .card) m.arena.block = 128 << 20;
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
@@ -921,6 +924,7 @@ pub const Model = struct {
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
+        if (part == .card) std.log.info("dsv41: CARD=1: rank {d}: {d} bytes of the iGPUs' own round's buffers not allocated; the arena holds {d} bytes in {d} reserved", .{ o.rank, m.rd.left_out, m.arena.used, m.arena.reserved });
         // a layer without one (a dense engram_wkv: LibertAI's 1214 pack) keeps the projections' gather on both ranks
         if (m.round_engram != .off) for (c.engram_layers.slice()) |li| {
             if (prompt.engramRoundRows(&m.eng, li)) {
@@ -2224,6 +2228,7 @@ pub const Model = struct {
     /// TF_DS_HEAD_ARGMAX's sampled rows on a rank-0 NaN flag: this round's full head gather, then its rows on the host.
     fn fullHeadGather(m: *Model, R: usize) !void {
         const e = &m.eng;
+        try m.rd.hasAll();
         if (e.world != 2) return error.NotPortedYet;
         const hn = e.w.head.n;
         const hl = e.sendOf(m.rd.hl, m.rd.hg, R * hn * @sizeOf(f32));

@@ -75,9 +75,9 @@ pub const Arena = struct {
     used: usize = 0,
     reserved: usize = 0,
     communication: ?*const coll.Coll = null,
+    block: usize = 256 << 20, // a new shared block's bytes: `own` at least
 
     const max_blocks = 1024;
-    const block: usize = 256 << 20;
     const own: usize = 64 << 20;
 
     pub fn init(d: *const gpu.Driver, bytes: usize) !Arena {
@@ -111,7 +111,7 @@ pub const Arena = struct {
         }
         var at = std.mem.alignForward(usize, a.at, 256);
         if (a.cur == null or at + bytes > a.blocks[a.cur.?].len) {
-            a.cur = try a.grow(block);
+            a.cur = try a.grow(@max(a.block, own));
             at = 0;
         }
         a.at = at + bytes;

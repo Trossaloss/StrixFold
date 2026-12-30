@@ -106,7 +106,12 @@ const Rig = struct {
         m.coll = r.cc;
         m.stream = m.eng.s;
         m.ch.xsd = exl3_experts.FakeDecode.scratch;
-        inline for (.{ "x", "pick", "mw", "pm", "taps", "hcr", "logits" }, 1..) |name, i| @field(m.rd, name) = i << 24;
+        // the Round as round.Part.card leaves it: every other buffer 0
+        inline for (@typeInfo(round.Round).@"struct".field_names) |name| if (@FieldType(round.Round, name) == u64) {
+            @field(m.rd, name) = 0;
+        };
+        m.rd.left_out = 1;
+        inline for (round.card_fields, 1..) |name, i| @field(m.rd, name) = i << 24;
         m.amax = 0x9000000;
         m.io = t.io;
         m.head_argmax = .on;
@@ -375,6 +380,32 @@ test "a round through Model.verify: the calls' order on both ranks, the state mo
             try t.expect(q.j.side.mem.isUp(slab.flagAt(.engram, 0, l), 1) and !q.j.side.mem.isUp(slab.flagAt(.engram, 0, l), 2));
         }
     }
+}
+
+test "the iGPUs' own round on a Round without its buffers is refused before any launch or copy, on either rank" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    for ([_]u32{ 0, 1 }) |rank| {
+        var r: Rig = undefined;
+        try r.init(rank);
+        defer r.deinit();
+        for ([_]round.HeadMode{ .full, .argmax, .candidates }) |head| {
+            r.m.card = null; // round.forward's branch of verify
+            try t.expectError(error.RoundBuffersLeftOut, r.verify(Two.rows(), head));
+            try t.expect(Log.launches == 0 and Log.n == 0);
+        }
+        // and the card's round goes on as ever with what is left
+        r.m.card = &r.j;
+        try r.verify(Two.rows(), .argmax);
+        try t.expectEqual(322, Log.launches);
+    }
+}
+
+test "the check mode alone keeps the iGPUs' own round's buffers with the card on" {
+    var x: forward.Settings = .{ .port = 1, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = null, .weights = null, .check = false };
+    try t.expectEqual(round.Part.all, forward.Settings.roundPart(null));
+    try t.expectEqual(round.Part.card, forward.Settings.roundPart(x));
+    x.check = true;
+    try t.expectEqual(round.Part.all, forward.Settings.roundPart(x));
 }
 
 test "a flagged candidate row reads the card's full logits, never the ranks' gather; rank 1 does nothing for it" {

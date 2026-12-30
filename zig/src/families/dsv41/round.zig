@@ -274,8 +274,28 @@ fn evenRows(r: usize) usize {
     return (r + 1) & ~@as(usize, 1);
 }
 
+/// Which buffers Round.init allocates: every one, or only those a round on the card uses on the iGPU (card_fields).
+pub const Part = enum { all, card };
+
+/// The Round's buffers card/igpu.zig hands its launches and Model.verify reads the results from (amax is the Model's).
+pub const card_fields = [_][]const u8{ "x", "pick", "mw", "pm", "taps", "hcr", "logits" };
+
+/// Round.init's arena for what `forward` alone uses: with .card nothing is taken, the address is 0 and the bytes count.
+const OwnPath = struct {
+    a: *prompt.Arena,
+    on: bool,
+    left_out: usize = 0,
+
+    fn take(o: *OwnPath, bytes: usize) !u64 {
+        if (o.on) return o.a.take(bytes);
+        o.left_out += bytes;
+        return 0;
+    }
+};
+
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
+    left_out: usize = 0, // bytes Part.card did not allocate: not 0, and `forward` has no buffers to run on (hasAll)
     r: usize = 0,
     bucket: usize = 0,
     glue: u64, // int64 [glue_n + own_glue.len, max_rows]
@@ -427,7 +447,12 @@ pub const Round = struct {
         return rd.tile_ref + (4 * n + 2 * form + what) * e.round_rows * e.c.index_topk * 8;
     }
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
+    /// Whatever reads a buffer outside card_fields asks here first, before its first launch or copy.
+    pub fn hasAll(rd: *const Round) error{RoundBuffersLeftOut}!void {
+        if (rd.left_out != 0) return error.RoundBuffersLeftOut;
+    }
+
+    pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize, part: Part) !Round {
         const c = e.c;
         const w = e.w;
         const R = e.round_rows;
@@ -439,6 +464,7 @@ pub const Round = struct {
         const l0 = w.layers[0];
         const nb_max = bucketFor(context_cap, context_cap); // (a stream reaches context_cap positions at most)
         var rd: Round = undefined;
+        var own: OwnPath = .{ .a = a, .on = part == .all };
         rd.r = 0;
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
@@ -452,94 +478,94 @@ pub const Round = struct {
         rd.has_cand = false;
         rd.kk = 0;
         const more_glue: usize = if (e.split_keys != .off) own_glue.len + key_glue_n else if (e.round_index != .off) own_glue.len else 0;
-        rd.glue = try a.take((glue_n + more_glue) * max_rows * 8); // glue rows at max_rows apart
-        rd.inputs = try a.take(5 * evenRows(R) * 8);
+        rd.glue = try own.take((glue_n + more_glue) * max_rows * 8); // glue rows at max_rows apart
+        rd.inputs = try own.take(5 * evenRows(R) * 8);
         rd.ids = rd.inputs;
         rd.pos = rd.inputs;
-        rd.zero = try a.take(8);
-        try prompt.fill(e, rd.zero, 0, 8);
-        rd.h = try a.take(R * hc * d * 2);
-        rd.h_alt = try a.take(R * hc * d * 2);
+        rd.zero = try own.take(8);
+        if (own.on) try prompt.fill(e, rd.zero, 0, 8);
+        rd.h = try own.take(R * hc * d * 2);
+        rd.h_alt = try own.take(R * hc * d * 2);
         rd.x = try a.take(R * d * 2);
-        rd.part = try a.take(R * tri_basic.hc_blocks * 32 * 4);
-        const hc_cnt = try a.take(64 * 4); // _hc_fused's arrival counters (tri_hc.Sink.cnt), zero; launches leave them zero
-        try prompt.fill(e, hc_cnt, 0, 64 * 4);
+        rd.part = try own.take(R * tri_basic.hc_blocks * 32 * 4);
+        const hc_cnt = try own.take(64 * 4); // _hc_fused's arrival counters (tri_hc.Sink.cnt), zero; launches leave them zero
+        if (own.on) try prompt.fill(e, hc_cnt, 0, 64 * 4);
         if (std.c.getenv("TF_HC_FUSE")) |v| tri_hc.fuse = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike (default off)
-        rd.pre = try a.take(R * hc * 4);
-        rd.pre_a = try a.take(R * hc * 4);
-        rd.pre_f = try a.take(R * hc * 4);
-        rd.post = try a.take(R * hc * 4);
-        rd.comb = try a.take(R * hc * hc * 4);
-        rd.qa = try a.take(R * c.q_lora * 2);
-        rd.ykv = try a.take(R * hd * 2);
-        rd.ckv = try a.take(R * hd * 4);
-        rd.cgate = try a.take(R * hd * 4);
-        rd.qr = try a.take(R * c.q_lora * 2);
-        rd.kout = try a.take(R * hd * 2);
-        rd.xhq = try a.take(2 * R * c.q_lora * 2);
-        rd.q = try a.take(R * hl * hd * 2);
-        rd.iq = try a.take(R * c.index_heads * c.index_head_dim * 2);
-        rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
-        rd.iw = try a.take(R * c.index_heads * 2);
-        rd.keys = try a.take(R * nb_max * 8);
-        rd.score = try a.take(R * nb_max * 4);
-        rd.cand = try a.take(R * (nb_max / c.candidate_block + 1));
-        rd.bmax = try a.take(R * (nb_max / c.candidate_block + 1) * 4);
-        rd.pidx = try a.take(R * c.candidate_blocks * 8);
-        rd.cblk = try a.take(R * c.candidate_blocks * 4);
+        rd.pre = try own.take(R * hc * 4);
+        rd.pre_a = try own.take(R * hc * 4);
+        rd.pre_f = try own.take(R * hc * 4);
+        rd.post = try own.take(R * hc * 4);
+        rd.comb = try own.take(R * hc * hc * 4);
+        rd.qa = try own.take(R * c.q_lora * 2);
+        rd.ykv = try own.take(R * hd * 2);
+        rd.ckv = try own.take(R * hd * 4);
+        rd.cgate = try own.take(R * hd * 4);
+        rd.qr = try own.take(R * c.q_lora * 2);
+        rd.kout = try own.take(R * hd * 2);
+        rd.xhq = try own.take(2 * R * c.q_lora * 2);
+        rd.q = try own.take(R * hl * hd * 2);
+        rd.iq = try own.take(R * c.index_heads * c.index_head_dim * 2);
+        rd.iq4 = try own.take(R * c.index_heads * c.index_head_dim * 2);
+        rd.iw = try own.take(R * c.index_heads * 2);
+        rd.keys = try own.take(R * nb_max * 8);
+        rd.score = try own.take(R * nb_max * 4);
+        rd.cand = try own.take(R * (nb_max / c.candidate_block + 1));
+        rd.bmax = try own.take(R * (nb_max / c.candidate_block + 1) * 4);
+        rd.pidx = try own.take(R * c.candidate_blocks * 8);
+        rd.cblk = try own.take(R * c.candidate_blocks * 4);
         rd.has_cblk = false;
-        rd.cidx = try a.take((if (e.round_index != .off) evenRows(R) else R) * c.index_topk * 8);
+        rd.cidx = try own.take((if (e.round_index != .off) evenRows(R) else R) * c.index_topk * 8);
         rd.own = null;
         rd.by_keys = false;
-        rd.kbest = if (e.split_keys != .off) try a.take(2 * R * c.index_topk * 8) else 0;
+        rd.kbest = if (e.split_keys != .off) try own.take(2 * R * c.index_topk * 8) else 0;
         rd.cidx_ref = 0;
         if (e.round_index == .check or e.split_keys == .check) {
             var n: usize = 0;
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
-            rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8 + @as(usize, if (e.split_keys != .off) ref_glue_bytes else 0));
+            rd.cidx_ref = try own.take(n * 2 * R * c.index_topk * 8 + @as(usize, if (e.split_keys != .off) ref_glue_bytes else 0));
         }
         rd.tile_ref = 0;
         if (e.tile_select == .check) {
             var n: usize = 0;
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
-            rd.tile_ref = try a.take(n * 4 * R * c.index_topk * 8);
+            rd.tile_ref = try own.take(n * 4 * R * c.index_topk * 8);
         }
-        rd.fuse_ref = if (e.dense_fuse == .check) try a.take(w.layers.len * 2 * R * c.hidden * 4) else 0;
-        rd.ktop = try a.take(R * c.index_topk * 8);
-        rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
-        rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
-        {
+        rd.fuse_ref = if (e.dense_fuse == .check) try own.take(w.layers.len * 2 * R * c.hidden * 4) else 0;
+        rd.ktop = try own.take(R * c.index_topk * 8);
+        rd.tmax = try own.take(R * (nb_max / tri_index.tile + 1) * 8);
+        rd.pbufs = .{ .tpos = try own.take(R * c.index_topk * 8), .cand = try own.take(R * c.index_topk * tri_index.tile * 8), .every = try own.take(R * 8) };
+        if (own.on) {
             // topk_select_pruned's `every`: a visible count past every tile position (torch.full, each call)
             var ev: [max_rows]i64 = @splat(tri_index.every_vis);
             try prompt.upload(e, rd.pbufs.every, &ev, R * 8);
         }
-        rd.kvg = try a.take(R * 2 * hd * 4);
+        rd.kvg = try own.take(R * 2 * hd * 4);
         var cgz: usize = 1;
         for (w.layers) |lay| if (lay.idx_wk) |iwk| {
             cgz = @max(cgz, exl3_linear.zFloats(&.{iwk}, R));
         };
-        rd.cgz = try a.take(cgz * 4);
-        rd.sg = try a.take(R * 2 * hd * 4);
-        rd.lat2 = try a.take(R * hd * 2);
-        rd.lat = try a.take(R * hd * 2);
-        rd.ikp = try a.take(R * c.index_head_dim * 2);
-        rd.ik = try a.take(R * c.index_head_dim * 2);
-        rd.o = try a.take(R * hl * hd * 2);
-        rd.pm_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        rd.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
-        rd.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
+        rd.cgz = try own.take(cgz * 4);
+        rd.sg = try own.take(R * 2 * hd * 4);
+        rd.lat2 = try own.take(R * hd * 2);
+        rd.lat = try own.take(R * hd * 2);
+        rd.ikp = try own.take(R * c.index_head_dim * 2);
+        rd.ik = try own.take(R * c.index_head_dim * 2);
+        rd.o = try own.take(R * hl * hd * 2);
+        rd.pm_ = try own.take(R * hl * tri_attn.attn_splits * 4);
+        rd.pl_ = try own.take(R * hl * tri_attn.attn_splits * 4);
+        rd.po_ = try own.take(R * hl * tri_attn.attn_splits * hd * 4);
         var wo_k: usize = 0;
         for (l0.wo_a[0..l0.groups]) |wo| wo_k += wo.k;
-        rd.xhwo = try a.take(R * wo_k * 2);
-        rd.xb = try a.take(R * l0.wo_b.k * 2);
-        rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
-        rd.pa = try a.take(R * d * 4);
-        rd.ga = try a.take(e.world * R * d * 4);
-        rd.gl = try a.take(R * (d / 256) * c.experts * 4);
+        rd.xhwo = try own.take(R * wo_k * 2);
+        rd.xb = try own.take(R * l0.wo_b.k * 2);
+        rd.u = try own.take(R * l0.groups * l0.wo_a[0].n * 2);
+        rd.pa = try own.take(R * d * 4);
+        rd.ga = try own.take(e.world * R * d * 4);
+        rd.gl = try own.take(R * (d / 256) * c.experts * 4);
         rd.pick = try a.take(R * e.slots() * 4);
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
-        rd.gm = try a.take(e.world * R * d * 4);
+        rd.gm = try own.take(e.world * R * d * 4);
         rd.pick_r = 0;
         rd.mw_r = 0;
         rd.sh_g = 0;
@@ -548,16 +574,16 @@ pub const Round = struct {
         rd.sh_y = 0;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
-            rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
-            rd.mw_r = try a.take(R * (e.slots() - 1) * 4);
-            rd.sh_g = try a.take(R * sh.w1.n * 4);
-            rd.sh_u = try a.take(R * sh.w3.n * 4);
-            rd.sh_h = try a.take(R * sh.w1.n * 2);
+            rd.pick_r = try own.take(R * (e.slots() - 1) * 4);
+            rd.mw_r = try own.take(R * (e.slots() - 1) * 4);
+            rd.sh_g = try own.take(R * sh.w1.n * 4);
+            rd.sh_u = try own.take(R * sh.w3.n * 4);
+            rd.sh_h = try own.take(R * sh.w1.n * 2);
             break;
         }
         // an edited down's rows before their edit (prompt.SharedBufs.y)
         for (w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
-            rd.sh_y = try a.take(R * d * 4);
+            rd.sh_y = try own.take(R * d * 4);
             break;
         };
         rd.e_in = 0;
@@ -567,22 +593,22 @@ pub const Round = struct {
         rd.ekv_ref = 0;
         for (w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
-            rd.e_in = try a.take(R * ew.k * 2);
+            rd.e_in = try own.take(R * ew.k * 2);
             const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
-            rd.ek = try a.take(R * ew.n * 4);
-            rd.ekg = try a.take(e.world * R * en * 4);
-            rd.ekv = try a.take(R * en * 2);
-            if (e.round_engram == .check) rd.ekv_ref = try a.take(c.engram_layers.slice().len * 2 * R * en * 2);
+            rd.ek = try own.take(R * ew.n * 4);
+            rd.ekg = try own.take(e.world * R * en * 4);
+            rd.ekv = try own.take(R * en * 2);
+            if (e.round_engram == .check) rd.ekv_ref = try own.take(c.engram_layers.slice().len * 2 * R * en * 2);
             break;
         }
-        rd.xc = try a.take(R * d * 2);
+        rd.xc = try own.take(R * d * 2);
         const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else w.head.n; // a rank's vocabulary half (2D: both pairs' parts)
-        rd.hl = try a.take(R * w.head.n * 4);
-        rd.hg = try a.take(e.world * R * hh * 4);
+        rd.hl = try own.take(R * w.head.n * 4);
+        rd.hg = try own.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
-        rd.hp = try a.take(R * 8);
-        rd.hpair = try a.take(e.world * R * 8);
-        rd.hc = try a.take(R * cand_stride);
+        rd.hp = try own.take(R * 8);
+        rd.hpair = try own.take(e.world * R * 8);
+        rd.hc = try own.take(R * cand_stride);
         rd.hcr = try a.take(e.world * R * cand_stride);
         rd.want = 0;
         rd.head = .full;
@@ -593,10 +619,10 @@ pub const Round = struct {
         for (w.layers, 0..) |lay, li| {
             var k: usize = 0;
             for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
-            const dst = try a.take(k * 2);
+            const dst = try own.take(k * 2);
             var off: usize = 0;
             for (lay.wo_a[0..lay.groups]) |wo| {
-                try gpu.copyD2DAsync(e.d, e.s.handle, dst + off * 2, wo.suh, wo.k * 2);
+                if (own.on) try gpu.copyD2DAsync(e.d, e.s.handle, dst + off * 2, wo.suh, wo.k * 2);
                 off += wo.k;
             }
             rd.wo_suh[li] = dst;
@@ -620,6 +646,7 @@ pub const Round = struct {
         rd.cfork = null;
         rd.cjoin = null;
         rd.timer = null;
+        rd.left_out = own.left_out;
         return rd;
     }
 
@@ -914,6 +941,7 @@ fn keepsTiles(e: *const Engine, rd: *const Round, li: usize) bool {
 
 /// TF_DS_INDEX_TILE_SELECT=check, after a synchronized round: the top-k's tiles and final ids against _topk_sel's.
 pub fn checkTileSelect(e: *const Engine, rd: *const Round) !void {
+    try rd.hasAll();
     const rows = if (rd.own) |o| o.end - o.first else rd.r; // a split round's own rows (selected last, over every row's)
     var layers: usize = 0;
     for (e.w.layers, 0..) |lay, li| {
@@ -1157,6 +1185,7 @@ var fuse_checked: bool = false; // the first round compared has been logged
 
 /// TF_DS_DENSE_FUSE=check, after a synchronized round: every fused layer's wo_b rows against the two launches'.
 pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
+    try rd.hasAll();
     if (rd.r > exl3_linear.pair_rows) return; // two launches: nothing to compare
     var layers: usize = 0;
     const n = rd.r * e.c.hidden * 4;
@@ -1309,6 +1338,7 @@ fn indexSelect(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: 
 
 /// The check modes of a split selection, after a synchronized round: its ids against this rank's own of every row.
 pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
+    try rd.hasAll();
     if (rd.own == null) return;
     const kk = e.c.index_topk;
     const a = std.heap.page_allocator;
@@ -1573,6 +1603,7 @@ pub const Graphs = struct {
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
 /// probe sees only the round's end (its logits and taps).
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
+    try rd.hasAll();
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
@@ -1879,6 +1910,7 @@ fn engramByRows(e: *const Engine, rd: *Round, ch: *const Chunk, l: usize, ew: we
 
 /// TF_DS_ROUND_ENGRAM_ROWS=check, after a synchronized round: a differing bit or a failed comparison ends the pair.
 pub fn checkEngramRows(e: *const Engine, rd: *const Round) !void {
+    try rd.hasAll();
     if (!engramRowsAny(e, rd.r)) return;
     compareEngramRows(e, rd) catch |err| {
         std.log.warn("dsv41: TF_DS_ROUND_ENGRAM_ROWS=check: rank {d}: {s}; collectives aborted", .{ e.comm.rank, @errorName(err) });
@@ -1908,6 +1940,7 @@ fn compareEngramRows(e: *const Engine, rd: *const Round) !void {
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
 pub fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    try rd.hasAll();
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
@@ -2038,6 +2071,180 @@ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     return error.NotPortedYet;
 }
 
+/// Round.init at the served shapes (16 rows, a context of 1,048,527, two ranks) on a runtime that only counts.
+const InitFake = struct {
+    var mallocs: usize = 0;
+    var writes: usize = 0;
+    driver: gpu.Driver = undefined,
+    pinned: [1 << 10]u8 align(16) = undefined,
+    staging: gpu.Staging = undefined,
+    c: @import("config.zig").Config = undefined,
+    layers: [43]weights.Layer = undefined,
+    w: weights.Weights = undefined,
+    e: Engine = undefined,
+
+    fn init(f: *InitFake, a: std.mem.Allocator) !void {
+        const F = struct {
+            fn malloc(p: *?*anyopaque, _: usize) callconv(.c) gpu.abi.Result {
+                mallocs += 1;
+                p.* = @ptrFromInt(mallocs << 32); // (blocks far apart)
+                return 0;
+            }
+            fn free(_: ?*anyopaque) callconv(.c) gpu.abi.Result {
+                return 0;
+            }
+            fn fill(dst: ?*anyopaque, _: u8, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+                std.debug.assert(@intFromPtr(dst.?) >= 1 << 32);
+                writes += 1;
+                return 0;
+            }
+            fn copy(dst: ?*anyopaque, _: ?*anyopaque, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+                std.debug.assert(@intFromPtr(dst.?) >= 1 << 32);
+                writes += 1;
+                return 0;
+            }
+            fn create(ev: *gpu.abi.Event, _: c_uint) callconv(.c) gpu.abi.Result {
+                ev.* = @ptrFromInt(8);
+                return 0;
+            }
+            fn capturing(_: gpu.abi.Stream, s: *gpu.abi.CaptureStatus) callconv(.c) gpu.abi.Result {
+                s.* = .none;
+                return 0;
+            }
+            fn event(_: gpu.abi.Event) callconv(.c) gpu.abi.Result {
+                return 0;
+            }
+            fn record(_: gpu.abi.Event, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+                return 0;
+            }
+        };
+        mallocs = 0;
+        writes = 0;
+        const api = &f.driver.api;
+        api.hipMalloc = F.malloc;
+        api.hipFree = F.free;
+        api.hipMemsetD8Async = F.fill;
+        api.hipMemcpyHtoDAsync = F.copy;
+        api.hipMemcpyDtoDAsync = F.copy;
+        api.hipStreamIsCapturing = F.capturing;
+        api.hipEventCreateWithFlags = F.create;
+        api.hipEventDestroy = F.event;
+        api.hipEventQuery = F.event;
+        api.hipEventRecord = F.record;
+        f.staging = .{ .d = &f.driver, .ring = .{ .d = &f.driver, .bytes = &f.pinned }, .events = @splat(.{ .d = &f.driver, .handle = @ptrFromInt(8) }) };
+        for (&f.staging.free_events, 0..) |*x, i| x.* = i;
+        f.staging.free_len = f.staging.free_events.len;
+        const config = @import("config.zig");
+        var why: config.Why = .{};
+        f.c = try config.parse(a, config.test_config, &why);
+        const lin = struct {
+            fn of(k: u32, n: u32) weights.Linear {
+                return .{ .words = 1, .suh = 1 << 33, .svh = 1, .k = k, .n = n, .k2 = 6 };
+            }
+        }.of;
+        for (&f.layers, 0..) |*l, i| {
+            l.* = .{ .idx = @intCast(i), .ratio = f.c.ratios[i], .wo_a = @splat(lin(4096, 1024)), .wo_b = lin(4096, 5120) };
+            if (f.c.index_sources.has(i)) l.idx_wq_b = lin(1280, 4096);
+            if (f.c.index_sources.has(i) and f.c.kv_sources.has(i)) l.idx_wk = lin(512, 128);
+            if (f.c.engram_layers.has(i)) l.engram_wkv = lin(3072, 25600);
+        }
+        f.w = .{ .gpa = a, .head = lin(5120, 64640), .layers = f.layers[0..f.c.layers] };
+        f.e = undefined;
+        f.e.d = &f.driver;
+        f.e.s = .{ .d = &f.driver, .handle = null };
+        f.e.c = &f.c;
+        f.e.w = &f.w;
+        f.e.world = 2;
+        f.e.two = null;
+        f.e.staging = &f.staging;
+        f.e.round_rows = 16;
+        f.e.tile_select = .split;
+        f.e.dense_fuse = .on;
+        f.e.round_index = .split;
+        f.e.split_keys = .split;
+        f.e.round_engram = .split;
+    }
+};
+
+test "CARD=1: Round.init leaves out every buffer but card_fields, and nothing with the card off" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try a.create(InitFake);
+    f.* = .{};
+    try f.init(a);
+    var on: prompt.Arena = try .init(&f.driver, 0);
+    const all = try Round.init(&f.e, &on, a, 1048527, .all);
+    const wrote = InitFake.writes;
+    var card: prompt.Arena = try .init(&f.driver, 0);
+    const rd = try Round.init(&f.e, &card, a, 1048527, .card);
+    // the card off: every buffer there, as many bytes as before Part existed, no refusal
+    try std.testing.expectEqual(served_round_bytes, on.used);
+    try std.testing.expectEqual(0, all.left_out);
+    try all.hasAll();
+    // the card on: nothing written, the rest of the bytes left out and counted
+    try std.testing.expect(wrote == 3 + 4 * f.c.layers and InitFake.writes == wrote);
+    try std.testing.expectEqual(on.used, card.used + rd.left_out);
+    try std.testing.expectEqual(served_left_out, rd.left_out);
+    // a field added to Round belongs to one of these lists
+    const none = [_][]const u8{ "launch_mark", "clk", "amax", "cidx_ref", "tile_ref", "fuse_ref", "ekv_ref", "pick_r", "mw_r", "sh_g", "sh_u", "sh_h", "sh_y" };
+    @setEvalBranchQuota(100_000);
+    inline for (@typeInfo(Round).@"struct".field_names) |name| if (@FieldType(Round, name) == u64) {
+        const is = struct {
+            fn in(comptime list: []const []const u8) bool {
+                for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+                return false;
+            }
+        }.in;
+        errdefer std.debug.print("Round.{s}\n", .{name});
+        try std.testing.expectEqual(!comptime is(&none), @field(all, name) != 0);
+        try std.testing.expectEqual(comptime is(&card_fields), @field(rd, name) != 0);
+    };
+    try std.testing.expect(rd.pbufs.tpos == 0 and rd.pbufs.cand == 0 and rd.pbufs.every == 0 and rd.sink.cnt == 0);
+    for (rd.wo_suh, all.wo_suh) |x, y| try std.testing.expect(x == 0 and y != 0);
+}
+
+test "a shared block is 256 MiB unless set, and a smaller one changes only the blocks opened after it" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const f = try arena.allocator().create(InitFake);
+    f.* = .{};
+    try f.init(arena.allocator());
+    var a: prompt.Arena = try .init(&f.driver, 0);
+    const first = try a.take(100 << 10);
+    try std.testing.expectEqual(256 << 20, a.reserved);
+    a.block = 128 << 20;
+    try std.testing.expectEqual(first + (100 << 10), try a.take(60 << 20)); // still the first block's
+    for (0..3) |_| _ = try a.take(60 << 20);
+    try std.testing.expectEqual(256 << 20, a.reserved);
+    _ = try a.take(60 << 20);
+    try std.testing.expectEqual((256 + 128) << 20, a.reserved);
+    _ = try a.take(64 << 20); // and a large piece still has a block to itself
+    try std.testing.expectEqual((256 + 128 + 64) << 20, a.reserved);
+}
+
+/// Round.init's bytes at the served shapes (InitFake), and those Part.card leaves out.
+const served_round_bytes = 262_303_596;
+const served_left_out = 253_028_844;
+
+test "CARD=1: whatever reads a buffer left out is refused before a launch" {
+    var rd: Round = undefined;
+    rd.left_out = 1;
+    const e: *const Engine = undefined; // (refused before it is read)
+    const no = error.RoundBuffersLeftOut;
+    try std.testing.expectError(no, forward(e, &rd, undefined, undefined, &.{}, null, &.{}, .{ .ids = &.{1}, .pos = &.{0} }, 1024, null, null));
+    try std.testing.expectError(no, checkTileSelect(e, &rd));
+    try std.testing.expectError(no, checkDenseFuse(e, &rd));
+    try std.testing.expectError(no, checkIndexRows(e, &rd));
+    try std.testing.expectError(no, checkEngramRows(e, &rd));
+    var spare: u64 = 0;
+    var pending: ?u64 = null;
+    var pf: ?PendingFold = null;
+    try std.testing.expectError(no, mix(e, &rd, 0, &spare, &pending, &pf, @splat(0), 0, 0, 0, 1));
+}
+
 test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream is refused" {
     const sk: tri_hc.Sink = .{ .s = undefined, .fork = undefined, .cnt = 0x40 };
     try std.testing.expectEqual(@as(u64, 0x40), mixSink(sk).?.cnt); // off: the round's sink, as before
@@ -2046,6 +2253,7 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     try std.testing.expect(mixSink(sk) == null);
     // refused before it reads the round or the engine
     var rd: Round = undefined;
+    rd.left_out = 0;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
 }
 
@@ -2186,6 +2394,7 @@ test "TF_DS_INDEX_TILE_SELECT: a round's index layer picks its tiles with the to
     e.w = &w;
     e.round_rows = default_rows;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.keys = 1 << 40;
     rd.tmax = 2 << 40;
     rd.ktop = 3 << 40;
@@ -2325,6 +2534,7 @@ test "TF_COLL_FOLD_LATE: from its row count on, a round's and a drafter's mixes 
     e.comm = &cm;
     e.world = 2;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.side = null;
     rd.side_out = false;
     rd.pf_pending = null;
@@ -2433,6 +2643,7 @@ test "TF_COLL_FOLD_LATE: from its row count on, a round's and a drafter's mixes 
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
     // refused before it reads the engine or the prefetch stream
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.pf_pending = .{};
     try std.testing.expectError(error.PrefetchPending, rd.joinPrefetch(undefined));
 }
@@ -2507,6 +2718,7 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     e.ring = null;
     e.two = null;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.pf = .{ .d = d, .handle = @ptrFromInt(0x20) }; // the prefetch stream, its fork (0x30) and join (0x40) events
     rd.pf_fork = .{ .d = d, .handle = @ptrFromInt(0x30) };
     rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
@@ -2568,6 +2780,7 @@ test "a round's experts split from TF_DS_EXPERTS_SPLIT_ROWS's first number on, w
     var ch: Chunk = undefined;
     ch.xsd = exl3_experts.FakeDecode.scratch;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.pf = null;
     rd.clk = 0;
     rd.timer = null;
@@ -2620,6 +2833,7 @@ test "TF_DS_ROUND_INDEX_ROWS: the split is one answer for both ranks from the ro
 
 test "TF_DS_ROUND_INDEX_ROWS: a rank's own glue is its rows of the round's, 16-byte aligned" {
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.glue = 0x10000;
     for (2..default_rows + 1) |rows| for (0..2) |rank| {
         const own = try index_rows.Plan.init(rows, default_rows, rank);
@@ -2668,6 +2882,7 @@ test "TF_DS_INDEX_TILE_SELECT=check: a split round compares the rank's own rows,
     const kept = try std.testing.allocator.alloc(i64, 4 * default_rows * 512);
     defer std.testing.allocator.free(kept);
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.tile_ref = @intFromPtr(kept.ptr);
     rd.bucket = 262144;
     rd.r = 5;
@@ -2754,6 +2969,7 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
     const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close };
     var fk: u8 = 0;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.by_keys = false;
     // 16-byte aligned buffers, 1 GiB apart
     var next: u64 = 1 << 40;
@@ -2870,6 +3086,7 @@ test "TF_DS_INDEX_SPLIT_KEYS: one answer for both ranks from the rows and bucket
 test "TF_DS_INDEX_SPLIT_KEYS: the key glue of a long and a short stream, on both ranks; the rest of the glue stays" {
     const total = (glue_n + own_glue.len + key_glue_n) * max_rows;
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.glue = 0x10000;
     const R = 5;
     const base = [R]i64{ 0, 0, 0, 262144, 262144 };
@@ -2956,6 +3173,7 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
     const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close };
     var fk: u8 = 0;
     var rd: Round = undefined;
+    rd.left_out = 0;
     var next: u64 = 1 << 40;
     inline for (.{ "glue", "iq4", "iw", "keys", "score", "cand", "bmax", "pidx", "cblk", "cidx", "cidx_ref", "ktop", "tmax", "kbest" }) |name| {
         @field(rd, name) = next;
@@ -3138,6 +3356,7 @@ test "TF_DS_INDEX_TILE_SELECT=check: a layer split by keys is not compared, the 
     defer std.testing.allocator.free(kept);
     @memset(kept, 0);
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.tile_ref = @intFromPtr(kept.ptr);
     rd.own = null;
     rd.r = 3;
@@ -3222,6 +3441,7 @@ test "TF_DS_INDEX_SPLIT_KEYS: a replayed graph's second round reads its own stre
         var fresh: [total]i64 align(16) = @splat(-9);
         var in: [5 * evenRows(max_rows)]i64 align(16) = undefined;
         var rd: Round = undefined;
+        rd.left_out = 0;
         rd.glue = @intFromPtr(&used);
         rd.inputs = @intFromPtr(&in);
         try Set.round(&e, &rd, first);
@@ -3276,6 +3496,7 @@ test "TF_DS_ROUND_ENGRAM_ROWS: the rows exchange from 2 rows on, its own rows re
     // the peer's projection of a rank's columns, as engramPeerLoad leaves it
     e.engram_peer = .{ .{ .words = 0x4000, .suh = 0x5000, .svh = 0x6000, .k = 3072, .n = 12800, .k2 = 12, .plan_n = 25600 }, null };
     var rd: Round = undefined;
+    rd.left_out = 0;
     rd.e_in = 0x10000;
     rd.ekg = 0x20000;
     rd.ekv_ref = 0x30000;
@@ -3598,6 +3819,7 @@ test "TF_DS_ROUND_ENGRAM_ROWS: both ranks' rows exchange gives the projections' 
     const refs = try a.alignedAlloc(u8, .fromByteUnits(256), 2 * R * N * 2);
     @memset(refs, 0);
     rd[0].ekv_ref = @intFromPtr(refs.ptr);
+    rd[0].left_out = 0;
     try checkEngramRows(&e[0], &rd[0]);
     try std.testing.expectEqual(@as(usize, 1), S.aborts);
     S.readback_ok = false;

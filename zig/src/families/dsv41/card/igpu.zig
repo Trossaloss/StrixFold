@@ -56,6 +56,7 @@ fn launch(e: *const prompt.Engine, f: gpu.Function, rows: usize, p: anytype) !vo
 /// api.igpu.queue. An error leaves a round half queued: the caller raises the host's fault, which ends every wait.
 pub fn queue(k: *const Kernels, hip: u64, e: *const prompt.Engine, rd: *round.Round, ch: *const prompt.Chunk, d: *const api.Desc) anyerror!void {
     const c = e.c;
+    inline for (round.card_fields) |name| if (@field(rd, name) == 0) return error.RoundBuffersLeftOut;
     var xsd = ch.xsd;
     xsd.slots = slab.slots;
     xsd.split_rows = e.experts_split.layers;
@@ -195,5 +196,21 @@ test "a launch that fails ends queue with its error" {
         Fake.fail_at = n;
         try t.expectError(error.Invalid, queue(&r.k, 0x1000, &r.e, &r.rd, &r.ch, &d));
         try t.expectEqual(n, Fake.got.items.len);
+    }
+}
+
+test "a buffer of the round that was never allocated ends queue before its first launch" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var r: Rig = undefined;
+    r.init();
+    defer r.deinit();
+    r.f.comm.rank = 0;
+    const d = descOf(3);
+    inline for (round.card_fields) |name| {
+        const at = @field(r.rd, name);
+        @field(r.rd, name) = 0;
+        try t.expectError(error.RoundBuffersLeftOut, queue(&r.k, 0x1000, &r.e, &r.rd, &r.ch, &d));
+        try t.expectEqual(0, Fake.got.items.len);
+        @field(r.rd, name) = at;
     }
 }

@@ -1112,7 +1112,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
     const c = eng.c;
     const vocab = vocabOf(eng);
     const R_max = round_mod.default_rows; // the recordings' round bound
-    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
+    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp, .all);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);
@@ -1455,7 +1455,7 @@ fn runLight(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
     const c = eng.c;
     const pts = fx.points;
     const vocab = vocabOf(eng);
-    var rd = try round_mod.Round.init(eng, arena, a, tokens);
+    var rd = try round_mod.Round.init(eng, arena, a, tokens, .all);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);
@@ -1601,7 +1601,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
     const vocab = vocabOf(eng);
     const R_max = round_mod.default_rows; // the recordings' round bound
     const most = 5; // the engine's drafts (--mtp-drafts 5)
-    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
+    var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp, .all);
     if (side_on) try rd.useSide(eng);
     defer rd.dropSide(eng);
     if (prefetch_on) try rd.usePrefetch(eng);
