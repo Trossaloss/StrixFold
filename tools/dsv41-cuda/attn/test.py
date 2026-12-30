@@ -301,6 +301,33 @@ def t_attn_broken(k, arch):
 
 
 # ---- norms ------------------------------------------------------------------------------------------------------------------------
+BEFORE = [("float m = -0x1.fffffep+127f;", "float m = -1e30f;"), ("make_float2(-0x1.fffffep+127f, 0.f)", "make_float2(-1e30f, 0.f)"),
+          ("if (__fsub_rn(sink, m) > 88.f) m = sink;", "")]
+
+
+def t_attn_extreme(k, arch):
+    """Finite inputs whose sums need the true maximum: every key and the sink below -1e30 (was 0/0), and a sink more than exp's range
+    above every key (was 0). The kernel without the two fixes must fail both, and give the same bits on ordinary rows."""
+    C.build("extreme-before-", BEFORE, (arch,))
+    old = C.Card(C.WORK / f"extreme-before-{arch}.cubin")
+    for what, pos, q0, sink, want in (("all scores near -3.6e30", 0, -2.0 ** 106, -2.0 ** 103, 1.0), ("sink 89 above every key", 127, 0.0, 89.0, 128 / (128 + np.exp(89.0))),
+                                      ("sink 87.9 above every key", 127, 0.0, 87.9, 128 / (128 + np.exp(87.9))), ("sink 500 above every key", 127, 0.0, 500.0, 0.0)):
+        d = Attn(0)
+        q, ring = np.zeros((N, H, HD), np.float32), np.zeros((d.ring_size * d.streams, HD), np.float32)
+        q[..., 0], ring[:, 0] = q0, 1
+        d.q, d.pos = q.astype(ml_dtypes.bfloat16).view(np.uint16), np.full(N, pos)
+        d.b["wsrc"], d.b["sink"] = Buf.of(ring.astype(ml_dtypes.bfloat16).view(np.uint16)), Buf.of(np.full(H, sink, np.float32))
+        good = {}
+        for n, kk in (("now", k), ("before", old)):
+            o = val(d.run(kk, N)[0])
+            good[n] = bool(np.isfinite(o).all() and (o[..., 1:] == 0).all() and np.all(np.abs(o[..., 0] - want) <= max(2.0 ** -7 * want, 1e-39)))
+            print(f"       {what}, {n}: first value {o[0, 0, 0]:.4g}, exact {want:.4g}")
+        rec(f"attn extreme: {what}", good["now"] and good["before"] == (what.startswith("sink 87") or what.startswith("sink 500")), **good)
+    for picks in (0, 512, 40):
+        d = Attn(picks)
+        rec(f"attn picks={picks}: the same bits as before the fixes", np.array_equal(d.run(k, N)[0], d.run(old, N)[0]))
+
+
 def norm_exact(x, w):
     return w * x / np.sqrt(np.mean(x * x, -1, keepdims=True) + EPS)
 

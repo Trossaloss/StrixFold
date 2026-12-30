@@ -141,7 +141,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_ca
         v[2] = __fadd_rn(v[2], t.z);
         v[3] = __fadd_rn(v[3], t.w);
     }
-    float m = -1e30f;
+    float m = -0x1.fffffep+127f;                               // below every finite score; a block without keys: exp(-inf - m) = 0, l = 0
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         v[i] = ok_s[2 * e + i] ? __fmul_rn(v[i], a.scale) : -__int_as_float(0x7f800000);
@@ -199,7 +199,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
 #pragma unroll
     for (int i = 0; i < MAXB / 4; ++i) pv[i] = i * 4 + (hl >> 2) < blocks ? gp<const uint4>(a.scores)[(h0 + h) * 80 + 16 * i + hl] : make_uint4(0, 0, 0, 0);
     const float2* ml = scratch_ml(a, h0 + h);
-    const float2 none = make_float2(-1e30f, 0.f), ml0 = hl < blocks ? ml[hl] : none, ml1 = hl + 16 < blocks ? ml[hl + 16] : none;
+    const float2 none = make_float2(-0x1.fffffep+127f, 0.f), ml0 = hl < blocks ? ml[hl] : none, ml1 = hl + 16 < blocks ? ml[hl + 16] : none;
     const float sink = gp<const float>(a.sink)[blockIdx.y * 16 + h];
     const int64_t cb = a.cbase && a.n_idx ? gp<const int64_t>(a.cbase)[r] : 0;
     auto fetch = [&](int b) {
@@ -233,6 +233,8 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
         float m = fmaxf(ml0.x, ml1.x);
 #pragma unroll
         for (int x = 1; x < 16; x <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x));
+        // exp(sink - m) overflows past 88.7: then the sink is the maximum; below, the keys' maximum as ever (the same bits)
+        if (__fsub_rn(sink, m) > 88.f) m = sink;
         const float a0 = expf(__fsub_rn(ml0.x, m)), a1 = expf(__fsub_rn(ml1.x, m));
         float l = __fmaf_rn(ml0.y, a0, __fmul_rn(ml1.y, a1));
 #pragma unroll

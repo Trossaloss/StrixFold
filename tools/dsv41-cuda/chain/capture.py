@@ -113,7 +113,10 @@ class Round:
         if any(head[0][k] != head[1][k] for k in same):
             raise Broken(f"round {n}: the ranks' files are of different rounds")
         s.n, s.ids, s.pos, s.base, s.R = n, head[0]["ids"], np.array(head[0]["pos"]), head[0]["base"], len(head[0]["ids"])
+        s.bucket = head[0]["bucket"]
         want = plan(head[0]["pos"])
+        if s.bucket <= 16384:                                       # every block is in the pool: no choice of blocks (round.zig has_cblk)
+            want = [t for t in want if t[0] != "cblk"]
         for k in (0, 1):
             got = [(t[0], t[1], t[2], tuple(t[3])) for t in head[k]["tensors"]]
             if got != want:
