@@ -76,6 +76,8 @@ test {
     _ = @import("card/forward_test.zig");
     _ = @import("card/link.zig");
     _ = @import("card/fill_api.zig");
+    _ = @import("card/fill_igpu.zig");
+    _ = @import("card/fill_igpu_test.zig");
     _ = @import("card/fill.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");
