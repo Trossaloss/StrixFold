@@ -11,7 +11,7 @@
 #include "dense.cuh"
 
 /* Tests only, builds broken on purpose: 4 the codebook's step one fp16 ulp off, 5 the epilogue sums rounded to bf16 first,
- * 6 a sum that depends on where the part is cut */
+ * 6 a sum that depends on where the part is cut, 19 fill_engram_rot takes rank 0's columns twice */
 #ifndef TF_DS_CARD_FILL_BREAK
 #define TF_DS_CARD_FILL_BREAK 0
 #endif
@@ -131,3 +131,14 @@ TF_FI void fill_gemm(const tf_ds_exl3_gargs& args) {
 TF_DS_CARD_FILL_GEMM(10)
 TF_DS_CARD_FILL_GEMM(12)
 TF_DS_CARD_FILL_GEMM(16)
+
+/* A warp a (row, 128 columns), 48 of them a row */
+extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_fill_engram_rot(const __grid_constant__ tf_ds_card_fill_engram_rot_args a) {
+    const int row = blockIdx.x / 6, c = blockIdx.x % 6 * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, at = c * 128 + 4 * lane;
+    const int rank = TF_DS_CARD_FILL_BREAK == 19 ? 0 : c / 24;
+    float v[4], s[4];
+    load4(a.x[rank], BF16, (size_t)row * 3072 + c % 24 * 128 + 4 * lane, v);
+    load4(a.suh, F16, at, s);
+    rot128_in(v, s, lane);
+    store4(a.xh, F16, (size_t)row * 6144 + at, v);
+}

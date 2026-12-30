@@ -16,7 +16,7 @@ from fill import H, W, X, RF, bf, b16, Buf, D, C, I64, F32                      
 # build: (layer, a check that must be among the failures)
 BROKEN = {1: (5, "attn partial dots = HIP's order"), 2: (0, "attn partial dots = HIP's order"), 3: (5, "attn comb"), 4: (5, "attn.wq_a"), 5: (5, "attn.wo_b, rank 0's half"), 6: (5, "cut "),
           7: (5, "attention"), 8: (5, "attention"), 9: (2, "pairs compressed"), 10: (5, "cut "), 11: (5, "window rows"), 12: (2, "latents stored"), 13: (2, "index weights"), 14: (2, "index scores"),
-          15: (2, "selection"), 16: (1, "Engram gate"), 17: (2, "rotated for idx wk"), 18: (2, "index query")}
+          15: (2, "selection"), 16: (1, "Engram gate"), 17: (2, "rotated for idx wk"), 18: (2, "index query"), 19: (1, "rotated for engram.wkv")}
 
 
 def linears(st, k):

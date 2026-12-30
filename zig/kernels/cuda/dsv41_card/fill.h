@@ -25,7 +25,9 @@
  *   11  fill_gemm {wo_a 0 .. 7}, each with its half of wo_b's rotation folded in
  *   12  fill_gemm {wo_b rank 0, wo_b rank 1}     two fp32 partials [M, D], the next fill_mix's g[0], g[1]
  *   13  fill_mix (np 2), fill_finish             the ffn site; out = the routed experts' input
- * Engram layers 1 and 14: tf_ds_card_engram_gate (mix_abi.h; np 2, grid M: one launch posts and gates), then fill_mix0.
+ * Engram layers 1 and 14, before step 1, any time after the ranks' hash rows are there: fill_engram_rot, then fill_gemm
+ * {engram.wkv}: K 6144 (rank 0's columns first), N 25600, bf16 [M, 5 D], in one chain over K (HIP: the ranks' halves of K, then
+ * their sum). Then in step 1's place tf_ds_card_engram_gate (mix_abi.h; np 2, grid M: one launch posts and gates), fill_mix0.
  * The chunk's first streams: tf_ds_card_embed_init (mix_abi.h, any M; emb = the rows, ids = 0 .. M - 1), then fill_mix0.
  * hc_post, embed_init, engram_gate, q_kv_norm, kv_store, rope_qd, index_* and rot_many take any M; their headers' limit of 16
  * rows (and the host checks that carry it) is decode's.
@@ -90,6 +92,15 @@ typedef struct {
  * K 4096, T + r * 256 * stride_k words (stride_nb the whole tensor's: fill_gemm_add's K_whole), y = at + r M D floats. */
 typedef tf_ds_exl3_gargs tf_ds_card_fill_gemm_args;
 
+/* tf_ds_card_fill_engram_rot: the two ranks' raw hash rows, side by side, rotated for engram.wkv. x may be host memory (each
+ * value is read once). x, suh, xh 8-aligned. */
+typedef struct {
+    uint64_t x[2]; /* bf16 [M, 3072]  rank 0's columns, rank 1's */
+    uint64_t suh;  /* fp16 [6144] */
+    uint64_t xh;   /* fp16 [M, 6144] */
+    int32_t rows, pad0;
+} tf_ds_card_fill_engram_rot_args;
+
 /* tf_ds_card_fill_compress: pair g = rows 2 g, 2 g + 1: lat[g] = bf16(sum kv softmax(gate)); and the last min(M, raw_rows)
  * rows of kv and gate into the raw stores at position % raw_rows. start is even, M even. All 16-aligned, lat 8. */
 typedef struct {
@@ -140,6 +151,7 @@ TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_mix_grid(int32_t rows) { return tf
 /* (512 columns of one stream, 8 rows), then a row's collapse in five blocks */
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_mix0_grid(int32_t rows) { return tf_ds_card_fill_grid1((int64_t)((rows + 7) / 8) * 40 + (int64_t)rows * 5); }
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_finish_grid(int32_t rows) { return tf_ds_card_fill_grid1(rows); }
+TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_engram_rot_grid(int32_t rows) { return tf_ds_card_fill_grid1((int64_t)rows * 6); }
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_compress_grid(int32_t rows) { return tf_ds_card_fill_grid1((rows + 3) / 4); }
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_attn_grid(int32_t rows, int32_t heads) {
     tf_ds_card_grid g = {(uint32_t)rows, (uint32_t)heads / 32, 1, TF_DS_CARD_FILL_BLOCK};
@@ -190,6 +202,9 @@ TF_DS_CARD_FN int tf_ds_card_fill_finish_ok(const tf_ds_card_fill_finish_args* a
     return tf_ds_card_fill_rows_ok(a->rows) && a->iters >= 1 && (a->nw | a->out) % 8 == 0
         && (a->part | a->scale | a->base | a->pre_out | a->post | a->comb) % 4 == 0;
 }
+TF_DS_CARD_FN int tf_ds_card_fill_engram_rot_ok(const tf_ds_card_fill_engram_rot_args* a) {
+    return tf_ds_card_fill_rows_ok(a->rows) && a->x[0] && a->x[1] && (a->x[0] | a->x[1] | a->suh | a->xh) % 8 == 0;
+}
 TF_DS_CARD_FN int tf_ds_card_fill_compress_ok(const tf_ds_card_fill_compress_args* a) {
     return tf_ds_card_fill_rows_ok(a->rows) && a->rows % 2 == 0 && a->start >= 0 && a->start % 2 == 0 && a->raw_rows > 0
         && (a->kv | a->gate | a->raw_kv | a->raw_gate) % 16 == 0 && a->lat % 8 == 0;
@@ -204,6 +219,7 @@ TF_DS_CARD_FN int tf_ds_card_fill_ring_ok(const tf_ds_card_fill_ring_args* a) {
 
 TF_DS_ASSERT(sizeof(tf_ds_card_fill_mix_args) == 88, "tf_ds_card_fill_mix_args");
 TF_DS_ASSERT(sizeof(tf_ds_card_fill_finish_args) == 144, "tf_ds_card_fill_finish_args");
+TF_DS_ASSERT(sizeof(tf_ds_card_fill_engram_rot_args) == 40, "tf_ds_card_fill_engram_rot_args");
 TF_DS_ASSERT(sizeof(tf_ds_card_fill_compress_args) == 56, "tf_ds_card_fill_compress_args");
 TF_DS_ASSERT(sizeof(tf_ds_card_fill_attn_args) == 136, "tf_ds_card_fill_attn_args");
 TF_DS_ASSERT(sizeof(tf_ds_card_fill_ring_args) == 32, "tf_ds_card_fill_ring_args");

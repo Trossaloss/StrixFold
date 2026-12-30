@@ -121,7 +121,7 @@ class Layer:
         put = lambda a: Buf(np.ascontiguousarray(a).nbytes, np.ascontiguousarray(a))
         s.lin = {}
         for n in W.linears(l):
-            if n.startswith("ffn.shared") or n == "engram.wkv": continue
+            if n.startswith("ffn.shared"): continue
             tr, suh, svh, K, N, b = st.linear(l, n)
             s.lin[n] = dict(T=put(W.strips(tr)), suh=put(suh), svh=put(svh), K=K, N=N, K2=2 * b)
         s.pl = {n: put(st.plain(l, n)) for n in W.plain(l) if not n.startswith("engram")}
@@ -190,8 +190,8 @@ class Layer:
             s.top_in = top
             s.B["top_in"] = put(top)
         if s.eng:
-            s.ekv = RF.bf16(noise(M, "ffn.shared_experts.w2").repeat(5, 0).reshape(M, 5, D) * g.random((M, 5, 1)))
-            s.B["ekv"] = put(b16(s.ekv))
+            s.eg = RF.bf16(g.standard_normal((M, 6144)) * .5)
+            s.B.update(eg0=put(b16(s.eg[:, :3072])), eg1=put(b16(s.eg[:, 3072:])), ekv=Buf(R * 10 * D), xe=Buf(R * 12288))
         n = R
         sizes = dict(h1=n * 8 * D, h2=n * 8 * D, he=n * 8 * D, part=n * 40 * 128, pre_a=n * 16, pre_f=n * 16, post=n * 16, comb=n * 64, xA=n * 2 * D, xF=n * 2 * D,
                      xh=4 * n * 2 * D, qa=n * 2560, ykv=n * 1024, ckv=n * 2048, cgate=n * 2048, qr=n * 2560, xq=n * 2560, xiq=n * 2560, win=n * 1024, q=n * 65536, q0=n * 65536, xo=n * 65536,
@@ -296,7 +296,15 @@ class Layer:
                 s.say("embedding streams", np.array_equal(s.dn("he", (R, 4, D), np.uint16), b16(s.h[sl])) and np.array_equal(s.dn("pre_f", (R, 4), np.float32), s.pre[sl]))
             x, np_, streams = s.p("he"), 0, "he"
         if s.eng:
-            a = args_of("tf_ds_card_engram_args", h=x, kv=at("ekv", 10 * D), qk=pl["qk"].p, out=s.p("he"), g=g + [0, 0], post=po, comb=co, eps=EPS, rows=R, np=2)
+            w = lin["engram.wkv"]
+            a = args_of("tf_ds_card_fill_engram_rot_args", x=[at("eg0", 6144), at("eg1", 6144)], suh=w["suh"].p, xh=s.p("xe"), rows=R)
+            s.struct("engram rot", "fill_engram_rot", a, k.grid("fill_engram_rot_grid", R), ("xe",), mod="fill_gemm")
+            s.gemm("engram wkv", [(w, s.p("xe"), 6144, s.p("ekv"), 5 * D, BF16, {}, None)], R, ["ekv"])
+            if ref:
+                xe, v = s.dn("xe", (R, 6144), np.float16), s.dn("ekv", (R, 5 * D), np.uint16)
+                s.cmp("rotated for engram.wkv", xe, s.X("engram.wkv").rot(s.eg[sl])); s.cmp("engram.wkv", v, product(s.X("engram.wkv"), xe, "bf16"))
+                s.ekv = bf(v).reshape(R, 5, D)
+            a = args_of("tf_ds_card_engram_args", h=x, kv=s.p("ekv"), qk=pl["qk"].p, out=s.p("he"), g=g + [0, 0], post=po, comb=co, eps=EPS, rows=R, np=2)
             s.go("engram", "mix", "tf_ds_card_engram_gate", ((R,), 256), a, out=("he",))
             if ref: s.engram(sl, R)
             x, np_, streams = s.p("he"), 0, "he"
@@ -327,7 +335,7 @@ class Layer:
             s.cmp("q normed", got, X.rmsnorm(I["qa"], P("attn.q_norm.weight")))
             s.cmp("rotated for wq_b", s.dn("xq", (R, 1280), np.float16), s.X("attn.wq_b").rot(bf(got)))
             if s.idx: s.cmp("rotated for idx wq_b", s.dn("xiq", (R, 1280), np.float16), s.X("attn.indexer.wq_b").rot(bf(got)))
-            s.cmp("window rows", bf(s.dn("win", (R, 512), np.uint16)), X.kv_row(I["ykv"], P("attn.kv_norm.weight"), cs, sn))
+            s.cmp("window rows", bf(s.dn("win", (R, 512), np.uint16)), window(I["ykv"], P("attn.kv_norm.weight"), cs, sn))
         if s.kv: s.keys_part(r0, R, I)
         end = (start + R) // 2
         if s.idx: s.index_part(r0, R, end, xA if ref else None, cs, sn)
@@ -367,7 +375,7 @@ class Layer:
         s.go("", "mix", "tf_ds_card_hc_post", ((5 * R,), 256), a, out=("h2",))   # the post alone, for the gate's reference
         got = s.dn("h2", (R, 4, D), np.uint16)
         s.cmp("streams posted (Engram)", got, X.post(s.h[sl], [s.G[0, sl], s.G[1, sl]], s.post[sl], s.comb[sl]))
-        h, kv, qk = bf(got), s.ekv[sl], s.qk.astype(np.float64)
+        h, kv, qk = bf(got), s.ekv, s.qk.astype(np.float64)
         rs = 1 / np.sqrt((h ** 2).mean(-1) + EPS) / np.sqrt((kv[:, :4] ** 2).mean(-1) + EPS) / np.sqrt(D)
         t = h * qk * kv[:, :4]
         dot = t.sum(-1) * rs
@@ -472,7 +480,7 @@ class Layer:
         assert sum(cuts) == s.M
         s.reset()
         got, r0 = {}, 0
-        names = dict(s.OUT, **({"iq4": 8192, "iw": 64, "top": 4096} if s.idx else {}))
+        names = dict(s.OUT, **({"ekv": 10 * D} if s.eng else {}), **({"iq4": 8192, "iw": 64, "top": 4096} if s.idx else {}))
         for R in cuts:
             s.part(r0, R, ref)
             for n, b in names.items(): got.setdefault(n, []).append(s.dn(n, (R, b), np.uint8))
@@ -491,6 +499,16 @@ def product(l, xh, fmt="f32"):
     x = np.asarray(xh, np.float64)
     walk = np.concatenate([(x * x) @ np.square(l.w[:, a:a + 8192].astype(np.float64)) for a in range(0, l.N, 8192)], 1).reshape(len(x), -1, 128).mean(-1)
     return X.out(e, np.maximum(b, 16 * X.U * np.sqrt(l.K) * np.repeat(np.sqrt(walk), 128, -1) * np.abs(l.svh.astype(np.float64))), fmt)
+
+
+def window(y, w, cs, sn):
+    """ref.py's kv_row, wider at the few pairs where the normed value lies so close to a bf16 midpoint that it may round to either
+    side (a pair whose rotation cancels then moves by more than an FP8 step)"""
+    o, n = X.kv_row(y, w, cs, sn), X.rmsnorm(y, w)
+    near = np.abs(np.abs(n.exact - n.value) - X.ulp_bf16(n.exact) / 2) <= n.bound
+    dx = np.where(near, X.ulp_bf16(n.exact), 0)
+    r = X.rope(n.value, cs, sn, dx)
+    return o._replace(bound=o.bound + np.where(X.rope(n.value, cs, sn).bound < r.bound, 2 * r.bound, 0))
 
 
 def idx_weights(x, wp):

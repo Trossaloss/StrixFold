@@ -29,7 +29,7 @@ export -f n; export K O
 J=""
 for a in 86 89; do for f in fill_mix fill_gemm fill_attn mix attn index dense; do J="$J$f $a 0 $O\n"; done; done
 for b in 1 2 3; do J="${J}fill_mix 89 $b $O/break$b\n"; done
-for b in 4 5 6; do J="${J}fill_gemm 89 $b $O/break$b\n"; done
+for b in 4 5 6 19; do J="${J}fill_gemm 89 $b $O/break$b\n"; done
 for b in 7 8 9 10; do J="${J}fill_attn 89 $b $O/break$b\n"; done
 for x in "11 attn" "12 attn" "13 index" "14 index" "15 index" "16 mix" "17 dense" "18 attn"; do set -- $x; J="$J$2 89 0 $O/break$1 $O/break$1\n"; done
 printf "$J" | xargs -P 8 -L 1 bash -c "n \$0 \$1 \$2 \$3 \$4"
