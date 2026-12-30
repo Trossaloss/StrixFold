@@ -324,6 +324,12 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     const card_step = b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)");
     card_step.dependOn(&slab_tests.step);
     step.dependOn(&slab_tests.step);
+    // the same for a prompt chunk's slab
+    const fill = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/fill_slab_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    fill.addImport("card_fill_slab_h", b.addTranslateC(.{ .root_source_file = b.path("zig/kernels/dsv41_card_fill_slab.h"), .target = host, .optimize = .debug }).createModule());
+    const fill_tests = b.addRunArtifact(b.addTest(.{ .root_module = fill }));
+    card_step.dependOn(&fill_tests.step);
+    step.dependOn(&fill_tests.step);
     // the card scheduler's argument structs and limits against the kernels' C headers, sizes and offsets by the C compiler
     const glue = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
     glue.addImport("dsv41", withCard(b, engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));

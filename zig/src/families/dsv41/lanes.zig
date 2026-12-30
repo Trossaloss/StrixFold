@@ -183,7 +183,8 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18 };
+/// 19 is fill_chunk for a chunk whose first layers run on the card: the same fields; sent with " card_prefill=1" only.
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, fill_card = 19 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -1145,8 +1146,7 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1291,13 +1291,14 @@ pub const Lanes = struct {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
             const n = cf.n;
-            f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
+            f.head = try m.fillEither(cf.card, seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
+                if (m.card_fill) |x| try x.settle(m);
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
                 try self.send(.fill_pause);
                 f.paused = true;
@@ -1350,8 +1351,8 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
-        if (try self.begin(.fill_chunk)) {
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .card = self.m.cardTakes(f.start, n, f.replay, f.spans.len == 0 and !f.cut) };
+        if (try self.begin(if (cf.card) .fill_card else .fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
         }
@@ -1468,7 +1469,7 @@ pub const Lanes = struct {
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
-            try self.wire.int(gpa, u8, @intFromEnum(head));
+            try self.wire.int(gpa, u8, @backingInt(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
@@ -2033,11 +2034,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2114,6 +2115,7 @@ const ChunkFrame = struct {
     n: usize,
     replay: usize,
     pre_read: bool,
+    card: bool = false, // its first layers run on the card: the frame's kind, not a field of it
 
     fn write(f: ChunkFrame, w: *Wire, gpa: std.mem.Allocator) !void {
         try w.int(gpa, u64, f.start);
@@ -2201,7 +2203,7 @@ fn oftenEnough(n: u64) bool {
 /// rank 0 kept its own: the ranks then issued a split chunk's Engram gathers in different orders, 22 Oct 2026).
 fn inPass(kind: Kind) bool {
     return switch (kind) {
-        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
+        .fill_chunk, .fill_card, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
         .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end => false,
     };
@@ -2757,6 +2759,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             16 => .fill_pause,
             17 => .fill_end,
             18 => .fill_resume,
+            19 => if (m.card_fill != null) .fill_card else return error.BadFrame,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2774,7 +2777,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
-            .fill_chunk => {
+            .fill_chunk, .fill_card => {
                 const f = try ChunkFrame.read(&r);
                 try r.end();
                 passes.paused = false;
@@ -2783,14 +2786,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     plan_diffs += 1;
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
-                _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
+                _ = m.fillEither(kind == .fill_card, seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 const hv = try r.int(u8);
-                if (hv > @intFromEnum(round.HeadMode.check_candidates)) return error.BadFrame;
-                const head: round.HeadMode = @enumFromInt(hv);
+                if (hv > @backingInt(round.HeadMode.check_candidates)) return error.BadFrame;
+                const head: round.HeadMode = @fromBackingInt(@intCast(hv));
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
@@ -2940,18 +2943,19 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
                 m.joinAhead(); // (rank 0 joins its own here: the next chunk reads its Engram rows itself)
+                if (m.card_fill) |x| try x.settle(m);
                 passes.paused = true;
             },
             .fill_resume => {
@@ -3271,6 +3275,61 @@ test "a state inside a reply resumes at any multiple of 128 before the replay, a
     try std.testing.expectEqual(@as(?Refusal, .off_chunk), ln.refusal(&sn, 4 * c));
 }
 
+test "a chunk's frame says who runs its first layers: kind 19 only with prompt chunks on the card, for whole chunks of text" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    var cfg: std.meta.Child(@TypeOf(@as(Model, undefined).eng.c)) = undefined;
+    var w: std.meta.Child(@TypeOf(@as(Model, undefined).eng.w)) = undefined;
+    var rings = [_]u64{ 1 << 20, 1 << 30 };
+    var view: [2]u64 = undefined;
+    var m: Model = undefined;
+    passModel(&m, &cfg, &w, &rings, &view);
+    m.world = 2;
+    m.fan = .{};
+    m.fan.links[0] = .{ .fd = sv[0] };
+    var join: std.meta.Child(std.meta.Child(@TypeOf(m.card_fill))) = undefined;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = m.fan.links[0] };
+    defer ln.wire.deinit(gpa);
+    const peer: link.Link = .{ .fd = sv[1] };
+    var s: lanes.Stream = undefined;
+    var picture = [_]Span{.{ .at = 4, .row = 0, .len = 2 }};
+    const Case = struct { start: usize = 0, len: usize = 3 * c, cut: bool = false, spans: []Span = &.{}, card: bool };
+    for ([_]Case{
+        .{ .card = true },
+        .{ .start = c, .len = 2 * c, .card = true }, // the last chunk, its 128 rows for the decoder in it
+        .{ .start = c, .len = c + 1024, .card = true },
+        .{ .start = c, .len = c + 1023, .card = false }, // too short
+        .{ .start = c + 1152, .card = false },
+        .{ .cut = true, .card = false },
+        .{ .spans = &picture, .card = false },
+    }) |x| for ([_]bool{ false, true }) |on| {
+        m.card_fill = if (on) &join else null;
+        ln.fill = .{ .s = &s, .slot = 0, .base = 0, .len = x.len, .replay = x.len - 128, .last_end = 0, .start = x.start, .keyed = false, .cut = x.cut, .spans = x.spans };
+        const step = ln.step;
+        const cf = try ln.chunkBegin();
+        try std.testing.expectEqual(on and x.card, cf.card);
+        // the frame byte for byte: with the setting off (and for every chunk that stays) the one there always was
+        var want: Wire = .{};
+        defer want.deinit(gpa);
+        try want.int(gpa, u8, if (on and x.card) 19 else 2);
+        try want.int(gpa, u64, step);
+        try want.int(gpa, u64, x.start);
+        try want.int(gpa, u32, @intCast(@min(c - x.start % c, x.len - x.start)));
+        try want.int(gpa, u64, x.len - 128);
+        try want.int(gpa, u8, @intFromBool(cf.pre_read));
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, want.buf.items, try peer.recvSpin(&buf, 0));
+    };
+    // a chunk said to be the card's where there is none ends the pass's rank, it does not run on HIP unsaid
+    m.card_fill = null;
+    try std.testing.expectError(error.NoCard, m.fillEither(true, &.{}, 0, c, 0, false));
+}
+
 test "a pass from inside a chunk runs to that chunk's end first, then whole chunks" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
@@ -3508,7 +3567,7 @@ test "a frame is read to its end or refused; a repeated warning is logged first 
 }
 
 test "the cache's frames between a pass's chunks leave rank 1's pass as it is; the others end it" {
-    for ([_]Kind{ .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume }) |k| try std.testing.expect(inPass(k));
+    for ([_]Kind{ .fill_chunk, .fill_card, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume }) |k| try std.testing.expect(inPass(k));
     for ([_]Kind{ .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows }) |k| try std.testing.expect(inPass(k));
     for ([_]Kind{ .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end }) |k| try std.testing.expect(!inPass(k));
 }
@@ -3640,6 +3699,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.fill_seq = &.{};
     m.fill_slot = 0;
     m.card = null;
+    m.card_fill = null;
     m.ahead = null;
     m.ahead_planned = false;
     m.eprefetch = null;
@@ -3695,7 +3755,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;
@@ -3707,8 +3767,9 @@ const Rank1 = struct {
                 f.slot = b.slot;
                 try followView(f.m, &f.seqs, f.slot, b.base);
             },
-            .fill_chunk => {
+            .fill_chunk, .fill_card => {
                 f.chunk = try ChunkFrame.read(&r);
+                f.chunk.card = kind == .fill_card;
                 try r.end();
                 f.passes.paused = false;
                 try std.testing.expect(f.chunk.start + f.chunk.n <= f.seqs[f.slot].items.len);

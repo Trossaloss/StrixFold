@@ -11,6 +11,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const api = @import("api.zig");
 const cache = @import("cache.zig");
+const fill_api = @import("fill_api.zig");
 const igpu = @import("igpu.zig");
 const state = @import("state.zig");
 const prompt = @import("../prompt.zig");
@@ -216,10 +217,14 @@ pub const Settings = struct {
     /// TF_DS_CARD_CHECK=1, a test: each round also on today's path before it, the logits compared (Check). No start script
     /// exports it.
     check: bool,
+    /// TF_DS_CARD_PREFILL=1: prompt chunks' layers 0 to 19 on the card too (fill_api.zig).
+    prefill: bool = false,
 
-    /// The handshake's plan text for it: ranks that differ refuse each other.
+    /// The handshake's plan text for it: ranks that differ refuse each other, and kept states of the two are apart (the
+    /// disk's identity and seed take every token of it).
     pub fn plan(x: ?Settings) []const u8 {
         const v = x orelse return "";
+        if (v.prefill) return if (v.check) " card=check card_prefill=1" else " card=1 card_prefill=1";
         return if (v.check) " card=check" else " card=1";
     }
 
@@ -251,9 +256,10 @@ fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
     return error.BadSetting;
 }
 
-/// TF_DS_CARD: null when unset, empty or 0, and then nothing else is read.
+/// TF_DS_CARD: null when unset, empty or 0, and then nothing else is read but TF_DS_CARD_PREFILL, which needs it.
 pub fn settings(control_port: u16) !?Settings {
-    if (!try flag("TF_DS_CARD")) return null;
+    const prefill = try flag("TF_DS_CARD_PREFILL");
+    if (!try flag("TF_DS_CARD")) return if (prefill) refused("TF_DS_CARD_PREFILL=1 needs TF_DS_CARD=1", .{}) else null;
     return .{
         .port = try number("TF_DS_CARD_PORT") orelse control_port +% 32,
         .send_cpu = try number("TF_DS_CARD_SEND_CPU") orelse 2,
@@ -263,6 +269,7 @@ pub fn settings(control_port: u16) !?Settings {
         .lib = env("TF_DS_CARD_LIB"),
         .weights = env("TF_DS_CARD_WEIGHTS"),
         .check = try flag("TF_DS_CARD_CHECK"),
+        .prefill = prefill,
     };
 }
 
@@ -285,11 +292,21 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
         .{ o.phase_timer, "a profile by phase" },
     };
     for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
+    if (x.prefill) try prefillConflicts(m, &x);
     if (o.open_link == null) return refused("this build has no card link", .{});
     if (o.rank != 0) return;
     if (o.open_card == null) return refused("this build has no card kernels (zig build native-hip -Dcard-nvcc=..)", .{});
     if (x.lib == null or x.weights == null) return refused("TF_DS_CARD_LIB and TF_DS_CARD_WEIGHTS must name libcuda and the card's weight file", .{});
     if (o.engram_dir == null) return refused("rank 0 needs the Engram tables (TF_DS_ENGRAM)", .{});
+}
+
+/// What TF_DS_CARD_PREFILL=1 cannot run with, beyond the card's own list (which has the profile by phase and the window's
+/// logits). In the order that names a wrong setting first.
+fn prefillConflicts(m: *const Model, x: *const Settings) error{BadSetting}!void {
+    if (x.check) return refused("TF_DS_CARD_PREFILL=1 cannot run with TF_DS_CARD_CHECK", .{});
+    if (m.index_rows == .check) return refused("TF_DS_CARD_PREFILL=1 cannot run with TF_DS_PREFILL_INDEX_ROWS=check, which reads the iGPUs' own prompt chunks", .{});
+    if (m.prefill_chunk > fill_api.slab.max_rows) return refused("TF_DS_CARD_PREFILL=1 takes prompt chunks of {d} rows, not TF_DS_PREFILL_CHUNK_ROWS={d}", .{ fill_api.slab.max_rows, m.prefill_chunk });
+    if (!fill_api.built) return refused("TF_DS_CARD_PREFILL=1 is not built yet", .{});
 }
 
 // ---- a rank's part, from Model.open to Model.close ----

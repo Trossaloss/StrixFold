@@ -13,7 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   # only the config sets them, never the shell that starts the rank
-  unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -240,7 +240,8 @@ serve_load() {
 }
 
 # serve_card_load: CARD=1 (decode rounds on an NVIDIA card beside rank 0's iGPU) with its other keys' defaults, and the
-# settings that cannot run with it refused. CARD unset, empty or 0: nothing is exported, whatever the other keys say.
+# settings that cannot run with it refused. CARD unset, empty or 0: nothing is exported, whatever the other keys say; only
+# CARD_PREFILL=1 (prompt chunks' layers 0 to 19 on the card too) is refused without it.
 serve_card_load() {
   CARD=${CARD:-0}
   case $CARD in 0|1) ;; *) die "CARD must be 0 or 1, not $CARD";; esac
@@ -249,6 +250,15 @@ serve_card_load() {
   if [ -n "$CARD_CHECK" ]; then
     [ "$CARD" = 1 ] || die "CARD_CHECK=1 needs CARD=1"
     [ "$SERVE_PORT" != 8731 ] || die "CARD_CHECK is a test setting: refused on port $SERVE_PORT"
+  fi
+  CARD_PREFILL=${CARD_PREFILL:-0}
+  case $CARD_PREFILL in 0|1) ;; *) die "CARD_PREFILL must be 0 or 1, not $CARD_PREFILL";; esac
+  if [ "$CARD_PREFILL" = 1 ]; then
+    [ "$CARD" = 1 ] || die "CARD_PREFILL=1 needs CARD=1"
+    [ -z "$CARD_CHECK" ] || die "CARD_PREFILL=1 cannot run with CARD_CHECK"
+    [ "${PREFILL_INDEX_ROWS:-}" != check ] || die "CARD_PREFILL=1 cannot run PREFILL_INDEX_ROWS=check (it checks the iGPUs' prompt chunks): set another value, or CARD_PREFILL=0"
+    # the shared memory's size (card/fill_slab.zig max_rows)
+    case ${PREFILL_CHUNK_ROWS:-} in ""|2048) ;; *) die "CARD_PREFILL=1 takes PREFILL_CHUNK_ROWS=2048 (or empty), not $PREFILL_CHUNK_ROWS";; esac
   fi
   [ "$CARD" = 1 ] || return 0
   local v
@@ -535,6 +545,8 @@ serve_env() {
     SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
     SERVE_ENV+=(TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
     [ -z "$CARD_CHECK" ] || SERVE_ENV+=(TF_DS_CARD_CHECK=1)
+    # (the plan then says card_prefill=1 too; off: nothing, so the environment is the one without the key)
+    [ "$CARD_PREFILL" = 0 ] || SERVE_ENV+=(TF_DS_CARD_PREFILL=1)
     [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS")
   fi
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off

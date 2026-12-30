@@ -52,6 +52,7 @@ pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") els
 pub const card_state = @import("card/state.zig");
 pub const card_rounds = @import("card/forward.zig");
 pub const card_link = @import("card/link.zig");
+pub const card_fill = @import("card/fill_api.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
@@ -117,6 +118,7 @@ test {
     refAll(card_cache);
     refAll(card_cuda);
     refAll(card_state);
+    refAll(card_fill);
     _ = @import("card/state_test.zig");
     refAll(round2d);
     refAll(draft2d);

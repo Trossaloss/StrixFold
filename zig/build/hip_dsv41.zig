@@ -130,7 +130,8 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
-    if (std.mem.eql(u8, name, "card.hsaco")) run.addFileInput(b.path("zig/kernels/dsv41_card_slab.h"));
+    if (std.mem.eql(u8, name, "card.hsaco") or std.mem.eql(u8, name, "card_fill.hsaco")) run.addFileInput(b.path("zig/kernels/dsv41_card_slab.h"));
+    if (std.mem.eql(u8, name, "card_fill.hsaco")) run.addFileInput(b.path("zig/kernels/dsv41_card_fill_slab.h"));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));

@@ -168,6 +168,7 @@ const Rig = struct {
             .embed = r.embed,
         } };
         m.card = &r.j;
+        m.card_fill = null;
         try r.openEngram(a);
     }
 
@@ -795,6 +796,7 @@ const c_env = struct {
 
 test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes the start scripts' names" {
     const names = [_][*:0]const u8{ "TF_DS_CARD", "TF_DS_CARD_PORT", "TF_DS_CARD_SEND_CPU", "TF_DS_CARD_RECV_CPU", "TF_DS_CARD_SEND_CPU2", "TF_DS_CARD_RECV_CPU2", "TF_DS_CARD_LIB", "TF_DS_CARD_WEIGHTS", "TF_DS_CARD_CHECK" };
+    defer _ = c_env.unsetenv("TF_DS_CARD_PREFILL");
     defer for (names) |n| {
         _ = c_env.unsetenv(n);
     };
@@ -814,6 +816,21 @@ test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes 
     try t.expect(all.port == 30000 and all.send_cpu == 22 and all.recv_cpu == 23 and all.send_cpu2 == 20 and all.recv_cpu2 == 21 and all.check);
     try t.expect(std.mem.eql(u8, all.lib.?, "/x/libcuda.so.1") and std.mem.eql(u8, all.weights.?, "/x/card.bin"));
     try t.expectEqualStrings(" card=check", forward.Settings.plan(all));
+    // prompt chunks on the card: off in every way it can be off, a token of its own after card=1, never without the card
+    try t.expect(!plain.prefill and !all.prefill);
+    _ = c_env.unsetenv("TF_DS_CARD_CHECK");
+    for ([_][*:0]const u8{ "", "0" }) |v| {
+        _ = c_env.setenv("TF_DS_CARD_PREFILL", v, 1);
+        try t.expectEqualStrings(" card=1", forward.Settings.plan(try forward.settings(29620)));
+    }
+    _ = c_env.setenv("TF_DS_CARD_PREFILL", "1", 1);
+    try t.expectEqualStrings(" card=1 card_prefill=1", forward.Settings.plan(try forward.settings(29620)));
+    _ = c_env.setenv("TF_DS_CARD", "0", 1);
+    try t.expectError(error.BadSetting, forward.settings(29620));
+    _ = c_env.setenv("TF_DS_CARD_PREFILL", "0", 1);
+    try t.expectEqual(null, try forward.settings(29620));
+    _ = c_env.setenv("TF_DS_CARD_PREFILL", "yes", 1);
+    try t.expectError(error.BadSetting, forward.settings(29620));
 }
 
 fn noCard(_: std.mem.Allocator, _: std.Io, _: api.Slab, _: *const api.CardOptions) anyerror!api.Card {
@@ -832,6 +849,8 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     m.head_argmax = .on;
     inline for (.{ "tile_select", "round_index", "split_keys", "round_engram", "dense_fuse" }) |n| @field(m, n) = .off;
     m.window_dir = null;
+    m.index_rows = .off;
+    m.prefill_chunk = model.chunk_rows;
     m.card_set = .{ .port = 1, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = "/l", .weights = "/w", .check = false };
     const good: model.Options = .{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = @splat(0), .port = 1, .engram_dir = "/e", .round_rows = 16, .streams = 16, .open_card = noCard, .open_link = noLink };
     try forward.conflicts(&m, &good);
@@ -862,6 +881,27 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     _ = c_env.setenv("TF_DS_EDIT", "/edit", 1);
     try Bad.is(&m, good);
     _ = c_env.unsetenv("TF_DS_EDIT");
+    // what only prompt chunks on the card mind: nothing while they are off
+    const alone = [_]struct { index_rows: @TypeOf(m.index_rows), chunk: usize, check: bool }{
+        .{ .index_rows = .check, .chunk = 2048, .check = false },
+        .{ .index_rows = .split, .chunk = 4096, .check = false },
+        .{ .index_rows = .split, .chunk = 2048, .check = true },
+    };
+    for (alone) |x| {
+        m.index_rows = x.index_rows;
+        m.prefill_chunk = x.chunk;
+        m.card_set.?.check = x.check;
+        m.card_set.?.prefill = false;
+        try forward.conflicts(&m, &good);
+        m.card_set.?.prefill = true;
+        try Bad.is(&m, good);
+    }
+    m.index_rows = .split;
+    m.prefill_chunk = model.chunk_rows;
+    m.card_set.?.check = false;
+    if (@import("fill_api.zig").built) try forward.conflicts(&m, &good) else try Bad.is(&m, good); // ("not built yet")
+    m.card_set.?.prefill = false;
+    try forward.conflicts(&m, &good);
     prompt.replay_floor = false;
     try Bad.is(&m, good);
     m.card_set = null; // off: the same settings are nobody's business

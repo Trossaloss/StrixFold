@@ -15,7 +15,7 @@ for f in rope-plain-cos rope-plain-sin rope-compressed-cos rope-compressed-sin; 
   truncate -s $((1048576 * 128)) "$tmp/deploy/ds-kit/$f.f32"
 done
 pass=0 fail=0
-export HOME=$tmp/home CARD=1 CARD_PORT=1 CARD_CHECK=1 CARD_ENGINE_CPUS=9 # (the shell's own values: never read)
+export HOME=$tmp/home CARD=1 CARD_PREFILL=1 CARD_PORT=1 CARD_CHECK=1 CARD_ENGINE_CPUS=9 # (the shell's own values: never read)
 
 # resolve LIB CONF RANK KEY=VALUE... (appended to CONF); prints SERVE_ENV and SERVE_CMD one word a line, or the die.
 # CHECK=1 in the shell: serve_card_check's result instead
@@ -74,6 +74,14 @@ for r in 0 1; do
   check "the check mode on rank $r" 0 "ENV TF_DS_CARD_CHECK=1" "" $r CARD=1 CARD_CHECK=1 SERVE_PORT=18731
   check "no check mode by default (rank $r)" 0 "ENV TF_DS_CARD=1" "ENV TF_DS_CARD_CHECK=.*" $r CARD=1
   check "the check mode refused on 8731 (rank $r)" 1 ".*CARD_CHECK is a test setting: refused on port 8731.*" "" $r CARD=1 CARD_CHECK=1 SERVE_PORT=8731
+  check "CARD_PREFILL on rank $r" 0 "ENV TF_DS_CARD_PREFILL=1" "" $r CARD=1 CARD_PREFILL=1
+  check "no CARD_PREFILL by default (rank $r)" 0 "ENV TF_DS_CARD=1" "ENV TF_DS_CARD_PREFILL=.*" $r CARD=1
+  check "CARD_PREFILL=0 exports nothing (rank $r)" 0 "ENV TF_DS_CARD=1" "ENV TF_DS_CARD_PREFILL=.*" $r CARD=1 CARD_PREFILL=0
+  check "CARD_PREFILL without the card refused on rank $r" 1 ".*CARD_PREFILL=1 needs CARD=1.*" "" $r CARD=0 CARD_PREFILL=1
+  check "CARD_PREFILL=0 without the card (rank $r)" 0 "ENV TF_DS_AUX=.*" ".*(CARD|card).*" $r CARD=0 CARD_PREFILL=0
+  check "CARD_PREFILL with the check mode refused on rank $r" 1 ".*CARD_PREFILL=1 cannot run with CARD_CHECK.*" "" $r CARD=1 CARD_PREFILL=1 CARD_CHECK=1 SERVE_PORT=18731
+  check "CARD_PREFILL with PREFILL_INDEX_ROWS=check refused on rank $r" 1 ".*cannot run PREFILL_INDEX_ROWS=check.*" "" $r CARD=1 CARD_PREFILL=1 PREFILL_INDEX_ROWS=check
+  check "CARD_PREFILL with chunks of 4096 refused on rank $r" 1 ".*takes PREFILL_CHUNK_ROWS=2048.*" "" $r CARD=1 CARD_PREFILL=1 PREFILL_CHUNK_ROWS=4096
   check "EDIT refused on rank $r" 1 ".*cannot serve EDIT's weights.*" "" $r CARD=1 EDIT=/x
 done
 check "the driver's library on rank 0" 0 "ENV TF_DS_CARD_LIB=/usr/local/lib/strixfold-card/driver/lib/libcuda.so.1" "" 0 CARD=1
@@ -85,6 +93,7 @@ check "a port of the config's" 0 "ENV TF_DS_CARD_PORT=29700" "" 1 CARD=1 CARD_PO
 check "the transport's port refused" 1 ".*among the transport's ports.*" "" 0 CARD=1 CARD_PORT=29637
 check "the control port refused" 1 ".*among the transport's ports.*" "" 0 CARD=1 CARD_PORT=29620
 check "a bad port refused" 1 ".*CARD_PORT must be a port.*" "" 0 CARD=1 CARD_PORT=70000
+check "CARD_PREFILL=yes refused" 1 ".*CARD_PREFILL must be 0 or 1.*" "" 0 CARD=1 CARD_PREFILL=yes
 check "CARD=2 refused" 1 ".*CARD must be 0 or 1.*" "" 0 CARD=2
 check "cores of the config's" 0 "ENV TF_DS_CARD_RECV_CPU2=21" "" 1 CARD=1 CARD_SEND_CPU=4 CARD_RECV_CPU=20 CARD_SEND_CPU2=5 CARD_RECV_CPU2=21 CARD_ENGINE_CPUS=0-3,8-19,24-31
 check "an engine list of the config's" 0 "PIN 0-3,8-19,24-31" "" 1 CARD=1 CARD_SEND_CPU=4 CARD_RECV_CPU=20 CARD_SEND_CPU2=5 CARD_RECV_CPU2=21 CARD_ENGINE_CPUS=0-3,8-19,24-31
