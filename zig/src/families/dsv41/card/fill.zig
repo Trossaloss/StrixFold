@@ -10,6 +10,15 @@
 //! Engram rows into the slab as they are read and raises their flags: it touches host memory only. So the launches of the
 //! whole chunk are queued at once, and neither a full queue nor a late read can hold up the other.
 //!
+//! WAITS. A take that waits holds the whole integrated GPU: no other stream's kernel runs until the wait ends. So nothing a
+//! take waits for may need that GPU, or lie behind the take on its stream:
+//!   - the card's xf needs the state (lend: over before publish), the embedding and Engram rows (Feed and the link: CPU), and
+//!     the partials of the layer before, whose gives are queued on both ranks before the take that needs them;
+//!   - what the ranks' iGPUs still owe each other when a chunk starts (the gathers of a HIP chunk's layers or of layers 20 to 39)
+//!     is earlier on the same streams: the takes start after it, and a gather's other half is the CPU's;
+//!   - the decoder's gathers and HIP's side of mirror are behind the chunk's last take; mirror ends with the stream idle, so
+//!     another chunk, a round, a saved state or the disk begins with no take left.
+//!
 //! AT THE END of run the card and the link are idle, HIP's state of the stream is whole on both ranks (fill_state.zig), and the
 //! engine's stream has passed all that touches the slab; only layers 20 to 39 may still run, as after fillChunk.
 //!
@@ -26,7 +35,7 @@ const prompt = @import("../prompt.zig");
 const engram_prefetch = @import("../engram_prefetch.zig");
 const fan = @import("../fan.zig");
 const model = @import("../model.zig");
-const igpu = api.igpu;
+const igpu = @import("fill_igpu.zig");
 const slab = api.slab;
 const Chunk = api.Chunk;
 const Model = model.Model;
@@ -57,7 +66,7 @@ pub const Join = struct {
             return err;
         } };
         errdefer j.pinned.free();
-        j.side = .{ .base = &rd.side, .mem = mem, .hip = try j.pinned.device(), .kernels = try loadKernels(m), .link = undefined, .card = null };
+        j.side = .{ .base = &rd.side, .mem = mem, .hip = try j.pinned.device(), .kernels = try igpu.load(m.kit), .link = undefined, .card = null };
         const control = m.fan.links[0] orelse return error.NoControlLink;
         var word = card_open;
         if (o.rank == 0) {
@@ -200,11 +209,6 @@ const slab_head = slab_base.Head;
 
 /// Rank 0's frame to rank 1 once the card has its prompt kernels.
 const card_open = "card fill".*;
-
-fn loadKernels(m: *Model) !igpu.Kernels {
-    _ = m;
-    return error.NotBuilt;
-}
 
 fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
     std.log.warn("dsv41: CARD_PREFILL=1: " ++ fmt, args);

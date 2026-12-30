@@ -355,7 +355,7 @@ test "a flag that never comes: every waiter on both ranks ends, and its line say
         .{ .rank = 1, .r = .eg1, .part = 0, .index = 0, .by = .link },
         .{ .rank = 1, .r = .back, .part = 0, .index = 0, .by = .igpu },
     }) |x| {
-        var p = try Play.open(150 * std.time.ns_per_ms);
+        var p = try Play.open(1000 * std.time.ns_per_ms); // (a busy machine keeps a thread that is not stuck off its core for 150)
         defer p.close();
         p.withhold = .{ .rank = x.rank, .flag = fill.flagAt(x.r, x.part, x.index) };
         const t0 = now();

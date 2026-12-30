@@ -18,6 +18,7 @@ const lanes = @import("../lanes.zig");
 const link = @import("../link.zig");
 const lanes_core = @import("lanes");
 const Stream = lanes_core.Stream;
+const fill_api = @import("fill_api.zig");
 const slab = api.slab;
 const Model = model.Model;
 const t = std.testing;
@@ -892,6 +893,12 @@ test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes 
 fn noCard(_: std.mem.Allocator, _: std.Io, _: api.Slab, _: *const api.CardOptions) anyerror!api.Card {
     return error.NoCard;
 }
+fn noFillCard(_: std.mem.Allocator, _: std.Io, _: api.Card, _: fill_api.Fill) anyerror!fill_api.Card {
+    return error.Refused;
+}
+fn noFillLink(_: api.Link, _: fill_api.Fill) anyerror!fill_api.Link {
+    return error.Refused;
+}
 fn noLink(_: std.mem.Allocator, _: std.Io, _: api.Slab, _: *const api.LinkOptions) anyerror!api.Link {
     return error.NoCard;
 }
@@ -908,7 +915,7 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     m.index_rows = .off;
     m.prefill_chunk = model.chunk_rows;
     m.card_set = .{ .port = 1, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = "/l", .weights = "/w", .check = false };
-    const good: model.Options = .{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = @splat(0), .port = 1, .engram_dir = "/e", .round_rows = 16, .streams = 16, .open_card = noCard, .open_link = noLink };
+    const good: model.Options = .{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = @splat(0), .port = 1, .engram_dir = "/e", .round_rows = 16, .streams = 16, .open_card = noCard, .open_link = noLink, .open_fill_card = noFillCard, .open_fill_link = noFillLink };
     try forward.conflicts(&m, &good);
     const Bad = struct {
         fn is(x: *const Model, o: model.Options) !void {
@@ -955,7 +962,18 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     m.index_rows = .split;
     m.prefill_chunk = model.chunk_rows;
     m.card_set.?.check = false;
-    if (@import("fill_api.zig").built) try forward.conflicts(&m, &good) else try Bad.is(&m, good); // ("not built yet")
+    if (fill_api.built) try forward.conflicts(&m, &good) else try Bad.is(&m, good); // ("not built yet")
+    // a build without the prompt's kernels on the card, or without their link; rank 1 needs the link alone
+    inline for (.{ "open_fill_card", "open_fill_link" }) |n| {
+        var o = good;
+        @field(o, n) = null;
+        try Bad.is(&m, o);
+        m.card_set.?.prefill = false;
+        try forward.conflicts(&m, &o);
+        m.card_set.?.prefill = true;
+        o.rank = 1;
+        if (fill_api.built and comptime std.mem.eql(u8, n, "open_fill_card")) try forward.conflicts(&m, &o) else try Bad.is(&m, o);
+    }
     m.card_set.?.prefill = false;
     try forward.conflicts(&m, &good);
     prompt.replay_floor = false;
