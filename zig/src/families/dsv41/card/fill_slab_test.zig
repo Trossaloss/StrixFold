@@ -182,6 +182,9 @@ const Play = struct {
     /// The flag nobody raises, on one rank (off 0: none).
     withhold: struct { rank: usize = 0, flag: usize = 0 } = .{},
     wrong: std.atomic.Value(u32) = .init(0),
+    /// what each way of the link waited for when it gave up. The link's fault line has two writers, both ways', and keeps the
+    /// first: when the other rank's wait ends a little earlier, that is the other way's end, not this one's wait
+    gave_up: [2]?slab.Site = @splat(null),
 
     fn stamp(c: *const Chunk, r: Region, index: usize, row: usize) u64 {
         return @as(u64, c.epoch) << 32 | @as(u64, @backingInt(r) + 1) << 24 | @as(u64, index) << 16 | row;
@@ -283,6 +286,7 @@ const Play = struct {
                 .engram => .eg1,
             };
             if (!p.wait(from, .link, m.flag, r, m.site.group, m.site.layer)) {
+                p.gave_up[from] = m.site;
                 // (what a closed socket does: the other rank's receiver gives up too)
                 p.m[1 - from].s.fail(.link, .{ .why = .peer, .at = r.at(), .group = m.site.group, .layer = m.site.layer });
                 return;
@@ -355,17 +359,23 @@ test "a flag that never comes: every waiter on both ranks ends, and its line say
         .{ .rank = 1, .r = .eg1, .part = 0, .index = 0, .by = .link },
         .{ .rank = 1, .r = .back, .part = 0, .index = 0, .by = .igpu },
     }) |x| {
-        var p = try Play.open(1000 * std.time.ns_per_ms); // (a busy machine keeps a thread that is not stuck off its core for 150)
+        var p = try Play.open(150 * std.time.ns_per_ms);
         defer p.close();
         p.withhold = .{ .rank = x.rank, .flag = fill.flagAt(x.r, x.part, x.index) };
         const t0 = now();
         try p.run(chunkOf(2048, 128, 1)); // (it returns: every thread ended)
         try t.expect(now() - t0 < 5 * std.time.ns_per_s);
+        try t.expectEqual(@as(u32, 0), p.wrong.load(.monotonic)); // nobody went on with bytes that had not come
         const f = p.m[x.rank].s.fault(x.by) orelse return error.NoFault;
+        if (x.by == .link) { // (rank 1's sender)
+            const m = fill.toRank0(&p.c, 0).?;
+            try t.expectEqual(fill.flagAt(x.r, x.part, x.index), m.flag);
+            try t.expectEqual(m.site, p.gave_up[1].?);
+            if (f.why == .peer) continue;
+        }
         try t.expectEqual(x.r.at(), f.at);
         try t.expectEqual(x.part, f.group);
         try t.expectEqualStrings(@tagName(x.r), fill.atName(f.at));
-        try t.expectEqual(@as(u32, 0), p.wrong.load(.monotonic)); // nobody went on with bytes that had not come
     }
 }
 

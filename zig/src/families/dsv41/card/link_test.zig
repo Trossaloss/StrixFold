@@ -8,11 +8,11 @@ const play = @import("link_play.zig");
 const Core = core.Core;
 const c = std.c;
 const t = std.testing;
-const ms = std.time.ns_per_ms;
-const home: [4]u8 = .{ 127, 0, 0, 1 };
+pub const ms = std.time.ns_per_ms;
+pub const home: [4]u8 = .{ 127, 0, 0, 1 };
 
 var next_port: u16 = 0; // (four ports a pair)
-fn ports() u16 {
+pub fn ports() u16 {
     if (next_port == 0) next_port = 22000 + @as(u16, @intCast(core.monotonicNs() / 1000 % 9000));
     next_port += 8;
     return next_port;
@@ -81,7 +81,7 @@ fn pair(a: *Rank, b: *Rank) !void {
 }
 
 /// One cable: both of rank 1's sockets go through it to rank 0's.
-const Relay = struct {
+pub const Relay = struct {
     port: u16 = 0, // rank 1's; rank 0 listens on `to`
     to: u16 = 0,
     /// at byte `at` of direction `way` (0: rank 0 to 1) of the sockets that carry it, hellos included
@@ -99,7 +99,7 @@ const Relay = struct {
     acted_at: u64 = 0,
     err: ?anyerror = null,
 
-    fn run(r: *Relay) void {
+    pub fn run(r: *Relay) void {
         r.go() catch |e| {
             r.err = e;
         };
@@ -187,7 +187,7 @@ const Relay = struct {
 const rdhup: i16 = 0x2000; // POLLRDHUP
 
 /// rank 1's cable k over relays[k]
-fn through(relays: []Relay, a: *Rank, b: *Rank) !void {
+pub fn through(relays: []Relay, a: *Rank, b: *Rank) !void {
     var th: [2]std.Thread = undefined;
     for (relays, 0..) |*r, k| {
         r.to = a.port + @as(u16, @intCast(2 * k));
@@ -207,7 +207,7 @@ fn show(k: usize, a: *const Rank, b: *const Rank, acted_at: u64) void {
 }
 
 /// Expected failures: their lines are not the test's result.
-fn quiet() std.log.Level {
+pub fn quiet() std.log.Level {
     const level = t.log_level;
     t.log_level = .err;
     return level;
@@ -601,6 +601,16 @@ fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
     return l.finish();
 }
 
+/// A fault at a round's first wait: which thread sees the end first is chance, and so whether it stands at x or a partial of
+/// layer 0, or at the Engram rows of layer 1, which go before all partials.
+fn first(f: slab.Fault) bool {
+    return f.group == 0 and switch (f.at) {
+        .pub_x, .r1 => f.layer == 0,
+        .engram => f.layer == slab.engram_at[0],
+        else => false,
+    };
+}
+
 test "a flag that never comes, a close in the round and another writer's fault end both ranks" {
     const level = quiet();
     defer t.log_level = level;
@@ -619,7 +629,7 @@ test "a flag that never comes, a close in the round and another writer's fault e
                     try t.expect(r.fault.?.why == .timeout or r.fault.?.why == .peer);
                     try t.expect(r.took_ns < 2000 * ms and (r.fault.?.why == .peer or r.took_ns >= 250 * ms));
                 }
-                try t.expect(a.fault.?.layer == 0 and b.fault.?.layer == 0);
+                for ([_]*Rank{ &a, &b }) |r| try t.expect(first(r.fault.?));
                 continue;
             },
             2 => try a.result,
@@ -628,15 +638,12 @@ test "a flag that never comes, a close in the round and another writer's fault e
                 try t.expectEqual(slab.Fault{ .why = .driver }, host_fault.?); // the cause, untouched
                 if (k == 4) {
                     try t.expectEqual(first_fault, a.fault.?);
-                } else { // (the sender or the receiver, whichever saw it first)
-                    try t.expect(a.fault.?.why == .stopped and a.fault.?.group == 0 and a.fault.?.layer == 0);
-                    try t.expect(a.fault.?.at == .pub_x or a.fault.?.at == .r1);
-                }
+                } else try t.expect(a.fault.?.why == .stopped and first(a.fault.?));
             },
         }
         try t.expect(a.close_ns < 1000 * ms and b.close_ns < 1000 * ms and b.took_ns < 2000 * ms);
         try t.expectError(error.PeerLost, b.result);
-        try t.expectEqual(slab.Fault{ .why = .peer, .at = .pub_x }, b.fault.?);
+        try t.expect(b.fault.?.why == .peer and first(b.fault.?));
     }
 }
 
