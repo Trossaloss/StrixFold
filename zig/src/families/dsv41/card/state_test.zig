@@ -14,12 +14,12 @@ const t = std.testing;
 const gpa = std.heap.c_allocator;
 extern "c" fn memcmp(a: [*]const u8, b: [*]const u8, n: usize) c_int; // (std.mem's compare is slow in Debug)
 
-const streams = 4;
-const cap = 4 * slab.piece_positions;
+pub const streams = 4;
+pub const cap = 4 * slab.piece_positions;
 const gap = 4096; // between any two stores
 
 /// One processor's stores, laid out as Caches.init's list with gaps; `shift` moves them, so no two processors agree.
-const Mem = struct {
+pub const Mem = struct {
     bytes: []align(4096) u8,
     rings: [slab.layers]u64 = undefined,
     raw: [3][2]u64 = undefined,
@@ -44,7 +44,7 @@ const Mem = struct {
     }
 
     /// Random bytes that repeat after a prime: no row looks like the one a row, a slot or a store further.
-    fn noise(m: Mem, seed: u64) void {
+    pub fn noise(m: Mem, seed: u64) void {
         var some: [262147]u8 = undefined;
         var rng: std.Random.DefaultPrng = .init(seed);
         rng.random().bytes(&some);
@@ -62,13 +62,18 @@ const Mem = struct {
     }
 };
 
-fn ptr(a: u64) [*]u8 {
+pub fn ptr(a: u64) [*]u8 {
     return @ptrFromInt(a);
+}
+
+/// `n` bytes at `o` of two stores.
+pub fn equal(a: u64, b: u64, o: usize, n: usize) bool {
+    return memcmp(ptr(a + o), ptr(b + o), n) == 0;
 }
 
 /// What toCard, toHip and follow may change in `dst`: the slot's image, and the rows of the pairs (ratio 1: positions)
 /// that lie whole in [from, to).
-fn expectMove(dst: *const Mem, src: *const Mem, slot: usize, base: usize, from: usize, to: usize) void {
+pub fn expectMove(dst: *const Mem, src: *const Mem, slot: usize, base: usize, from: usize, to: usize) void {
     for (dst.rings, src.rings) |d, s| for (0..144) |r| {
         const o = (slot * 144 + r) * 1024;
         @memcpy(ptr(d + o)[0..1024], ptr(s + o));
@@ -87,12 +92,12 @@ fn expectMove(dst: *const Mem, src: *const Mem, slot: usize, base: usize, from: 
 }
 
 /// The driver's calls the moves make, over host memory.
-const Drv = struct {
+pub const Drv = struct {
     const Op = struct { dst: u64, src: u64, n: usize };
-    var late = false;
-    var dead = false; // the stream never finishes
-    var fail_at: ?usize = null; // this copy is refused
-    var calls: usize = 0;
+    pub var late = false;
+    pub var dead = false; // the stream never finishes
+    pub var fail_at: ?usize = null; // this copy is refused
+    pub var calls: usize = 0;
     var ops: std.ArrayList(Op) = .empty;
 
     fn put(dst: u64, src: u64, n: usize) c_int {
@@ -108,7 +113,7 @@ const Drv = struct {
         ops.replaceRangeAssumeCapacity(0, n, &.{});
         return ops.items.len == 0;
     }
-    fn reset(is_late: bool) void {
+    pub fn reset(is_late: bool) void {
         ops.clearRetainingCapacity();
         late = is_late;
         dead = false;
@@ -156,10 +161,10 @@ const Drv = struct {
 };
 
 /// The waits' limit: a busy machine takes tens of milliseconds for a move of a debug build.
-const limit = std.time.ns_per_s;
+pub const limit = std.time.ns_per_s;
 
 /// Both ranks: rank 0's HIP memory and card, rank 1's HIP memory, a slab each, the link a queue between them.
-const Pair = struct {
+pub const Pair = struct {
     d: gpu.Driver,
     c: Config,
     e: prompt.Engine,
@@ -174,7 +179,7 @@ const Pair = struct {
     fail_push: ?usize = null,
     fail_card: ?usize = null,
 
-    fn init(p: *Pair) !void {
+    pub fn init(p: *Pair) !void {
         p.* = .{ .d = Drv.driver(), .c = undefined, .e = undefined, .hip = .{ try Mem.init(0), try Mem.init(2) }, .card = try Mem.init(1), .cs = undefined, .side = undefined };
         p.c.window = 128;
         p.c.head_dim = 512;
@@ -199,14 +204,14 @@ const Pair = struct {
         p.reset(false);
     }
 
-    fn deinit(p: *Pair) void {
+    pub fn deinit(p: *Pair) void {
         for (&p.side) |*s| s.mem.unmap();
         for ([_]Mem{ p.hip[0], p.hip[1], p.card }) |m| gpa.free(m.bytes);
         p.wire.deinit(gpa);
         p.msgs.deinit(gpa);
     }
 
-    fn reset(p: *Pair, late: bool) void {
+    pub fn reset(p: *Pair, late: bool) void {
         Drv.reset(late);
         p.wire.clearRetainingCapacity();
         p.msgs.clearRetainingCapacity();
@@ -237,11 +242,11 @@ const Pair = struct {
         p.wire.replaceRangeAssumeCapacity(0, m.len, &.{});
     }
 
-    fn staging(p: *Pair, buf: usize) [*]u8 {
+    pub fn staging(p: *Pair, buf: usize) [*]u8 {
         return p.side[0].mem.mem.ptr + slab.state_off + buf * slab.state_step;
     }
 
-    fn move(dir: api.Card.Dir, card: u64, host: [*]u8, n: usize) void {
+    pub fn move(dir: api.Card.Dir, card: u64, host: [*]u8, n: usize) void {
         if (dir == .to_card) @memcpy(ptr(card)[0..n], host) else @memcpy(host[0..n], ptr(card));
     }
 
@@ -285,7 +290,7 @@ const Pair = struct {
 };
 
 /// A copy of a memory's bytes, with the addresses of its stores in the copy.
-fn twin(m: *const Mem) !Mem {
+pub fn twin(m: *const Mem) !Mem {
     var c = m.*;
     c.bytes = try gpa.alignedAlloc(u8, .fromByteUnits(4096), m.bytes.len);
     @memcpy(c.bytes, m.bytes);
@@ -300,7 +305,7 @@ fn twin(m: *const Mem) !Mem {
     return c;
 }
 
-fn expectSame(want: *const Mem, got: *const Mem) !void {
+pub fn expectSame(want: *const Mem, got: *const Mem) !void {
     if (memcmp(want.bytes.ptr, got.bytes.ptr, want.bytes.len) == 0) return;
     const at = std.mem.indexOfDiff(u8, want.bytes, got.bytes).?;
     std.debug.print("the first wrong byte is at {d} of {d}\n", .{ at, want.bytes.len });
@@ -398,7 +403,7 @@ test "the image is Model.snapCopy's, byte for byte" {
 }
 
 /// A round's stores as round.setGlue addresses them: position pos of the stream in `slot`, extent [base, end).
-fn storeRow(m: *const Mem, slot: usize, base: usize, end: usize, pos: usize, v: u64) void {
+pub fn storeRow(m: *const Mem, slot: usize, base: usize, end: usize, pos: usize, v: u64) void {
     for (m.rings, 0..) |r, l| @memset(ptr(r + (slot * 144 + pos % 144) * 1024)[0..1024], @truncate(v *% 31 +% l));
     for (m.raw, 0..) |l, i| for (l, 0..) |r, j| @memset(ptr(r + (slot * 64 + pos % 64) * 2048)[0..2048], @truncate(v *% 37 +% i * 2 + j));
     for (m.pool, [_]usize{ 2, 2, 2, 1 }, 0..) |planes, ratio, i| {

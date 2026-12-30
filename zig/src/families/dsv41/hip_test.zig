@@ -68,6 +68,8 @@ test {
     _ = @import("card/igpu.zig");
     _ = @import("card/state.zig");
     _ = @import("card/state_test.zig");
+    _ = @import("card/fill_state.zig");
+    _ = @import("card/fill_state_test.zig");
     _ = @import("card/forward.zig");
     _ = @import("card/forward_test.zig");
     _ = @import("card/link.zig");

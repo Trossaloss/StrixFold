@@ -120,6 +120,8 @@ test {
     refAll(card_state);
     refAll(card_fill);
     _ = @import("card/state_test.zig");
+    refAll(@import("card/fill_state.zig"));
+    _ = @import("card/fill_state_test.zig");
     refAll(round2d);
     refAll(draft2d);
     refAll(markov_tokens);
