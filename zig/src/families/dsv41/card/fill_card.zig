@@ -23,8 +23,14 @@
 //! alone, and so does every later one, so nothing after a failed wait is announced. Between x and its flag the stream stores a word
 //! of its own (Stream.writeValue): that call's fence is what orders the two for the readers.
 //!
+//! The words are the epoch before when a chunk begins, so that the copy of one no poll set never counts as raised, however long
+//! ago its part was used.
+//!
 //! FAILURES. A wait that ends without its flag: the card's fault line (fill_link.h); what is queued runs out on old data and
-//! announces nothing. A launch that is refused or fails: the host's line in the fill slab, and nothing more is queued; every
+//! announces nothing. It does not hold back for copies of an earlier x: x of a part announced before the failure may change while an
+//! iGPU or the link reads it. No result can come of that. The polls are in order, so layer 20's last x and `back` are announced only
+//! when every poll of the chunk was good: rank 1 waits for that x, rank 0 meets the fault line in check, before either
+//! takes any state; and a partial made from such an x comes to a card that announces nothing more. A launch that is refused or fails: the host's line in the fill slab, and nothing more is queued; every
 //! wait that is queued ends by that line. Either way finish returns, check says what it was, and the card takes no further round.
 const std = @import("std");
 const cuda = @import("cuda");
@@ -277,6 +283,10 @@ pub const Queue = struct {
         const s = q.stream(.compute);
         q.out.fill(c);
         try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(q.b.rows, q.out, @sizeOf(Rows), s.handle), "cuMemcpyHtoDAsync");
+        {
+            const w = q.stream(.polls);
+            try w.d.check(w.d.api.cuMemsetD32Async(q.pass(0, 0), c.epoch -% 1, fs.max_parts * (fs.layers + 1), w.handle), "cuMemsetD32Async");
+        }
         for (0..fs.layers + 1) |l| for (0..c.parts) |p| {
             if (c.engram != 0) if (ahead(c.parts, l, p)) |e| {
                 q.where = .{ .layer = fs.engram_at[e.j], .part = e.part };

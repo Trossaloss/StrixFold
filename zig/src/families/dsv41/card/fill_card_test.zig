@@ -122,6 +122,9 @@ const Tape = struct {
     var slab_len: usize = 0;
     var fence: bool = false; // the stream's own store was the last thing `down` got
     var fails_at: ?usize = null;
+    /// The words of the passes, as they were set: from, words, value.
+    var words: ?[3]u64 = null;
+    var polls: Clock = undefined; // after the last poll so far
     var chunk: fs.Chunk = undefined;
     var err: ?anyerror = null;
 
@@ -134,6 +137,8 @@ const Tape = struct {
         err = null;
         fence = false;
         fails_at = null;
+        words = null;
+        polls = @splat(0);
     }
 
     fn put(s: abi.Stream, op: Op) void {
@@ -154,12 +159,14 @@ const Tape = struct {
         const k = @intFromPtr(f.?) / 16 - 1;
         const i = @intFromPtr(s.?) / 16 - 1;
         if (k == @backingInt(fill.Kernel.fill_wait)) {
+            if (words == null) err = error.PollBeforeWords;
             // an iGPU's partials are the answer to the same part's x: what its flag came after is before this wait's end
             const a: *const fg.WaitArgs = @ptrCast(@alignCast(args.?[0].?));
             for ([_]fs.Region{ .own0, .own1 }) |r| for (0..chunk.parts) |p| for (0..fs.layers) |l| if (a.flag == fs.flagAt(r, p, l)) {
                 if (flags.get(fs.flagAt(.xf, p, l))) |c| join(&now[i], c) else err = error.AnswerBeforeX;
             };
             put(s, .{ .stream = 0, .clock = undefined, .kernel = k, .args = arena.allocator().dupe(u8, std.mem.asBytes(a)) catch @panic("memory") });
+            polls = now[i];
             return 0;
         }
         // every address in the arguments, as if written
@@ -246,6 +253,11 @@ const Tape = struct {
         put(s, .{ .stream = 0, .clock = undefined });
         return 0;
     }
+    fn set(at: abi.DevicePtr, v: c_uint, n: usize, s: abi.Stream) callconv(.c) abi.Result {
+        words = .{ at, n, v };
+        put(s, .{ .stream = 0, .clock = undefined });
+        return 0;
+    }
     fn record(e: abi.Event, s: abi.Stream) callconv(.c) abi.Result {
         marks[@intFromPtr(e.?) / 16 - 1] = now[@intFromPtr(s.?) / 16 - 1];
         return 0;
@@ -276,6 +288,7 @@ const Rig = struct {
         r.d.api.cuMemcpyDtoHAsync_v2 = Tape.down;
         r.d.api.cuMemcpyDtoDAsync_v2 = Tape.within;
         r.d.api.cuStreamWriteValue32_v2 = Tape.store;
+        r.d.api.cuMemsetD32Async = Tape.set;
         r.d.api.cuEventRecord = Tape.record;
         r.d.api.cuStreamWaitEvent = Tape.wait;
         r.d.api.cuGetErrorName = Tape.name;
@@ -356,6 +369,13 @@ test "a chunk's launches: every flag waited for before its data is touched, ever
         // every x and, with rows for the decoder's layers, `back` announced; nothing else
         try t.expectEqual((fs.layers + 1) * c.parts + @intFromBool(c.back_count > 0), Tape.flags.count());
         for (0..c.parts) |p| for (0..fs.layers + 1) |l| try t.expect(Tape.flags.contains(fs.flagAt(.xf, p, l)));
+        // every pass word is the epoch before, on the polls' stream, before the first poll
+        try t.expectEqual([3]u64{ r.q.state + @offsetOf(fg.State, "pass"), @typeInfo(@FieldType(fg.State, "pass")).array.len * (fs.layers + 1), c.epoch - 1 }, Tape.words.?);
+        try t.expectEqual(@as(u8, @backingInt(fill.Queue.Stream.polls)), Tape.ops.items[1].stream);
+        // layer 20's last x and `back` are announced after every poll of the chunk: none of them after a failed one
+        const last = Tape.polls[@backingInt(fill.Queue.Stream.polls)];
+        try t.expect(Tape.flags.get(fs.flagAt(.xf, c.parts - 1, fs.layers)).?[@backingInt(fill.Queue.Stream.polls)] == last);
+        if (c.back_count > 0) try t.expect(Tape.flags.get(fs.flagAt(.back, 0, 0)).?[@backingInt(fill.Queue.Stream.polls)] == last);
         // pairs of uses: a kernel's as writes (it may), a copy's as they are
         const Seen = struct { u: Tape.Use, stream: u8, clock: Tape.Clock };
         var seen: std.ArrayList(Seen) = .empty;
