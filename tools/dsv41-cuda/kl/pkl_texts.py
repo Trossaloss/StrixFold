@@ -1,4 +1,4 @@
-"""Makes the texts of the prompt-reading check (TF_DS_PREFILL_KL): pkl_texts.py TOKENIZER.json RAW_DIR OUT_DIR -> pquick.json, pnormal.json.
+"""Makes the texts of the prompt-reading check (TF_DS_PREFILL_KL): pkl_texts.py TOKENIZER.json RAW_DIR OUT_DIR -> pquick.json, pnormal.json, pstate.json.
 
 Public text only (Project Gutenberg's files gN.txt in RAW_DIR, Python's own library, a kernel header) and made-up numbers.
 Every text is one prompt, read by the prompt pass, whose last 128 rows are recorded, and a short continuation that goes
@@ -9,6 +9,9 @@ to the card, so nearly every prompt here has a last chunk of 1,024 to 2,047 rows
 window reads the chunks before it only through the kept rows. A chain's later turns go on from its earlier ones' kept state;
 a branch goes on from the long prompt's, and some branches end by saying again a passage from its beginning, middle or end, so
 that what the read stored there is looked up.
+
+pstate.json is for state.py, which compares what the reads leave in the encoder's state: chunks of 1,024, 1,500, 1,900 and 2,048 rows
+from position 0, several in a row, short last ones (they stay on HIP), another prompt between a kept state and its resume.
 """
 import hashlib
 import json
@@ -60,6 +63,18 @@ def plan(quick):
     return out
 
 
+def states():
+    """plan's list for pstate.json. No chunk is cut in half between rows 767 and 768 (model.zig splitAt): `s` plants there."""
+    out = []
+    for i, (name, n, on) in enumerate((("r1024", 1024, None), ("r1500", 1500, None), ("r2048", 2048, None), ("r1900", 1900, None), ("r1100", 1100, None), ("long", 3 * CHUNK + 600, None), ("between", 1200, None), ("resumed", 3 * CHUNK + 1500, "long"),
+                                       ("longer", 3 * CHUNK + 1100, None), ("border", 2 * CHUNK + 60, None), ("resumed-2", 4 * CHUNK + 1300, "longer"))):
+        out.append(dict(name=name, kind=("code", "english", "french", "spanish", "header", "novel", "numbers")[i % 7] if not on else next(p for p in out if p["name"] == on)["kind"], n=n, more=17, on=on))
+    for p in out:
+        if p["name"] in ("long", "longer"):
+            p["room"] = 2 * CHUNK + 800  # (the resumed prompt goes on in the same text)
+    return out
+
+
 def main(tokenizer, raw, out):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(tokenizer)
@@ -72,9 +87,9 @@ def main(tokenizer, raw, out):
         numbers=ids(sums() + numbers()), header=ids(open("/usr/include/linux/videodev2.h").read()), novel=ids(gutenberg(raw, 1342)))
     first = dict(code=3000, english=5000, spanish=60000, french=7000, numbers=0, header=1500, novel=100000)
     os.makedirs(out, exist_ok=True)
-    for name, quick, every in (("pquick", True, 23), ("pnormal", False, 61)):
+    for name, planned, every in (("pquick", plan(True), 23), ("pnormal", plan(False), 61), ("pstate", states(), 23)):
         texts, by, read, used = [], {}, 0, dict.fromkeys(source, 0)
-        for p in plan(quick):
+        for p in planned:
             s = source[p["kind"]]
             if p.get("branch"):
                 base = by[p["on"]]
@@ -88,24 +103,28 @@ def main(tokenizer, raw, out):
                 prompt, tokens = base["prompt"][:k] + tail[:new], tail[new:]
             else:
                 at = 2000 if p.get("long") else 75000 if p.get("chain") else first[p["kind"]] + used[p["kind"]]
+                if name == "pstate" and p.get("on"):
+                    at = by[p["on"]]["at"]
+                elif name == "pstate" and p["kind"] in ("header", "numbers"):
+                    at = 500
                 body = s[at:at + p["n"] - 1 + p["more"]]
                 prompt, tokens = [bos] + body[:p["n"] - 1], body[p["n"] - 1:]
                 k = kept(len(by[p["on"]]["prompt"])) if p.get("on") else 0
                 if not (p.get("long") or p.get("chain")):
-                    used[p["kind"]] += p["n"] + p["more"]
+                    used[p["kind"]] += p["n"] + p["more"] + p.get("room", 0)
             assert len(tokens) == p["more"], (p["name"], len(tokens))
             if p.get("on"):
                 old = by[p["on"]]["prompt"]
                 assert prompt[:k] == old[:k] and len(prompt) - k >= LEAST
             t = {"name": p["name"], "kind": p["kind"], "family": by[p["on"]]["family"] if p.get("on") else p["name"], "prompt": prompt, "tokens": tokens, "rows": [16], "from": k}
             texts.append(t)
-            by[t["name"]] = t
+            by[t["name"]] = t | dict(at=at)
             read += len(prompt) - k
         for i, t in enumerate(texts):  # no prompt may find another's kept state by accident
             for o in texts[:i]:
                 same = next((j for j, (a, b) in enumerate(zip(t["prompt"], o["prompt"])) if a != b), min(len(t["prompt"]), len(o["prompt"])))
                 assert min(same // CHUNK * CHUNK, kept(len(o["prompt"]))) <= t["from"], (t["name"], o["name"])
-        body = json.dumps(dict(k=1024, full_every=every, window=WINDOW, texts=texts), separators=(",", ":"))
+        body = json.dumps(dict(k=1024, full_every=every, window=WINDOW, **(dict(state=True) if name == "pstate" else {}), texts=texts), separators=(",", ":"))
         open(os.path.join(out, name + ".json"), "w").write(body)
         decode = sum(len(t["tokens"]) - 1 for t in texts)
         rounds = sum((len(t["tokens"]) + 14) // 16 for t in texts)

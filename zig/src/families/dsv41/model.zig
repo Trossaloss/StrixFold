@@ -1532,6 +1532,15 @@ pub const Model = struct {
         return m.fillWhole(seq, start, n, replay);
     }
 
+    /// TF_DS_PREFILL_KL, a test: after a chunk of a forced text, on either path and both ranks, the encoder's state it left on
+    /// HIP. (A chunk on the card has mirrored it by then.)
+    pub fn readState(m: *Model, start: usize, n: usize) !void {
+        const x = if (m.prefill_kl) |*x| x else return;
+        if (!x.takes()) return;
+        try m.stream.synchronize();
+        try x.after(&m.eng, &m.view, m.ring_view, m.rank, start, n);
+    }
+
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
     /// half encoder-only (<= enc) and each half within its chunk's rows; on a multiple of 128 rows (the window) when
     /// one fits, else of 4 (the compressor's ratio; even, so the second half's cut keeps its parity and the positions
@@ -1605,7 +1614,7 @@ pub const Model = struct {
         for (0..c.layers) |li| {
             if (m.prefill_kl) |*x| if (x.changes(li)) {
                 try m.stream.synchronize();
-                try x.apply(e, ch, li);
+                try x.apply(e, ch, li, m.ring_view[li]);
             };
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1877,7 +1886,7 @@ pub const Model = struct {
             if (m.prefill_kl) |*x| if (x.changes(li)) {
                 try Zip.flushAll(e, &pend, &pend_e, &pend_unpack);
                 try m.stream.synchronize();
-                for (hs) |ch| try x.apply(e, ch, li);
+                for (hs) |ch| try x.apply(e, ch, li, m.ring_view[li]);
             };
             const lay = e.w.layers[li];
             // Overlap phase-0 and phase-1 Engram gathers in side tickets alongside hidden gathers.

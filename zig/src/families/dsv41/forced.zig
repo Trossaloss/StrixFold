@@ -13,7 +13,9 @@
 //! tokens[0]. Each text also says in "from" how many tokens of its prompt a kept state must bring (0: it is read whole).
 //! OUT is then a comma list, a file for each pass of the check: the texts are asked for once for every pass, all of them
 //! before any is asked again, and when a pass ends its kept states go stale, so that the next one reads for itself.
-//! Without REF the first file has the tokens and the others the chances of those.
+//! Without REF the first file has the tokens and the others the chances of those. With "state": true each file has another
+//! beside it, OUT.state: what every chunk of the texts left in the encoder's state (prefill_kl.Kept and its bytes, one after
+//! the other).
 //!
 //! OUT: a JSON line padded to `head_bytes`, then a record a position in the texts' order: Meta, then the k likeliest
 //! tokens (u32) and their log chances (f32), the likeliest first. With TF_DS_FORCE_REF=REF (an OUT of the same file
@@ -43,12 +45,12 @@ pub const Text = struct {
     }
 };
 
-const File = struct { k: u32, full_every: u32, window: u32 = 0, texts: []Text };
+const File = struct { k: u32, full_every: u32, window: u32 = 0, state: bool = false, texts: []Text };
 
 /// A request of a text: which one, and in which pass over the file.
 pub const At = struct { text: u32, pass: u8 };
 
-const Out = struct { file: std.Io.File, full: std.Io.File, ref: bool };
+const Out = struct { file: std.Io.File, full: std.Io.File, ref: bool, state: ?std.Io.File = null, state_at: u64 = 0 };
 
 pub const Meta = extern struct {
     done: u32 = 1, // 0: never written; 1: right; 2: a logit that is not finite, the chances are NaN
@@ -138,7 +140,10 @@ pub const Forced = struct {
                 o.file.close(io);
                 return err;
             };
+            o.state = null;
+            o.state_at = 0;
             x.outs = outs[0 .. i + 1];
+            if (file.state) o.state = try cwd.createFile(io, try std.mem.concat(a, u8, &.{ name, ".state" }), .{});
             @memset(head[0 .. head_bytes - 1], ' ');
             _ = try std.fmt.bufPrint(head, line, .{ &std.fmt.bytesToHex(sha, .lower), n, x.k, vocab, x.full_every, x.window, o.ref });
             try o.file.setLength(io, head_bytes + n * recordBytes(x.k, o.ref)); // (a record nobody wrote reads as done = 0)
@@ -150,6 +155,7 @@ pub const Forced = struct {
 
     fn closeOuts(x: *Forced) void {
         for (x.outs) |o| {
+            if (o.state) |f| f.close(x.io);
             o.full.close(x.io);
             o.file.close(x.io);
         }
@@ -212,7 +218,17 @@ pub const Forced = struct {
     pub fn sink(x: *Forced, at: At) ?prefill_kl.Sink {
         if (x.window == 0) return null;
         x.now = at;
-        return .{ .ctx = x, .take = takeRows };
+        return .{ .ctx = x, .take = takeRows, .state = if (x.outs[at.pass].state != null) takeState else null };
+    }
+
+    fn takeState(ctx: *anyopaque, kept: prefill_kl.Kept, bytes: []const u8) anyerror!void {
+        const x: *Forced = @ptrCast(@alignCast(ctx));
+        const o = &x.outs[x.now.pass];
+        var k = kept;
+        k.text = x.now.text;
+        try o.state.?.writePositionalAll(x.io, std.mem.asBytes(&k), o.state_at);
+        try o.state.?.writePositionalAll(x.io, bytes, o.state_at + @sizeOf(prefill_kl.Kept));
+        o.state_at += @sizeOf(prefill_kl.Kept) + bytes.len;
     }
 
     fn takeRows(ctx: *anyopaque, start: usize, n: usize, logits: []const f32) anyerror!void {
@@ -561,7 +577,7 @@ test "TF_DS_PREFILL_KL's texts: a pass for each file, the prompt's last rows fir
     const io = t_.io;
     var dir = t_.tmpDir(.{});
     defer dir.cleanup();
-    try dir.dir.writeFile(io, .{ .sub_path = "texts.json", .data = "{\"k\": 3, \"full_every\": 4, \"window\": 4, \"texts\": [" ++
+    try dir.dir.writeFile(io, .{ .sub_path = "texts.json", .data = "{\"k\": 3, \"full_every\": 4, \"window\": 4, \"state\": true, \"texts\": [" ++
         "{\"name\": \"one\", \"prompt\": [1, 2, 3, 4, 5, 6], \"rows\": [2], \"tokens\": [7, 8, 9]}," ++
         "{\"name\": \"two\", \"prompt\": [1, 2, 3, 4, 5, 6, 7, 8], \"rows\": [2], \"tokens\": [9, 10], \"from\": 2}]}" });
     var pb: [2][256]u8 = undefined;
@@ -597,6 +613,7 @@ test "TF_DS_PREFILL_KL's texts: a pass for each file, the prompt's last rows fir
             for (0..c[1]) |r| say(logits[r * 20 ..][0..20], t.prompt[c[0] + r], pass);
             try k.take(k.ctx, c[0], c[1], logits[0 .. c[1] * 20]);
         }
+        try k.state.?(k.ctx, .{ .start = first, .n = 4, .pool_from = 0, .len = 5, .hash = pass }, "state");
         try t_.expectError(error.ForcedRowIsNotTheText, k.take(k.ctx, first - 1, 1, &@as([20]f32, @splat(0))));
         for (t.tokens, 0..) |id, j| {
             var logits: [20]f32 = undefined;
@@ -621,6 +638,10 @@ test "TF_DS_PREFILL_KL's texts: a pass for each file, the prompt's last rows fir
             const lp = std.mem.bytesToValue(f32, b[head_bytes + n * size + @sizeOf(Meta) + @as(usize, if (pass > 0) 0 else 12) ..][0..4]);
             try t_.expectEqual(m.top_lp[0], lp);
         }
+        const state = try readOut(&dir, if (pass > 0) "c1.state" else "a.state");
+        defer gpa.free(state);
+        try t_.expectEqual(2 * (48 + 5), state.len);
+        try t_.expect(std.mem.readInt(u32, state[4..8], .little) == 0 and std.mem.readInt(u32, state[57..61], .little) == 1 and std.mem.eql(u8, state[101..], "state"));
         const full = try readOut(&dir, if (pass > 0) "c1.full" else "a.full");
         defer gpa.free(full);
         try t_.expectEqual(3 * 20 * 4, full.len);

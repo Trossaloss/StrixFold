@@ -161,7 +161,8 @@ def questions(kls, lls, y, seed=1, draws=DRAWS):
         w = w / (w ** 2).sum()
         # (a family's reads are taken to share all their error)
         coefficient = np.sqrt((np.bincount(y.family, weights=w, minlength=fams) ** 2).sum())
-        slope = float((w * over[0]).sum())
+        # (only what is more than the nudged runs': reads that B does as A, whose KL is zero, are no lower end of a growth)
+        slope = float((w * np.maximum(over[0], 0)).sum())
         out["growth with the prompt's length"] = (slope, t_tail(slope / (sigma * coefficient), df))
     return out
 
@@ -337,6 +338,8 @@ def made(kind, seed, vocab=400):
     f = {"layer": ("everywhere", 1.45), "late rows": ("window's chunk rows past 1,536", 2.6), "drift": ("growing with the length", 3.2), "long only": ("the long prompt's family", 3), "smaller": ("everywhere", 0.6), "equal": ("everywhere", 0)}.get(kind)
     if f:
         b *= (f[1] ** FAULTS[f[0]](y))[:, None]
+    if kind == "short ones equal":
+        b *= (y.length[y.text] >= 2048)[:, None]
     if kind == "rare":
         b[[50, 51, 900]] += 8 * rng.normal(size=(3, vocab))
     return [np.float32(x) for x in (a, a + b, a + c1, a + c2)], m, texts, y
@@ -374,7 +377,7 @@ def selftest(trials):
                     f.seek(0)
                     f.write(json.dumps(h | dict(window=WINDOW)).encode().ljust(base.HEAD - 1) + b"\n")
 
-        for kind, want in (("noise", "SAME"), ("smaller", "SAME"), ("equal", "SAME"), ("layer", "DIFFERENT"), ("late rows", "DIFFERENT"), ("drift", "DIFFERENT"), ("long only", "DIFFERENT"), ("rare", "LOOK")):
+        for kind, want in (("noise", "SAME"), ("smaller", "SAME"), ("equal", "SAME"), ("layer", "DIFFERENT"), ("late rows", "DIFFERENT"), ("drift", "DIFFERENT"), ("long only", "DIFFERENT"), ("rare", "LOOK"), ("short ones equal", "SAME")):
             files(kind, 5)
             with contextlib.redirect_stdout(io.StringIO()):
                 word, o = report(paths, tj)
