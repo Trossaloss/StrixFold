@@ -141,7 +141,8 @@ pub const Side = struct {
 };
 
 /// The iGPU's side of a chunk (fill_igpu.zig). Every kernel reads the epoch and head.wait_ns from the slab and touches no
-/// data once a fault is set.
+/// data once a fault is set. fill_igpu.zig also has `pub fn load(kit: *const gpu.Kit) !Kernels`, as igpu.zig has (not here: a
+/// CUDA build has no gpu.Kit).
 pub const igpu = struct {
     pub const Kernels = struct {
         /// (slab, part, layer, first, x): waits xf(part, layer), copies the part's rows; grid: its rows
@@ -151,11 +152,6 @@ pub const igpu = struct {
         /// (slab, h, pre): waits back, copies the streams' rows and pre; grid: back_count
         back: gpu.Function,
     };
-
-    pub fn load(kit: *const gpu.Kit) anyerror!Kernels {
-        _ = kit;
-        return error.NotBuilt;
-    }
 
     /// Part `part`'s x of layer `layer` (0 to 20) to x, bf16 [n, 5120]: the part's own rows from 0 on. Queued on s; does not block.
     pub fn take(k: *const Kernels, s: gpu.Stream, hip: u64, c: *const Chunk, part: usize, layer: usize, x: u64) anyerror!void {
