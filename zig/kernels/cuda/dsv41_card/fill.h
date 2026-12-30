@@ -18,7 +18,8 @@
  *       tf_ds_card_rot_many (dense.h; fill_rot_add), fill_gemm {idx_wk}, kv_store (d 128, lat 0)     the index keys
  *    index layers 2, 8, 14:
  *    6  fill_gemm {idx_wq_b}, tf_ds_card_rope_qd (attn.h), tf_ds_card_index_wts (index_abi.h)
- *    7  for each block of rows: tf_ds_card_index_score_t2, tf_ds_card_index_select (index_abi.h; fewer than 512 keys: iota_vis)
+ *    7  for each block of at most 256 rows (fill_index_rows; score is one block's): tf_ds_card_index_score_t2,
+ *       tf_ds_card_index_select (index_abi.h; a row with fewer than 512 keys gets -1 behind them)
  *    8  fill_gemm {wq_b}, its epilogue applies q's RoPE
  *    9  fill_attn                                the output roped back and rotated for wo_a's slices (xh)
  *   10  fill_ring                                the window ring's last rows; after fill_attn, which reads the rows before
@@ -37,7 +38,7 @@
  *               rotations and stores; the mixes' partial dots (fill_mix: the column chain of aux_hc.hip; fill_mix0: hc_partial's
  *               tree)
  *   nearly      pre, post, comb, the norms: the same order of sums, but gfx1151's v_exp_f32 and v_sqrt_f32 are not this card's
- *   not         whatever a tensor core adds: every linear, attention, the index's scores and head weights. gfx1151's WMMA does not
+ *   not         every linear, attention, the index's scores (tensor cores) and head weights (scalar fused sums). gfx1151's WMMA does not
  *               round its fp32 sums to nearest (tools/dsv41-hip/tri/t_wmma.py). The order of the steps is HIP's all the same:
  *               K in order from 0, wo_b as the ranks' two halves, attention over blocks of 16 keys with a running softmax.
  * So a prompt read here and one read on the iGPUs agree within the kernels' error bounds, never in every bit. */
@@ -57,7 +58,8 @@
 /* tf_ds_card_fill_mix: y = bf16(g[0] + g[1]) (np 1: g[0]); xo[s] = bf16(post[s] y + sum_j comb[j][s] x[j]); out = bf16(sum_j
  * pre_in[j] xo[j]), not yet normed; part = the 24 mixes' dots and the sum of squares of each 512 columns of xo.
  * tf_ds_card_fill_mix0: the same with nothing pending: out and part of x itself (np 0; g, xo, post, comb not read).
- * Aligned: g, fn 16; x, xo, out 8; the rest 4. xo is not x. x and g may be host memory (each value is read once). */
+ * Aligned: g, fn 16; x, xo, out 8; the rest 4. xo may be x (every block reads its own values, all of them, before it writes them).
+ * x and g may be host memory (each value is read once). */
 typedef struct {
     uint64_t x;          /* bf16 [M, 4, D]  the streams */
     uint64_t xo;         /* bf16 [M, 4, D]  the posted streams */
@@ -88,7 +90,7 @@ typedef struct {
  * struct is dense.h's tf_ds_exl3_gargs, filled with tf_ds_card_fill_gemm_add; SK 1, Z, counters, bias and discard unused. The
  * folds of glinear hold: RoPE (rcos, rsin, rpos, rhd, rrd; y bf16) and the next linear's rotation (rsuh, rxh, ldr, roff).
  * wq_b: y [M, 32768], rhd 512, rrd 64. wo_a slice g: xh = attn.xh + g M 8192 bytes, ldx 4096, y = u + g 2048 bytes, ldy 8192,
- * rsuh = wo_b's suh, rxh, ldr 8192, roff 1024 g (y itself may be 0: not stored). wo_b's half r: xh + r 8192 bytes, ldx 8192,
+ * rsuh = wo_b's suh, rxh, ldr 8192, roff 1024 g (y is written too, never 0). wo_b's half r: xh + r 8192 bytes, ldx 8192,
  * K 4096, T + r * 256 * stride_k words (stride_nb the whole tensor's: fill_gemm_add's K_whole), y = at + r M D floats. */
 typedef tf_ds_exl3_gargs tf_ds_card_fill_gemm_args;
 
@@ -160,6 +162,12 @@ TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_attn_grid(int32_t rows, int32_t he
 TF_DS_CARD_FN tf_ds_card_grid tf_ds_card_fill_ring_grid(int32_t rows) { return tf_ds_card_fill_grid1(((rows < 144 ? rows : 144) + 3) / 4); }
 TF_DS_CARD_FN int64_t tf_ds_card_fill_gemm_blocks(int32_t N, int32_t rows) { return (int64_t)(N / 128) * ((rows + TF_DS_CARD_FILL_GEMM_RB - 1) / TF_DS_CARD_FILL_GEMM_RB); }
 
+/* Rows of an index_score launch whose scores (fp32 [rows, 64 ceil(n / 64)]) fit in `bytes`: a multiple of 4, at most 256; 0: none */
+TF_DS_CARD_FN int32_t tf_ds_card_fill_index_rows(int64_t n, uint64_t bytes) {
+    const uint64_t r = bytes / ((uint64_t)((n + 63) / 64) * 256);
+    return (int32_t)((r < 256 ? r : 256) & ~(uint64_t)3);
+}
+
 /* Appends a linear (start from a zeroed args; *grid counts the launch's blocks from 0 and is its grid x at the end).
  * K_whole: the stored tensor's K when only K of its rows are read (T moved on by the caller), else K. A linear outside the
  * limits makes the grid negative, which the driver refuses. */
@@ -192,7 +200,7 @@ TF_DS_CARD_FN void tf_ds_card_fill_rot_add(tf_ds_exl3_rargs* a, int* warps, int 
 /* 1 if the arguments keep the limits, else 0 */
 TF_DS_CARD_FN int tf_ds_card_fill_rows_ok(int32_t rows) { return rows >= 1 && rows <= TF_DS_CARD_FILL_ROWS; }
 TF_DS_CARD_FN int tf_ds_card_fill_mix_ok(const tf_ds_card_fill_mix_args* a) {
-    return tf_ds_card_fill_rows_ok(a->rows) && a->np >= 0 && a->np <= 2 && a->x != a->xo && a->fn % 16 == 0 && (a->np < 1 || (a->g[0] && a->g[0] % 16 == 0))
+    return tf_ds_card_fill_rows_ok(a->rows) && a->np >= 0 && a->np <= 2 && a->fn % 16 == 0 && (a->np < 1 || (a->g[0] && a->g[0] % 16 == 0))
         && (a->np < 2 || (a->g[1] && a->g[1] % 16 == 0)) && (a->x | a->xo | a->out) % 8 == 0 && (a->post | a->comb | a->pre_in | a->part) % 4 == 0;
 }
 TF_DS_CARD_FN int tf_ds_card_fill_finish_ok(const tf_ds_card_fill_finish_args* a) {
