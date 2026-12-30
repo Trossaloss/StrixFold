@@ -292,6 +292,7 @@ pub const Join = struct {
     check: ?Check = null,
     /// A round is queued and settle has not run.
     live: bool = false,
+    published: bool = false, // the round of the verify in hand, or the last one
     hung: bool = false,
 
     /// The last step of Model.open, on both ranks at once: rank 1 waits for rank 0's word that the card is open. A rank 0
@@ -327,7 +328,7 @@ pub const Join = struct {
         errdefer j.closeRank0();
         if (o.rank == 0) {
             var theirs: Source = undefined;
-            try peerFrame(control, std.mem.asBytes(&theirs), "rank 1's cache key");
+            try peerFrame(control, std.mem.asBytes(&theirs), "rank 1's cache key", fan.link_wait_s);
             try j.mapEmbedding(m);
             const eh = &(m.eh orelse return error.NoEngramTables);
             j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
@@ -354,7 +355,7 @@ pub const Join = struct {
         // after the card: its start checks run rounds of their own in the slab
         var word = card_open;
         if (o.rank == 0) try control.send(&word) else {
-            try peerFrame(control, &word, "rank 0's card");
+            try peerFrame(control, &word, "rank 0's card", fan.link_wait_s);
             if (!std.mem.eql(u8, &word, &card_open)) return error.Mismatch;
         }
         const identity = try std.fmt.allocPrint(m.host.allocator(), "kit_sha256={s} {s}", .{ m.kit.manifest_sha256, m.plan_text });
@@ -371,10 +372,7 @@ pub const Join = struct {
     /// Model.close, its stream idle.
     pub fn close(j: *Join) void {
         const gpa = j.side.gpa;
-        if (j.live) {
-            j.side.mem.fail(.host, .{ .why = .closed });
-            settle(&j.side) catch {};
-        }
+        if (j.live) settle(&j.side) catch {}; // (stop raised the fault)
         if (j.check) |*x| x.deinit(gpa);
         j.side.link.close();
         if (j.side.card) |k| k.close();
@@ -415,10 +413,12 @@ pub const Join = struct {
 
     /// In round.forward's place: the round queued.
     pub fn queue(j: *Join, m: *Model, rows: round.Rows) !void {
+        j.published = false;
         const in = j.inputs(m, rows);
         if (j.check) |*x| try x.before(&j.side, m, &in);
         try if (j.side.rank == 0) forward(&j.side, &in) else follow(&j.side, &in);
         j.live = true;
+        j.published = true;
     }
 
     /// Once the engine's stream has passed the round, before any result is read.
@@ -428,12 +428,18 @@ pub const Join = struct {
         if (j.check) |*x| try x.after(&j.side, m, rows);
     }
 
-    /// verify failed between the two: the queued round still ends by itself, and nothing of it is left running.
-    pub fn drain(j: *Join, m: *Model) void {
-        if (!j.live) return;
+    /// verify's error: from publish on it ends the pair, whatever it was (the drafter's rings may be half written, and the
+    /// other rank does not know). The fault goes first, so that what the round still waits for ends by itself.
+    pub fn verifyFailed(j: *Join, m: *Model, err: anyerror) anyerror {
+        if (!j.published or err == error.CollectiveFailed and j.side.mem.failed() and !j.live) return err;
+        if (!j.live) return lost(&j.side, err);
         j.live = false;
-        gpu.synchronizeFor(m.stream, 2 * j.side.mem.at(slab.Head, slab.head_off).wait_ns) catch |err| j.side.mem.fail(.host, .{ .why = why(err) });
-        settle(&j.side) catch {}; // (logged; the next round refuses the slab)
+        return giveUp(&j.side, m.stream, .{ .why = .driver }, err);
+    }
+
+    /// Model.close's first step, before it waits for the stream.
+    pub fn stop(j: *Join) void {
+        if (j.live) j.side.mem.fail(.host, .{ .why = .closed });
     }
 
     /// In Model.fullHeadGather's place: rank 0's full logits on the device and on the host.
@@ -452,21 +458,35 @@ const Source = extern struct { key: [20]u8, print: [8]u8 };
 /// Rank 0's frame to rank 1 once the card is open.
 const card_open = "card open".*;
 
-/// The peer's next frame on the control link, while the ranks open: exactly out.len bytes.
-pub fn peerFrame(l: @import("../link.zig").Link, out: []u8, what: []const u8) !void {
-    var p = [1]std.c.pollfd{.{ .fd = l.fd, .events = std.c.POLL.IN, .revents = 0 }};
-    while (true) {
-        const r = std.c.poll(&p, 1, fan.link_wait_s * std.time.ms_per_s);
-        if (r > 0) break;
-        if (r < 0 and std.c.errno(r) == .INTR) continue;
-        std.log.warn("dsv41: CARD=1: waited {d} s for {s}", .{ fan.link_wait_s, what });
-        return error.Timeout;
+/// The peer's next frame on the control link, while the ranks open: exactly out.len bytes, the whole of it within limit_s.
+pub fn peerFrame(l: @import("../link.zig").Link, out: []u8, what: []const u8, limit_s: u32) !void {
+    const until = nowNs() + @as(u64, limit_s) * std.time.ns_per_s;
+    var len: [4]u8 = undefined;
+    for ([_][]u8{ &len, out }, 0..) |part, k| {
+        if (k == 1 and std.mem.readInt(u32, &len, .little) != out.len) return error.Mismatch;
+        var got: usize = 0;
+        while (got < part.len) {
+            const n = std.c.recv(l.fd, part.ptr + got, part.len - got, std.c.MSG.DONTWAIT);
+            if (n > 0) {
+                got += @intCast(n);
+                continue;
+            }
+            if (n == 0 or switch (std.c.errno(n)) {
+                .AGAIN, .INTR => false,
+                else => true,
+            }) {
+                std.log.warn("dsv41: CARD=1: the other rank ended while this one waited for {s}: its log says why", .{what});
+                return error.PeerDown;
+            }
+            const now = nowNs();
+            if (now >= until) {
+                std.log.warn("dsv41: CARD=1: waited {d} s for {s}", .{ limit_s, what });
+                return error.Timeout;
+            }
+            var p = [1]std.c.pollfd{.{ .fd = l.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            _ = std.c.poll(&p, 1, @intCast((until - now) / std.time.ns_per_ms + 1));
+        }
     }
-    const got = l.recv(out) catch |err| {
-        std.log.warn("dsv41: CARD=1: the other rank ended while this one waited for {s} ({s}): its log says why", .{ what, @errorName(err) });
-        return err;
-    };
-    if (got.len != out.len) return error.Mismatch;
 }
 
 /// TF_DS_CARD_CHECK: a round on today's path from the card's own state, then the card's, and rank 0 compares their

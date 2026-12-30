@@ -973,6 +973,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        if (m.card) |x| x.stop();
         m.joinAhead();
         m.stream.synchronize() catch {};
         if (m.card) |x| x.close();
@@ -2110,6 +2111,10 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped readback; `head`: round.HeadMode.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
+        return m.verifyRound(rows, absorb, read, head) catch |err| if (m.card) |x| x.verifyFailed(m, err) else err;
+    }
+
+    fn verifyRound(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
@@ -2125,7 +2130,6 @@ pub const Model = struct {
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         if (m.card) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
-        errdefer if (m.card) |x| x.drain(m);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {

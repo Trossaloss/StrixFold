@@ -483,15 +483,48 @@ test "every failure of a round ends the pair, with nothing of the round left and
     }
 }
 
-test "verify failing between the round and its end leaves nothing of the round running" {
+test "any error of verify after the round is published ends the pair, the fault raised before the stream is waited for" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Order = struct {
+        var raised = false;
+        fn query(_: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            raised = Rig.now.j.side.mem.failed();
+            return 0;
+        }
+    };
+    for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |absorb| {
+        var r: Rig = undefined;
+        try r.init(rank);
+        defer r.deinit();
+        r.f.driver.api.hipStreamQuery = Order.query;
+        Order.raised = false;
+        if (absorb) {
+            // the drafter's rings refuse the round's rows (no slot): a recoverable error by itself
+            r.m.dr = undefined;
+            r.m.dr.?.taps_w = 1;
+            r.m.dpool = undefined;
+            r.m.dpool.?.slots = 0;
+        } else Log.fail = .sync; // the engine's own call fails
+        try t.expectError(error.CollectiveFailed, r.m.verify(Two.rows(), &.{ true, true }, .none, .argmax));
+        try t.expect(Order.raised and !r.j.live and r.j.side.mem.failed());
+        try t.expect(std.mem.indexOfScalar(Ev, Log.got[0..Log.n], .link_finish) != null);
+        Log.reset();
+        try t.expectError(error.CollectiveFailed, r.verify(Two.rows(), .argmax));
+        try t.expectEqual(0, Log.n);
+    };
+}
+
+test "a close with a round still queued raises the fault first" {
     if (gpu.backend != .hip) return error.SkipZigTest;
     var r: Rig = undefined;
-    try r.init(0);
+    try r.init(1);
     defer r.deinit();
-    Log.fail = .sync; // the engine's own call fails; the queued round is whole
-    try t.expectError(error.NotReady, r.verify(Two.rows(), .argmax));
-    try Log.expect(rank0_order[0 .. rank0_order.len - 1]);
-    try t.expect(!r.j.live and !r.j.side.mem.failed());
+    r.j.stop();
+    try t.expect(!r.j.side.mem.failed()); // (no round)
+    r.m.rd.head = .argmax;
+    try r.j.queue(&r.m, Two.rows());
+    r.j.stop();
+    try t.expectEqual(slab.Why.closed, r.j.side.mem.fault(.host).?.why);
 }
 
 /// Both ranks after a first round, slot 3 a reply past its prompt of 100, the control link a socket pair.
@@ -659,6 +692,20 @@ test "rank 1: a move that fails keeps nothing and takes no buffer; with its stre
     }
 }
 
+test "rank 1: a state's own copy that fails after the move ends the pair: rank 0 may have kept it" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var x: Chat = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.save(130, 128);
+    x.r[1].f.driver.api.hipMemcpyDtoDAsync = struct {
+        fn no(_: ?*anyopaque, _: ?*anyopaque, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            return gpu.abi.error_not_ready;
+        }
+    }.no;
+    try t.expectError(error.CollectiveFailed, x.follow());
+}
+
 test "land's limit: Engram reads that do not come end the round at the slab's limit" {
     if (gpu.backend != .hip) return error.SkipZigTest;
     var r: Rig = undefined;
@@ -691,12 +738,20 @@ test "while the ranks open, a rank whose peer ends hears it at once; a frame of 
     const b: link.Link = .{ .fd = sv[1] };
     var out: [9]u8 = undefined;
     try a.send("card open");
-    try forward.peerFrame(b, &out, "a test");
+    try forward.peerFrame(b, &out, "a test", 1);
     try t.expectEqualStrings("card open", &out);
     try a.send("card");
-    try t.expectError(error.Mismatch, forward.peerFrame(b, &out, "a test"));
+    try t.expectError(error.Mismatch, forward.peerFrame(b, &out, "a test", 1));
+    try t.expectEqual(4, std.c.recv(b.fd, &out, out.len, 0)); // (its bytes)
+    // a length, or a length and some bytes, and then nothing
+    for ([_][]const u8{ &.{ 9, 0 }, &.{ 9, 0, 0, 0, 'c', 'a' } }) |part| {
+        try t.expectEqual(@as(isize, @intCast(part.len)), std.c.send(a.fd, part.ptr, part.len, 0));
+        const t0 = std.Io.Timestamp.now(t.io, .awake);
+        try t.expectError(error.Timeout, forward.peerFrame(b, &out, "a test", 1));
+        try t.expect(@divTrunc(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds, std.time.ns_per_ms) < 5000);
+    }
     _ = std.c.close(sv[0]);
-    try t.expectError(error.PeerDown, forward.peerFrame(b, &out, "a test"));
+    try t.expectError(error.PeerDown, forward.peerFrame(b, &out, "a test", 1));
     _ = std.c.close(sv[1]);
 }
 
