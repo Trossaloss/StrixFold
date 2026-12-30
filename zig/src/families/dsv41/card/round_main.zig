@@ -31,7 +31,7 @@ const most = slab.max_rows;
 const piece = slab.piece_positions;
 const engram_len = slab.engram_layers * most * slab.engram_k;
 
-const Opts = struct {
+pub const Opts = struct {
     mode: []const u8 = "",
     kind: []const u8 = "",
     weights: []const u8 = "",
@@ -57,7 +57,7 @@ const Opts = struct {
 };
 
 /// A case's files, whole.
-const Case = struct {
+pub const Case = struct {
     rows: usize,
     pos0: usize,
     state: usize,
@@ -68,7 +68,7 @@ const Case = struct {
     image: []const u8,
     pool: []const u8,
 
-    fn load(a: std.mem.Allocator, io: Io, dir: []const u8) !Case {
+    pub fn load(a: std.mem.Allocator, io: Io, dir: []const u8) !Case {
         const J = struct { rows: usize, pos0: usize, state: usize, layers: usize };
         const j = try std.json.parseFromSliceLeaky(J, a, try file(a, io, dir, "case.json"), .{});
         const c: Case = .{ .rows = j.rows, .pos0 = j.pos0, .state = j.state, .layers = j.layers, .emb = try file(a, io, dir, "emb.bin"), .eg = try file(a, io, dir, "eg.bin"), .sum = try file(a, io, dir, "sum.bin"), .image = try file(a, io, dir, "image.bin"), .pool = try file(a, io, dir, "pool.bin") };
@@ -90,7 +90,7 @@ const Case = struct {
     }
 };
 
-fn file(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]align(8) u8 {
+pub fn file(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]align(8) u8 {
     const path = try std.fs.path.join(a, &.{ dir, name });
     errdefer std.log.err("{s}", .{path});
     const f = try Io.Dir.cwd().openFile(io, path, .{});
@@ -101,9 +101,9 @@ fn file(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]alig
 }
 
 /// Rows of one stream in a round: `n` of the case's rows from its first, at positions shifted down by `shift`.
-const Part = struct { shift: usize = 0, first: usize = 0, n: usize, slot: usize = 0, base: usize = 0 };
+pub const Part = struct { shift: usize = 0, first: usize = 0, n: usize, slot: usize = 0, base: usize = 0 };
 
-const Round = struct {
+pub const Round = struct {
     parts: []const Part,
     /// Rows of the first group; null: slab.split's. All of them: one group.
     a: ?usize = null,
@@ -126,7 +126,7 @@ const Round = struct {
 const igpu_queue = 250;
 
 /// What a round leaves for the host, a row after the other.
-const Result = struct {
+pub const Result = struct {
     rows: usize = 0,
     logits: []f32,
     x: []u8, // [layers][rows] x, pick, wts as published
@@ -136,7 +136,7 @@ const Result = struct {
 
     const row_len = slab.x_row + 2 * slab.pick_row;
 
-    fn init(a: std.mem.Allocator) !Result {
+    pub fn init(a: std.mem.Allocator) !Result {
         return .{ .logits = try a.alloc(f32, most * slab.vocab), .x = try a.alloc(u8, slab.layers * most * row_len), .taps = try a.alloc(u8, most * slab.taps_row) };
     }
     fn xRow(r: *const Result, l: usize, row: usize) []u8 {
@@ -149,7 +149,7 @@ const Result = struct {
         return r.taps[row * slab.taps_row ..][0..slab.taps_row];
     }
     /// The first thing in which row i of r is not row j of o.
-    fn differs(r: *const Result, i: usize, o: *const Result, j: usize) ?[]const u8 {
+    pub fn differs(r: *const Result, i: usize, o: *const Result, j: usize) ?[]const u8 {
         for (0..slab.layers) |l| if (!cardz.same(r.xRow(l, i), o.xRow(l, j))) return "a published x or choice";
         if (!cardz.same(r.tapRow(i), o.tapRow(j))) return "the taps";
         if (!cardz.same(std.mem.sliceAsBytes(r.logitRow(i)), std.mem.sliceAsBytes(o.logitRow(j)))) return "the logits";
@@ -203,7 +203,7 @@ const Marks = struct {
     }
 };
 
-const Host = struct {
+pub const Host = struct {
     a: std.mem.Allocator,
     io: Io,
     mem: api.Slab,
@@ -226,7 +226,7 @@ const Host = struct {
     withheld: ?usize = null,
     returned: std.atomic.Value(bool) = .init(false),
 
-    fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, o: *const Opts, case: *const Case, selftest: bool) !Host {
+    pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, o: *const Opts, case: *const Case, selftest: bool) !Host {
         var images: cardz.Images = undefined;
         if (o.cubins.len > 0) for (std.enums.values(sched.Kernel.Mod)) |m| images.set(m, try file(a, io, o.cubins, try std.fmt.allocPrint(a, "{t}.{s}.cubin", .{ m, o.arch })));
         var mem = try api.Slab.map();
@@ -259,15 +259,15 @@ const Host = struct {
         return p;
     }
 
-    fn close(h: *Host) void {
+    pub fn close(h: *Host) void {
         h.card.close();
         h.mem.unmap();
     }
 
-    fn now(h: *Host) Io.Timestamp {
+    pub fn now(h: *Host) Io.Timestamp {
         return Io.Timestamp.now(h.io, .awake);
     }
-    fn since(h: *Host, t: Io.Timestamp) f64 {
+    pub fn since(h: *Host, t: Io.Timestamp) f64 {
         return @as(f64, @floatFromInt(t.durationTo(h.now()).nanoseconds)) / 1e3;
     }
 
@@ -343,7 +343,7 @@ const Host = struct {
         unreachable;
     }
 
-    fn run(h: *Host, r: *const Round, out: ?*Result) !void {
+    pub fn run(h: *Host, r: *const Round, out: ?*Result) !void {
         for (r.parts) |p| if (p.first == 0) try h.place(p);
         try h.runOnly(r, out);
     }

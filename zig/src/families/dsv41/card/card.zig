@@ -60,6 +60,10 @@ pub const Impl = struct {
     turn: std.atomic.Value(u32) = .init(0),
     busy: std.atomic.Value(u32) = .init(0),
     ending: bool = false,
+    /// What the thread queues in a round's place: a prompt chunk (fill_card.zig).
+    job: ?Job = null,
+
+    pub const Job = struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void };
 
     fn loop(c: *Impl) void {
         var seen: u32 = 0;
@@ -67,13 +71,31 @@ pub const Impl = struct {
             while (c.turn.load(.acquire) == seen) futexWait(&c.turn, seen);
             seen +%= 1;
             if (c.ending) return;
-            c.launchAll() catch {
+            const job = c.job;
+            c.job = null;
+            if (job) |j| c.with(j) catch {
+                c.broken = true; // (its own slab has the fault)
+            } else c.launchAll() catch {
                 c.broken = true;
                 c.give_up(.driver);
             };
             c.busy.store(0, .release);
             futexWake(&c.busy);
         }
+    }
+
+    fn with(c: *Impl, j: Job) !void {
+        try c.enter();
+        defer c.leave();
+        try j.run(j.ptr);
+    }
+
+    /// Hands `j` to the launch thread, which has nothing to do (queued() before it, by the same caller).
+    pub fn start(c: *Impl, j: ?Job) void {
+        c.job = j;
+        c.busy.store(1, .monotonic);
+        _ = c.turn.fetchAdd(1, .release);
+        futexWake(&c.turn);
     }
 
     fn launchAll(c: *Impl) !void {
@@ -86,19 +108,19 @@ pub const Impl = struct {
         };
     }
 
-    /// Until the round is queued. The launches wait for nothing: about 2 ms.
-    fn queued(c: *Impl) void {
+    /// Until the round is queued. The launches wait for nothing: about 2 ms. (A chunk: as long as the driver's queues are full.)
+    pub fn queued(c: *Impl) void {
         var turns: usize = 0;
         while (c.busy.load(.acquire) != 0) : (turns += 1) {
             if (turns > 2000) futexWait(&c.busy, 1) else std.atomic.spinLoopHint();
         }
     }
 
-    fn enter(c: *Impl) !void {
+    pub fn enter(c: *Impl) !void {
         try c.ctx.makeCurrent();
     }
 
-    fn leave(c: *Impl) void {
+    pub fn leave(c: *Impl) void {
         _ = c.d.api.cuCtxSetCurrent(null);
     }
 
@@ -129,9 +151,7 @@ pub const Impl = struct {
         }
         c.ran = true;
         c.last = d.*;
-        c.busy.store(1, .monotonic);
-        _ = c.turn.fetchAdd(1, .release);
-        futexWake(&c.turn);
+        c.start(null);
     }
 
     fn finish(ptr: *anyopaque) anyerror!void {
@@ -192,7 +212,7 @@ pub const Impl = struct {
         try c.copy(try glue.spansPool(c.reg.ptr, buf, dir == .to_card, base, from, to, &c.s.st.planes));
     }
 
-    fn copy(c: *Impl, a: glue.SpansArgs) !void {
+    pub fn copy(c: *Impl, a: glue.SpansArgs) !void {
         if (c.broken) return error.CollectiveFailed;
         try c.enter();
         defer c.leave();
