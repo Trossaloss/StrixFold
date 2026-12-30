@@ -227,6 +227,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .open_card = if (@import("card_build").on) @import("card/card.zig").open else null,
         .open_fill_card = if (@import("card_build").on) @import("card/fill_card.zig").open else null,
         .open_link = if (gpu.backend == .hip) @import("card/link.zig").open else null,
+        .open_fill_link = if (gpu.backend == .hip) @import("card/link.zig").openChunks else null,
         .disk = @import("disk.zig").wanted(world), // TF_DS_PROMPT_DISK_*: kept prompt states on disk (disk.zig)
         .reply_states = reply_states,
     });

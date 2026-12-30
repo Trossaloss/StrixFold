@@ -39,8 +39,8 @@ pub const slab = @import("fill_slab.zig");
 pub const Chunk = slab.Chunk;
 pub const Fill = slab.Fill;
 
-/// false: the setting is refused at start (forward.zig conflicts). The engine join (W6) makes it true.
-pub const built = false;
+/// false: the setting is refused at start (forward.zig prefillConflicts).
+pub const built = true;
 
 /// The card's side of prompt chunks, rank 0 only. Each call makes the card's context current itself and leaves none behind.
 /// Only while no decode round is in flight, and no round while a chunk is.
