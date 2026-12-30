@@ -1,4 +1,4 @@
-//! TF_DS_PREFILL_KL=LIST (both ranks), a test of how prompts are READ (tools/dsv41-cuda/kl/README.md): the forced texts
+//! TF_DS_PREFILL_KL=LIST (both ranks), a test of how prompts are READ (tools/dsv41-cuda/kl/pkl.py): the forced texts
 //! (forced.zig) go through this server once for every entry of LIST, and in each of these passes
 //!   -          prompts are read as this server reads them;
 //!   7          a rounding is planted in the streams: before layers 0, 4, 8, 12 and 16 of every chunk of `least_rows` rows or

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """drive.py BASE TEXTS.json OUT: the requests of one run of the KL check, to a server started with FORCE=TEXTS.json FORCE_OUT=OUT (never
 production's port). Each text's prompt is sent as a completion; the texts of one group at the same time. Then OUT is looked
-through for positions nobody wrote. Python's own library only: it runs on the pair."""
+through for positions nobody wrote. With PREFILL_KL (texts of pkl_texts.py) OUT is its comma list: the texts go one at a time, all of them once for
+every file. Python's own library only: it runs on the pair."""
 import json, re, struct, sys, threading, time, urllib.request
 
 base, texts, out = sys.argv[1:]
@@ -27,21 +28,30 @@ def send(t, gate):
 
 
 t0 = time.time()
-for g in sorted({t["group"] for t in file["texts"]}):
-    now = [t for t in file["texts"] if t["group"] == g]
+passes = out.split(",")
+assert file.get("window") or len(passes) == 1, "several files need PREFILL_KL's texts"
+one_by_one = [(n, [t]) for n in range(len(passes)) for t in file["texts"]] if file.get("window") else None
+last = -1
+for n, now in one_by_one or [(0, [t for t in file["texts"] if t["group"] == g]) for g in sorted({t["group"] for t in file["texts"]})]:
+    if len(passes) > 1 and n != last:
+        last = n
+        print(f"---- {passes[n]} ({time.time() - t0:.0f} s)", flush=True)
     gate = threading.Barrier(len(now))
     threads = [threading.Thread(target=send, args=(t, gate)) for t in now]
     [x.start() for x in threads]
     [x.join() for x in threads]
     if bad:
         break
-with open(out, "rb") as f:
-    h = json.loads(f.read(4096))
-    size = 60 + h["k"] * (4 if h["ref"] else 8)
-    done = [0, 0, 0]
-    for _ in range(h["records"]):
-        done[struct.unpack_from("<I", f.read(size))[0]] += 1
-if done[1] != h["records"]:
-    bad.append(f"{out}: {done[0]} positions never written, {done[2]} with a logit that is not finite")
-print(f"{'FAILED: ' + '; '.join(bad) if bad else 'ALL POSITIONS WRITTEN'} ({done[1]} in {time.time() - t0:.0f} s)")
+written = 0
+for p in passes:
+    with open(p, "rb") as f:
+        h = json.loads(f.read(4096))
+        size = 60 + h["k"] * (4 if h["ref"] else 8)
+        done = [0, 0, 0]
+        for _ in range(h["records"]):
+            done[struct.unpack_from("<I", f.read(size))[0]] += 1
+    written += done[1]
+    if done[1] != h["records"]:
+        bad.append(f"{p}: {done[0]} positions never written, {done[2]} with a logit that is not finite")
+print(f"{'FAILED: ' + '; '.join(bad) if bad else 'ALL POSITIONS WRITTEN'} ({written} in {time.time() - t0:.0f} s)")
 sys.exit(bool(bad))

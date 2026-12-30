@@ -263,7 +263,7 @@ serve_card_load() {
     done
     [ "$FORCE_REF" != "$FORCE_OUT" ] || die "FORCE_REF is FORCE_OUT, which the start empties"
   fi
-  # PREFILL_KL=LIST, a test of how prompts are read (prefill_kl.zig, tools/dsv41-cuda/kl/README.md), on both ranks: FORCE's texts
+  # PREFILL_KL=LIST, a test of how prompts are read (prefill_kl.zig, tools/dsv41-cuda/kl/pkl.py), on both ranks: FORCE's texts
   # are read once for every entry (-: as this server reads, N: nudged with seed N, eLAYER:FROM:TO:STEPS: a planted error),
   # each into its own file of FORCE_OUT, a comma list
   PREFILL_KL=${PREFILL_KL:-}
