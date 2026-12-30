@@ -247,7 +247,7 @@ class Layer:
     def site(s, site, r0, R, np_, x, xo, g, post, comb, pre_in, pre_out, out, rots):
         a = args_of("tf_ds_card_fill_mix_args", x=x, xo=s.p(xo) if np_ else 0, g=g if np_ else [0, 0], post=post, comb=comb, pre_in=pre_in, fn=s.pl[f"hc_{site}_fn"].p, part=s.p("part"),
                     out=s.p(out), rows=R, np=np_)
-        s.struct(site + ".mix", "fill_mix", a, s.k.grid("fill_mix_grid" if np_ else "fill_mix0_grid", R), ("part", out) + ((xo,) if np_ else ()), sym="tf_ds_card_fill_mix" + ("" if np_ else "0"))
+        s.struct(site + ".mix", "fill_mix", a, s.k.grid("fill_mix_grid" if np_ else "fill_mix0_grid", R), ("part", out) + ((xo,) if np_ and s.p(xo) != x else ()), sym="tf_ds_card_fill_mix" + ("" if np_ else "0"))
         if s.ref: s.part_bits(site, bf(s.dn(xo, (R, 4, D), np.uint16)) if np_ else s.streams, R, np_)
         a = args_of("tf_ds_card_fill_finish_args", part=s.p("part"), scale=s.pl[f"hc_{site}_scale"].p, base=s.pl[f"hc_{site}_base"].p, nw=s.pl[f"{site}_norm.weight"].p, out=s.p(out), pre_out=s.p(pre_out),
                     post=s.p("post"), comb=s.p("comb"), rot_s=[s.lin[n]["suh"].p for n in rots], rot_o=[s.p("xh", i * R * 2 * D) for i in range(len(rots))], eps=EPS, hc_eps=HEPS, rows=R, iters=20)
@@ -280,6 +280,8 @@ class Layer:
         for k, o in zip((pre_out, "post", "comb"), X.coef(x, *(s.st.plain(s.l, f"hc_{site}_{q}") for q in ("fn", "scale", "base")))): s.cmp(f"{site} {k}", s.dn(k, o.exact.shape, np.float32), o)
         s.cmp(f"{site} x", s.dn(out, (R, D), np.uint16), X.collapse_norm(x, pre, s.st.plain(s.l, f"{site}_norm.weight")))
         return bf(s.dn(out, (R, D), np.uint16))
+
+    inplace = False
 
     def part(s, r0, R, ref=False):
         """rows r0 .. r0 + R - 1 of the chunk; ref: every step against float64"""
@@ -364,7 +366,7 @@ class Layer:
             for i in range(2):
                 hl = X.Linear.__new__(X.Linear); hl.K, hl.N, hl.svh, hl.w = 4096, D, whole.svh, whole.w[4096 * i:4096 * (i + 1)]
                 s.cmp(f"attn.wo_b, rank {i}'s half", ha[i], product(hl, xu[:, 4096 * i:4096 * (i + 1)]))
-        s.site("ffn", r0, R, 2, s.p(streams), "h2", [s.p("at"), s.p("at", R * 4 * D)], s.p("post"), s.p("comb"), s.p("pre_a"), "pre_f", "xF", [])
+        s.site("ffn", r0, R, 2, s.p(streams), streams if s.inplace else "h2", [s.p("at"), s.p("at", R * 4 * D)], s.p("post"), s.p("comb"), s.p("pre_a"), "pre_f", "xF", [])
         if ref:
             s.cmp("streams posted (ffn)", s.dn("h2", (R, 4, D), np.uint16), X.post(h1, list(ha), mid[1], mid[2]))
             s.coefs("ffn", bf(s.dn("h2", (R, 4, D), np.uint16)), mid[0], "xF", R, "pre_f")
@@ -439,6 +441,8 @@ class Layer:
             if not s.ref: continue
             for r in sorted({0, 1, n_ // 2, n_ - 1}):
                 vis = int(s.vis[r0 + q + r]); n += 1
+                if not vis:                                   # position 0: no key yet
+                    ok += bool((s.dn("top", (512,), np.int64, (q + r) * 4096) == -1).all()); continue
                 sf, b = X.scores(iq4[q + r], iw[q + r], s.keys[:vis].astype(np.float64))
                 sc = s.dn("score", (vis,), np.float32, r * ld * 4).astype(np.float64)
                 e = float((np.abs(sc - sf) / np.maximum(b, 1e-300)).max()) if np.isfinite(sc).all() else np.inf
@@ -483,7 +487,8 @@ class Layer:
         names = dict(s.OUT, **({"ekv": 10 * D} if s.eng else {}), **({"iq4": 8192, "iw": 64, "top": 4096} if s.idx else {}))
         for R in cuts:
             s.part(r0, R, ref)
-            for n, b in names.items(): got.setdefault(n, []).append(s.dn(n, (R, b), np.uint8))
+            st = "h2" if not s.inplace else "h1" if s.l and not s.eng else "he"
+            for n, b in names.items(): got.setdefault(n, []).append(s.dn(st if n == "h2" else n, (R, b), np.uint8))
             got.setdefault("at", []).append(s.dn("at", (2, R, 4 * D), np.uint8).transpose(1, 0, 2))
             got.setdefault("xo", []).append(s.dn("xo", (8, R, 8192), np.uint8).transpose(1, 0, 2))
             r0 += R
@@ -533,6 +538,18 @@ def check(st, l, k, p0, loud=True, cuts=CUTS):
         b = s.chunk(c)
         bad = [n for n in a if a[n].shape != b[n].shape or not np.array_equal(a[n], b[n])]
         s.say(f"cut {c}: the same bits as (1024, 1024)", not bad, "differ: " + ", ".join(bad) if bad else f"{len(a)} outputs and states")
+    s.inplace = True
+    b = s.chunk((640, 1024, 384))
+    s.inplace = False
+    bad = [n for n in a if not np.array_equal(a[n], b[n])]
+    s.say("the ffn mix in place (xo = x): the same bits", not bad, ", ".join(bad))
+    keep = {n: s.B[n] for n in ("G0", "G1", "eg0", "eg1", "emb") if n in s.B}      # what the engine leaves in the slab
+    for n, d in keep.items():
+        s.B[n] = H.Host(d.size); s.B[n].a[:] = d.down((d.size,), np.uint8)
+    b = s.chunk((768, 640, 640))
+    bad = [n for n in a if not np.array_equal(a[n], b[n])]
+    s.say("partials, hash rows and embeddings read from host memory: the same bits", not bad, ", ".join(bad))
+    s.B.update(keep)
     s.say("guard bytes", Buf.guards())
     n = sum(ok for _, ok in s.results)
     mem = sum(b.size for b in Buf.all) / 2 ** 20
