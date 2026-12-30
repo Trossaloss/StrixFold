@@ -4,6 +4,8 @@
 //!   check          whole chunks of 1,024, 1,500 and 2,048 rows at the start of a stream, at 36,796 and near 262,144, each in its own
 //!                  cut and in others: x of every layer, the rows handed back and the state left behind, bit for bit; an odd chunk against
 //!                  the next even one; two chunks in a row against one; a decode round before and after them
+//!   kit            the cases of check that matter most and fewer times, about a minute; a line `bits` for each whole chunk, the same on
+//!                  every card (out/.../w2-kit compares them with the 4090's)
 //!   dump DIR       one chunk (--start, --rows) with its state before and after, for tools/dsv41-cuda/fill/chunk.py
 //!   time           chunks whose partials are there at once, and with --work us an iGPU part; memory
 //!   fault KIND     own0, own1 (these never come), emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
@@ -231,7 +233,18 @@ fn say(good: *bool, ok: bool, comptime fmt: []const u8, args: anytype, what: ?[]
     good.* = good.* and ok;
 }
 
-fn check(h: *Host, a: std.mem.Allocator) !bool {
+/// A chunk's rows, state and rows handed back as one digest.
+fn bits(o: *const Out, start: usize, rows: usize) void {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    for (0..fs.layers + 1) |l| hash.update(o.x[l * most * fs.x_row ..][0 .. rows * fs.x_row]);
+    hash.update(o.h);
+    hash.update(o.pre);
+    hash.update(o.image);
+    for (o.pool, 0..) |p, i| hash.update(p[0 .. rows / 2 * slab.plane_row[i % 4]]);
+    std.debug.print("bits {d} rows at {d}: {x}\n", .{ rows, start, hash.finalResult()[0..16] });
+}
+
+fn check(h: *Host, a: std.mem.Allocator, short: bool) !bool {
     var good = true;
     var one: Out = try .init(a, most);
     var two: Out = try .init(a, most);
@@ -242,13 +255,15 @@ fn check(h: *Host, a: std.mem.Allocator) !bool {
     const round: rounds.Round = .{ .parts = &.{.{ .n = h.r.case.rows }}, .head = .full };
     try h.r.run(&round, before);
     const deep = @min(h.r.case.state, 262144) - most;
-    const starts = [_]usize{ 0, @min(36796, deep), deep };
-    for (starts) |start| for ([_]usize{ 1024, 1500, 2048 }) |rows| {
+    const starts: []const usize = if (short) &.{ 0, deep } else &.{ 0, @min(36796, deep), deep };
+    for (starts) |start| for (if (short) &[_]usize{ 1500, 2048 } else &[_]usize{ 1024, 1500, 2048 }) |rows| {
         const t: u32 = @intCast(rows);
         try h.chunk(&.{ .start = start, .rows = rows }, &one);
         if (!finite(&one, rows)) say(&good, false, "{d} rows at {d}: finite", .{ rows, start }, null);
+        bits(&one, start, rows);
         const cuts = [_][]const u32{ &.{ 512, t - 512 }, &.{ t - t % 128 - 128, t % 128 + 128 }, &.{ 128, 384, t - 512 }, &.{ 384, 512, t - 896 }, &.{ 768, 128, t - 896 }, if (rows == 2048) &.{ 1024, 1024 } else &.{ 256, t - 256 } };
-        for (cuts) |cut| {
+        for (cuts, 0..) |cut, i| {
+            if (short and rows == 1500 and i % 3 != 0) continue;
             var fits = true;
             for (cut) |n| fits = fits and n <= fs.part_rows;
             if (!fits) continue;
@@ -260,7 +275,7 @@ fn check(h: *Host, a: std.mem.Allocator) !bool {
         }
     };
     // an odd chunk: its rows are those of the next even one, its last a raw row alone
-    for (starts) |start| {
+    for (starts[if (short) starts.len - 1 else 0..]) |start| {
         try h.chunk(&.{ .start = start, .rows = 1502 }, &one);
         try h.chunk(&.{ .start = start, .rows = 1501 }, &two);
         var d = differs(&one, &two, &every, .{ 0, 0 }, 1501) orelse null;
@@ -275,8 +290,7 @@ fn check(h: *Host, a: std.mem.Allocator) !bool {
         say(&good, d == null, "1,501 rows at {d}, as the first of 1,502", .{start}, d);
     }
     // two chunks in a row, and one of the same rows
-    for (starts) |start| {
-        const at = if (start == deep) deep else start;
+    for (starts[if (short) starts.len - 1 else 0..]) |at| {
         try h.chunk(&.{ .start = at, .rows = 2048 }, &one);
         try h.chunk(&.{ .start = at, .rows = 1024 }, &two);
         var d = differs(&one, &two, &every, .{ 0, 0 }, 1024);
@@ -324,11 +338,12 @@ fn dump(h: *Host, a: std.mem.Allocator, dir: []const u8, start: usize, rows: usi
     return true;
 }
 
-fn time(h: *Host, work: u32) !void {
-    for ([_]usize{ 0, @min(h.r.case.state, 262144) - most }) |start| for ([_]usize{ 1024, 1500, 2048 }) |rows| for ([_]u32{ 0, work }) |w| {
+fn time(h: *Host, work: u32, short: bool) !void {
+    for ([_]usize{ 0, @min(h.r.case.state, 262144) - most }) |start| for (if (short) &[_]usize{ 1024, 2048 } else &[_]usize{ 1024, 1500, 2048 }) |rows| for ([_]u32{ 0, work }) |w| {
         var q: Run = .{ .start = start, .rows = rows, .work = w };
         try h.chunk(&q, null); // (its partials stay in the slab: every later one has the same)
         q.ready = true;
+        q.keep = true; // (nor does its state change a chunk's time)
         var v: [7]f64 = undefined;
         var last: [7][fs.layers + 1]f64 = undefined;
         for (&v, &last) |*x, *l| {
@@ -434,9 +449,13 @@ pub fn main(init: std.process.Init) !u8 {
         b.* = try stretch(a, case.eg[j * case.rows * slab.engram_row ..], slab.engram_row, k * fs.eg_row, fs.eg_row, case.rows, most);
     };
     var good = true;
-    if (std.mem.eql(u8, o.mode, "check")) good = try check(&h, a);
+    if (std.mem.eql(u8, o.mode, "check")) good = try check(&h, a, false);
     if (std.mem.eql(u8, o.mode, "dump")) good = try dump(&h, a, o.kind, start, rows);
-    if (std.mem.eql(u8, o.mode, "time")) try time(&h, work);
+    if (std.mem.eql(u8, o.mode, "time")) try time(&h, work, false);
+    if (std.mem.eql(u8, o.mode, "kit")) {
+        good = try check(&h, a, true);
+        try time(&h, work, true);
+    }
     if (std.mem.eql(u8, o.mode, "fault")) good = try fault(&h, o.kind);
     h.c.close();
     r.close();
