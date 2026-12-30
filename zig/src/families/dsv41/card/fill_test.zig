@@ -27,6 +27,12 @@ const Rec = struct {
     var fail: ?struct { what: What, skip: usize = 0 } = null;
     var c: Chunk = undefined; // as the link's threads were given it
     var rig: *Rig = undefined;
+    var late: usize = 0; // waits for the card or the link begun under the host's fault with the rounds' slab not told yet
+
+    fn waits() void {
+        const s = &rig.j.side;
+        late += @intFromBool(s.mem.s.fault(.host) != null and !s.base.mem.failed());
+    }
 
     fn note(e: Ev) error{Refused}!void {
         got.append(gpa, e) catch @panic("test memory");
@@ -85,6 +91,7 @@ const Rec = struct {
     /// flags are the fakes').
     fn linkFinish(_: *anyopaque) coll.Error!void {
         const m = rig.j.side.mem;
+        waits();
         note(.{ .what = .link_finish }) catch return error.PeerLost;
         if (rig.r.j.side.rank == 1) for (0..slab.engram_layers) |j| for (0..c.parts) |p| rig.landed(m, .eg1, p, j) catch return error.CollectiveFailed;
         if (m.s.failed()) return error.CollectiveFailed;
@@ -95,6 +102,7 @@ const Rec = struct {
     }
     fn cardFinish(_: *anyopaque) anyerror!void {
         const m = rig.j.side.mem;
+        waits();
         try note(.{ .what = .card_finish });
         for (0..c.parts) |p| {
             rig.landed(m, .emb, p, 0) catch return error.DeviceFault;
@@ -131,14 +139,8 @@ const Rig = struct {
         x.seq = try a.alloc(i32, total);
         var rng: std.Random.DefaultPrng = .init(77);
         for (x.seq) |*id| id.* = rng.random().intRangeLessThan(i32, 0, 64);
-        // the same rows by another way: a chunk of its own for each stretch
         for (&x.want) |*w| w.* = try a.alloc(u16, total * slab.eg_k);
-        var other = try prompt.EngramHost.init(a, &m.cfg, h.hasher, h.tables, h.pool, rank, 2, 1000);
-        for (0..total / 1000) |k| {
-            prompt.engramReadAheadAll(&other, &m.cfg, x.seq[0 .. (k + 1) * 1000], k * 1000, 1000);
-            if (other.ahead_err) |err| return err;
-            for (x.want, other.ahead_rows) |w, got| @memcpy(w[k * 1000 * slab.eg_k ..][0 .. 1000 * slab.eg_k], got[0 .. 1000 * slab.eg_k]);
-        }
+        try x.read();
         m.fill_seq = x.seq;
         m.ch.cap = slab.part_rows;
         try x.view(2, 4096);
@@ -148,6 +150,20 @@ const Rig = struct {
         Rec.rig = x;
         Rec.fail = null;
         Rec.got.clearRetainingCapacity();
+    }
+
+    /// want, by another way than the chunk's: a chunk of its own for each stretch.
+    fn read(x: *Rig) !void {
+        const m = &x.r.m;
+        const a = x.r.arena.allocator();
+        const h = &x.r.j.eh;
+        const rank = x.r.j.side.rank;
+        var other = try prompt.EngramHost.init(a, &m.cfg, h.hasher, h.tables, h.pool, rank, 2, 1000);
+        for (0..total / 1000) |k| {
+            prompt.engramReadAheadAll(&other, &m.cfg, x.seq[0 .. (k + 1) * 1000], k * 1000, 1000);
+            if (other.ahead_err) |err| return err;
+            for (x.want, other.ahead_rows) |w, got| @memcpy(w[k * 1000 * slab.eg_k ..][0 .. 1000 * slab.eg_k], got[0 .. 1000 * slab.eg_k]);
+        }
     }
 
     fn view(x: *Rig, slot: usize, base: usize) !void {
@@ -323,6 +339,7 @@ test "every step that fails once the chunk is published ends the pair: the fault
         defer x.deinit();
         x.r.m.fill_seq = x.seq[0..2048];
         Rec.fail = .{ .what = w, .skip = if (w == .give or w == .ffn) 5 else 0 };
+        Rec.late = 0;
         try t.expectError(error.CollectiveFailed, x.chunk(0, 2048, 1920));
         try t.expect(x.j.side.mem.s.failed() and x.r.j.side.mem.failed() and x.j.feed.thread == null);
         var ends: [2]usize = @splat(0);
@@ -331,6 +348,7 @@ test "every step that fails once the chunk is published ends the pair: the fault
             ends[1] += @intFromBool(e.what == .card_finish);
         }
         try t.expect(ends[0] > 0 and (rank == 1 or ends[1] > 0));
+        try t.expectEqual(0, Rec.late);
         // the pair is over: neither a chunk nor a round starts
         Rec.fail = null;
         const n = Rec.got.items.len;
@@ -353,14 +371,82 @@ test "a fault another writer raises, and Engram rows that cannot be read, end th
         if (k == 0) {
             // the iGPU's take gives up after the link and the card are done: only the last look sees it
             s.mem.s.fail(.igpu, .{ .why = .timeout, .at = slab.Region.xf.at(), .group = 2, .layer = 7 });
-        } else x.r.m.eh.?.ahead_err = error.ReadFailed;
-        if (k == 1) {
-            x.r.m.eh.?.ahead_start = 0;
-            x.r.m.eh.?.ahead_n = 2048;
+        } else {
+            const eh = &x.r.m.eh.?;
+            eh.ahead_start = 0;
+            eh.ahead_n = 2048;
+            eh.ahead_ready = .{ false, false };
+            x.r.m.ahead = try std.Thread.spawn(.{}, struct {
+                fn run(h: *prompt.EngramHost) void {
+                    h.ahead_err = error.ReadFailed;
+                }
+            }.run, .{eh});
         }
         try t.expectError(error.CollectiveFailed, x.chunk(0, 2048, 1 << 20));
         const f = s.mem.s.fault(if (k == 0) .igpu else .host).?;
         try t.expectEqualStrings(if (k == 0) "xf" else if (rank == 0) "eg0" else "eg1", slab.atName(f.at));
         try t.expect(x.r.j.side.mem.failed());
     };
+}
+
+test "another prompt over a range read before gets its own Engram rows, with the ring and without" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |ring| {
+        errdefer std.debug.print("rank {d} ring {}\n", .{ rank, ring });
+        var x: Rig = undefined;
+        try x.init(rank, ring);
+        defer x.deinit();
+        const m = &x.r.m;
+        // 1: a prompt of one chunk, nothing read ahead; 2: one dropped with its next chunk read ahead; each time the next prompt
+        // is in the same slot, its ids in the same memory
+        for ([_][3]usize{ .{ 1024, 0, 0 }, .{ 5000, 0, 1024 } }, 0..) |y, k| {
+            m.fill_seq = x.seq[0..y[0]];
+            _ = try x.chunk(y[1], 1024, 1 << 20);
+            m.joinAhead(); // (Lanes.closeFill, followPassEnd)
+            for (x.seq) |*id| id.* = @mod(id.* + 1 + @as(i32, @intCast(k)), 64);
+            try x.read();
+            m.fill_seq = x.seq[0 .. y[2] + 1024];
+            _ = try x.chunk(y[2], 1024, 1 << 20);
+            m.joinAhead();
+        }
+    };
+}
+
+test "an Engram read that never ends holds a failed chunk no longer than any other wait, and nothing is freed under it" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const level = t.log_level;
+    t.log_level = .err;
+    defer t.log_level = level;
+    const Read = struct {
+        var over: std.atomic.Value(bool) = .init(false);
+        var began: i96 = 0;
+        fn now() i96 {
+            return std.Io.Timestamp.now(t.io, .awake).nanoseconds;
+        }
+        fn run() void { // (6 s, so that a join without a limit fails the test and does not hang it)
+            while (!over.load(.acquire) and now() - began < 6 * std.time.ns_per_s) std.Thread.yield() catch {};
+        }
+    };
+    for ([_]u32{ 0, 1 }) |rank| {
+        var x: Rig = undefined;
+        try x.init(rank, false);
+        defer x.deinit();
+        Read.over.store(false, .release);
+        Read.began = Read.now();
+        x.r.m.eh.?.ahead_start = 0;
+        x.r.m.eh.?.ahead_n = 2048;
+        x.r.m.ahead = try std.Thread.spawn(.{}, Read.run, .{});
+        Rec.fail = .{ .what = .take };
+        // the card and the link end by the fault, before their rows came
+        try t.expectError(error.CollectiveFailed, x.chunk(0, 2048, 1 << 20));
+        const took = Read.now() - Read.began;
+        const left = x.j.feed.thread != null;
+        const failed = x.r.m.contextFailed();
+        Read.over.store(true, .release);
+        if (x.j.feed.thread) |th| th.join();
+        x.j.feed.thread = null;
+        x.r.j.hung = false;
+        try t.expect(took < 4 * std.time.ns_per_s);
+        try t.expect(left and failed and x.r.j.side.mem.failed());
+    }
 }

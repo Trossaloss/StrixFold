@@ -24,7 +24,7 @@
 //!
 //! A FAULT. Whoever gives up writes it in the fill slab, where every wait of the chunk sees it. The host then carries it to
 //! the rounds' slab (no round starts after it, Model.contextFailed looks there), waits until nothing runs, within the
-//! limits, logs one line and returns error.CollectiveFailed, which ends the pair.
+//! limits (an Engram read that does not end is left behind, and then nothing is freed), logs one line and returns error.CollectiveFailed, which ends the pair.
 const std = @import("std");
 const gpu = @import("gpu");
 const api = @import("fill_api.zig");
@@ -160,7 +160,7 @@ pub const Join = struct {
             try k.finish();
             try k.check();
         }
-        try j.feed.join();
+        try j.feed.join(m.io, j.limit());
         if (s.mem.s.failed()) return error.CollectiveFailed;
         try H.mirror(j, m, @intCast(c.base), @intCast(c.start), @intCast(c.start + c.rows));
         if (s.mem.s.failed()) return error.CollectiveFailed; // (the iGPU's own line: its kernels are done now)
@@ -192,14 +192,25 @@ pub const Join = struct {
         state.forget(&j.side, slot);
     }
 
-    /// A published chunk that cannot go on: the host's fault ends every wait, then nothing of the chunk runs any more.
+    fn limit(j: *const Join) u64 {
+        return j.side.mem.s.at(slab_head, slab.head_off).wait_ns;
+    }
+
+    /// A published chunk that cannot go on: the host's fault, in both slabs before anything is waited for, ends every wait; then
+    /// nothing of the chunk runs any more. But an Engram read that does not end: its thread is left behind after the limit, and
+    /// the rank ends as with a stream that does not (Model.contextFailed: nothing is freed, nothing waits).
     fn giveUp(j: *Join, m: *Model, err: anyerror) error{CollectiveFailed} {
         const s = &j.side;
         s.mem.s.fail(.host, .{ .why = rounds.why(err) });
+        _ = slab.carry(s.mem.s, s.base.mem);
         if (s.card) |k| k.finish() catch {};
         s.link.finish() catch {};
-        j.feed.join() catch {};
-        gpu.synchronizeFor(m.stream, 2 * s.mem.s.at(slab_head, slab.head_off).wait_ns) catch {};
+        j.feed.join(m.io, j.limit()) catch {};
+        if (j.feed.thread != null) {
+            m.card.?.hung = true;
+            std.log.warn("dsv41: rank {d}: prompt chunk {d}: an Engram read did not end within {d} s", .{ s.base.rank, s.epoch, j.limit() / std.time.ns_per_s });
+        }
+        gpu.synchronizeFor(m.stream, 2 * j.limit()) catch {};
         return lost(s, err);
     }
 };
@@ -289,36 +300,61 @@ const Hip = struct {
 /// The host's rows of a chunk into the slab: on rank 0 the embedding rows and its hash columns' Engram rows, on rank 1 its own.
 /// The Engram rows come from the engine's read-ahead (the ring, or without it the thread fillChunk uses), as fillChunk's do.
 const Feed = struct {
-    thread: ?std.Thread = null,
+    thread: ?std.Thread = null, // after a join that gave up: left behind
+    over: std.atomic.Value(bool) = .init(false), // the thread's last word
+    c: Chunk = undefined,
     err: ?anyerror = null,
     ring: ?*engram_prefetch.Ring = null, // the rows come from it (null: from eh.ahead_rows)
     ahead: ?std.Thread = null, // the read-ahead the chunk before started
 
     /// Never fails: without a thread the rows are read here, before anything is queued on the iGPU.
     fn start(f: *Feed, s: *api.Side, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk) void {
-        const at: usize = @intCast(c.start);
-        f.* = .{ .ahead = m.ahead };
+        f.* = .{ .ahead = m.ahead, .c = c.* };
         m.ahead = null;
         m.ahead_planned = false;
         m.pre_engram = null; // (a HIP chunk's projection of these rows, in buffers this chunk uses)
-        if (m.eprefetch) |r| {
-            if (f.ahead) |th| th.join();
-            f.ahead = null;
-            if (m.fill_seq.len >= seq.len and m.fill_seq.ptr == seq.ptr) {
-                if (r.ensureStarted(eh, m.eng.c, prompt.engramPrefetchRead, m.fill_seq, at, c.rows)) {
-                    if (r.hasSubchunk(at, c.rows)) f.ring = r;
-                } else |_| {}
-            }
-            if (f.ring == null) r.stop(); // (its thread reads through the same buffers)
-        }
-        f.thread = std.Thread.spawn(.{}, run, .{ f, s, eh, m.eng.c, seq, c }) catch null;
-        if (f.thread == null) run(f, s, eh, m.eng.c, seq, c);
+        f.thread = std.Thread.spawn(.{}, run, .{ f, s, m, eh, seq }) catch null;
+        if (f.thread == null) run(f, s, m, eh, seq);
     }
 
-    fn join(f: *Feed) !void {
-        if (f.thread) |th| th.join();
+    /// Up to limit_ns, then error.Timeout with the thread left as it is (a read cannot be called back).
+    fn join(f: *Feed, io: std.Io, limit_ns: u64) !void {
+        if (f.thread) |th| {
+            const t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            while (!f.over.load(.acquire)) {
+                if (std.Io.Timestamp.now(io, .awake).nanoseconds - t0 > limit_ns) return error.Timeout;
+                std.Io.sleep(io, .fromMicroseconds(50), .awake) catch {};
+            }
+            th.join();
+        }
         f.thread = null;
         if (f.err) |err| return err;
+    }
+
+    /// Where the rows come from: the ring when it reads this very pass; else the job the chunk before started for these rows;
+    /// else they are read now. eh's rows count for nothing without such a job: another prompt's of the same range look alike.
+    fn source(f: *Feed, m: *Model, eh: *prompt.EngramHost, seq: []const i32) void {
+        const at: usize = @intCast(f.c.start);
+        const n: usize = f.c.rows;
+        const job = f.ahead != null;
+        if (m.eprefetch) |r| {
+            f.wait();
+            if (m.fill_seq.len >= seq.len and m.fill_seq.ptr == seq.ptr) {
+                if (r.ensureStarted(eh, m.eng.c, prompt.engramPrefetchRead, m.fill_seq, at, n)) {
+                    if (r.hasSubchunk(at, n)) f.ring = r;
+                } else |_| {}
+            }
+            if (f.ring != null) return;
+            r.stop(); // (its thread reads through the same buffers)
+        }
+        if (job and eh.ahead_start == at and eh.ahead_n == n) return;
+        f.wait();
+        ready(eh, at, n);
+    }
+
+    fn wait(f: *Feed) void {
+        if (f.ahead) |th| th.join();
+        f.ahead = null;
     }
 
     /// The chunk after this one read ahead, once this one's rows are out of the buffers. The ring goes on by itself.
@@ -339,22 +375,20 @@ const Feed = struct {
         eh.ahead_err = null;
     }
 
-    fn run(f: *Feed, s: *api.Side, eh: *prompt.EngramHost, cfg: *const @import("../config.zig").Config, seq: []const i32, c: *const Chunk) void {
+    fn run(f: *Feed, s: *api.Side, m: *Model, eh: *prompt.EngramHost, seq: []const i32) void {
+        defer f.over.store(true, .release);
         var layer: usize = 0;
-        f.rows(s, eh, cfg, seq, c, &layer) catch |err| {
+        f.rows(s, m, eh, seq, &f.c, &layer) catch |err| {
             f.err = err;
             const own: slab.Region = if (s.base.rank == 0) .eg0 else .eg1;
             s.mem.s.fail(.host, .{ .why = .data, .at = own.at(), .layer = @intCast(slab.engram_at[layer]) });
         };
     }
 
-    fn rows(f: *Feed, s: *api.Side, eh: *prompt.EngramHost, cfg: *const @import("../config.zig").Config, seq: []const i32, c: *const Chunk, layer: *usize) !void {
+    fn rows(f: *Feed, s: *api.Side, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk, layer: *usize) !void {
         const at: usize = @intCast(c.start);
         const n: usize = c.rows;
-        defer if (f.ahead) |th| {
-            th.join();
-            f.ahead = null;
-        };
+        defer f.wait();
         if (s.base.rank == 0) for (0..c.parts) |p| {
             const r = c.part(p);
             const to = s.mem.bytesAt(c, .emb, p, 0);
@@ -362,16 +396,13 @@ const Feed = struct {
             s.mem.s.raise(slab.flagAt(.emb, p, 0), c.epoch);
         };
         const own: slab.Region = if (s.base.rank == 0) .eg0 else .eg1;
+        f.source(m, eh, seq);
         for (0..slab.engram_layers) |j| {
             layer.* = j;
             const from: []const u16 = if (f.ring) |r| try r.waitLayer(at, n, j) else blk: {
-                if (f.ahead) |th| {
-                    th.join();
-                    f.ahead = null;
-                }
-                if (eh.ahead_start != at or eh.ahead_n != n) ready(eh, at, n);
+                f.wait();
                 if (eh.ahead_err) |err| return err;
-                if (!eh.ahead_ready[j]) prompt.engramReadAhead(eh, cfg, seq, at, n, j);
+                if (!eh.ahead_ready[j]) prompt.engramReadAhead(eh, m.eng.c, seq, at, n, j);
                 if (eh.ahead_err) |err| return err;
                 break :blk eh.ahead_rows[j];
             };
