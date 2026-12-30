@@ -308,6 +308,17 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     verify.addDirectoryArg(native_kit);
     verify.addArgs(&.{ "--arch", o.arch });
     host_test.dependOn(&verify.step);
+    // the loader over that kit: the card's object matters with the card on only
+    const kit_card = b.addRunArtifact(b.addExecutable(.{ .name = "kit-card", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_hip/kit_card.zig"),
+        .target = host,
+        .link_libc = true,
+        .imports = &.{.{ .name = "gpu", .module = gpuModule(b, host, .Debug, o) }},
+    }) }));
+    kit_card.addDirectoryArg(native_kit);
+    _ = kit_card.addOutputDirectoryArg("kit-card");
+    kit_card.addArg(o.arch);
+    host_test.dependOn(&kit_card.step);
     const lint = b.addRunArtifact(tool);
     lint.addArg("lint");
     lint.addDirectoryArg(b.path("zig/kernels/hip"));

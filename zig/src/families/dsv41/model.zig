@@ -582,7 +582,7 @@ pub const Model = struct {
         const t_kit = std.Io.Timestamp.now(io, .awake);
         if (gpu.backend == .hip) {
             const caps = try ctx.caps();
-            m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
+            m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), m.kitFeatures(&o, c.engram_layers.slice().len > 0));
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
@@ -1044,6 +1044,11 @@ pub const Model = struct {
         m.lg.unload();
         m.pf.unload();
         m.set.deinit();
+    }
+
+    /// What this configuration needs of the AMD kit (card.hip's kernels on both ranks, with the card only).
+    fn kitFeatures(m: *const Model, o: *const Options, has_engram: bool) gpu.kit.Features {
+        return .{ .drafts = o.drafts, .engram = has_engram, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0, .card = m.card_set != null };
     }
 
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
@@ -2744,6 +2749,25 @@ test "split index rows leave the original plan intact when off and isolate both 
     const matom = try Model.planText(&b, p);
     try std.testing.expect(std.mem.endsWith(u8, matom, " prefill_moe_atomic=1"));
     _ = engram_prefetch;
+}
+
+test "the kit's card kernels are asked for with the card on, on either rank, and only then" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var m: Model = undefined;
+    var o: Options = undefined;
+    o.drafts = true;
+    o.graphs = true;
+    o.modalities = .text_image;
+    for ([_]u32{ 0, 1 }) |rank| {
+        o.rank = @intCast(rank);
+        m.card_set = null;
+        const off = m.kitFeatures(&o, true);
+        m.card_set = .{ .port = 29652, .send_cpu = 2, .recv_cpu = 3, .send_cpu2 = 4, .recv_cpu2 = 5, .lib = null, .weights = null, .check = false };
+        var on = m.kitFeatures(&o, true);
+        try std.testing.expect(!off.card and on.card and off.vision == (rank == 0));
+        on.card = false;
+        try std.testing.expectEqual(off, on);
+    }
 }
 
 test "the plan text names TF_DS_HIPBLASLT's solution and the vision files' hashes only when set" {

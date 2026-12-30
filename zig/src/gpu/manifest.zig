@@ -63,6 +63,7 @@ pub const Required = struct {
     engram: []const []const u8 = &.{},
     profile: []const []const u8 = &.{},
     graphs: []const []const u8 = &.{},
+    card: []const []const u8 = &.{},
 };
 
 pub const Manifest = struct {
