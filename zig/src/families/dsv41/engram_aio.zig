@@ -243,7 +243,7 @@ pub const Aio = struct {
     }
 
     /// wait's one look, for a caller with a limit of its own: true once batch `id`'s rows are all in (and forgotten).
-    pub fn done(a: *Aio, id: u64) !bool {
+    pub inline fn done(a: *Aio, id: u64) !bool {
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
         const b = a.batches.getPtr(id) orelse return true;

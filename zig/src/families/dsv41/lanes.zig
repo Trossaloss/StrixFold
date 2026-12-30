@@ -2842,6 +2842,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 var b = try m.snapTake();
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
+                    if (m.card != null) return error.CollectiveFailed; // (rank 0 may have kept the state)
                     b.free();
                     continue;
                 };
