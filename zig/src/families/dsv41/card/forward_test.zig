@@ -339,22 +339,7 @@ test "a round through Model.verify: the calls' order on both ranks, the state mo
     const s = &r.j.side;
     try t.expect(s.epoch == 1 and !r.j.live and r.m.rd.r == 5 and r.m.rd.head == .argmax and r.m.rd.amax == r.m.amax);
     try t.expect(s.slots[3].owner == .card and s.slots[3].base == 8192 and s.slots[3].hip_to == 100 and s.slots[0].hip_to == 40 and s.slots[1].owner == .hip);
-    // each row's 24 columns: hashed alone, read by the pool, decoded, as the slab must have them
-    const eh = &r.j.eh;
-    const per = 2 * 24;
-    for ([_][2]usize{ .{ 0, 100 }, .{ 1, 101 }, .{ 2, 40 }, .{ 3, 41 }, .{ 4, 42 } }) |x| {
-        var h: [per]i64 = undefined;
-        eh.hasher.hashes(if (x[0] < 2) &Two.a else &Two.b, x[1], 1, &h);
-        for (r.c.engram_layers.slice(), 0..) |li, l| {
-            var w: [24 * 256]u8 = undefined;
-            var sc: [24 * 8]u8 = undefined;
-            try r.pool.gather(r.tables.layers.get(li).?, h[l * 24 ..][0..24], &w, &sc);
-            var want: [24 * 256]u16 = undefined;
-            for (0..24) |k| engram.decodeRow(w[k * 256 ..][0..256], sc[k * 8 ..][0..8], want[k * 256 ..][0..256]);
-            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), s.mem.mem[slab.engram_off + l * slab.engram_step + x[0] * slab.engram_row ..][0..slab.engram_row]);
-            try t.expect(s.mem.isUp(slab.flagAt(.engram, 0, l), 1) and !s.mem.isUp(slab.flagAt(.engram, 0, l), 2));
-        }
-    }
+    for (0..2) |l| try t.expect(!s.mem.isUp(slab.flagAt(.engram, 0, l), 1)); // (the link raises them here: rank 1 reads)
     const d0 = s.mem.desc().*;
     // the next round: the card has the state already
     Log.reset();
@@ -375,6 +360,22 @@ test "a round through Model.verify: the calls' order on both ranks, the state mo
     try t.expectEqual(322, Log.launches);
     try t.expectEqualSlices(u8, std.mem.asBytes(&d0), std.mem.asBytes(q.j.side.mem.desc())); // the ranks' descriptors
     try t.expect(q.j.side.slots[3].owner == .card and q.j.side.slots[3].hip_to == 100);
+    // each row's 24 columns: hashed alone, read by the pool, decoded, as the slab must have them
+    const eh = &q.j.eh;
+    const per = 2 * 24;
+    for ([_][2]usize{ .{ 0, 100 }, .{ 1, 101 }, .{ 2, 40 }, .{ 3, 41 }, .{ 4, 42 } }) |x| {
+        var h: [per]i64 = undefined;
+        eh.hasher.hashes(if (x[0] < 2) &Two.a else &Two.b, x[1], 1, &h);
+        for (q.c.engram_layers.slice(), 0..) |li, l| {
+            var w: [24 * 256]u8 = undefined;
+            var sc: [24 * 8]u8 = undefined;
+            try q.pool.gather(q.tables.layers.get(li).?, h[l * 24 ..][0..24], &w, &sc);
+            var want: [24 * 256]u16 = undefined;
+            for (0..24) |k| engram.decodeRow(w[k * 256 ..][0..256], sc[k * 8 ..][0..8], want[k * 256 ..][0..256]);
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), q.j.side.mem.mem[slab.engram_off + l * slab.engram_step + x[0] * slab.engram_row ..][0..slab.engram_row]);
+            try t.expect(q.j.side.mem.isUp(slab.flagAt(.engram, 0, l), 1) and !q.j.side.mem.isUp(slab.flagAt(.engram, 0, l), 2));
+        }
+    }
 }
 
 test "a flagged candidate row reads the card's full logits, never the ranks' gather; rank 1 does nothing for it" {
@@ -437,7 +438,7 @@ test "every failure of a round ends the pair, with nothing of the round left and
         .{ .ev = .queue_round },
         .{ .launch = 0 },
         .{ .launch = 200 },
-        .{ .reads = true, .at = .engram },
+        .{ .rank = 1, .reads = true, .at = .engram },
         .{ .ev = .card_finish },
         .{ .ev = .link_finish },
         .{ .ev = .card_check },
@@ -710,18 +711,19 @@ test "rank 1: a state's own copy that fails after the move ends the pair: rank 0
 test "land's limit: Engram reads that do not come end the round at the slab's limit" {
     if (gpu.backend != .hip) return error.SkipZigTest;
     var r: Rig = undefined;
-    try r.init(0);
+    try r.init(1);
     defer r.deinit();
     // a batch that waits for one read more than were sent: as a drive that never answers
     const Stuck = struct {
-        fn queueRound(_: *anyopaque, _: *const slab.Desc) anyerror!void {
-            var it = Rig.now.j.aio.?.batches.valueIterator();
-            while (it.next()) |b| b.left += 1;
+        fn launch(f: gpu.Function, c: gpu.Config, a: *const gpu.Args) gpu.Error!void {
+            if (Log.launches == 0) {
+                var it = Rig.now.j.aio.?.batches.valueIterator();
+                while (it.next()) |b| b.left += 1;
+            }
+            return Rig.before(f, c, a);
         }
     };
-    var vt = r.j.side.card.?.vtable.*;
-    vt.queueRound = Stuck.queueRound;
-    r.j.side.card.?.vtable = &vt;
+    gpu.launch.before = Stuck.launch;
     const t0 = std.Io.Timestamp.now(t.io, .awake);
     try t.expectError(error.CollectiveFailed, r.verify(Two.rows(), .argmax));
     const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds, std.time.ns_per_ms);

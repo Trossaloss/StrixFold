@@ -177,9 +177,22 @@ test "the link's messages: their order, their flags, a round's bytes" {
         try t.expectEqual(r * (40 * 10_288 + 30_720), out);
         var back: usize = 0;
         i = 0;
-        while (slab.toRank0(&d, i)) |m| : (i += 1) back += m.len();
-        try t.expectEqual(40 * d.groups, i);
-        try t.expectEqual(r * 40 * 20_480, back);
+        var parts: usize = 0;
+        while (slab.toRank0(&d, i)) |m| : (i += 1) {
+            back += m.len();
+            if (m.site.kind == .engram) {
+                const j: usize = if (i == 0) 0 else 1;
+                try t.expect(m.site.layer == slab.engram_at[j] and m.flag == slab.flagAt(.engram, 0, j) and m.parts[0].off == slab.engram_off + j * slab.engram_step);
+                try t.expectEqual(if (j == 0) 0 else 13 * d.groups, parts); // (before layer 13's first partial)
+                continue;
+            }
+            try t.expect(m.site.layer == parts / d.groups and m.site.group == parts % d.groups);
+            try t.expectEqual(slab.flagAt(.r1, m.site.group, m.site.layer), m.flag);
+            parts += 1;
+        }
+        try t.expectEqual(40 * d.groups, parts);
+        try t.expectEqual(parts + 2, i);
+        try t.expectEqual(r * (40 * 20_480 + 2 * slab.engram_row), back);
     }
     const d = descOf(5, 1);
     const m = slab.toRank1(&d, 81).?; // the taps of B: rows 3 and 4 of the round

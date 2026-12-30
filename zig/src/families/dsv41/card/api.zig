@@ -274,7 +274,7 @@ pub const state = struct {
 /// The round, in round.forward's place in Model.verify (forward.zig).
 pub const rounds = struct {
     /// Both ranks' arguments. rows.windows is set (Engram's n-grams). eh covers BOTH ranks' columns (lo 0, hi 24: rank 0's
-    /// first), rank 0 only. taps: the drafter is open.
+    /// first), rank 1 only: it reads the round's Engram rows for the card. taps: the drafter is open.
     pub const In = struct {
         e: *const prompt.Engine,
         rd: *round.Round,

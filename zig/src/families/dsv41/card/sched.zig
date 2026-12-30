@@ -27,7 +27,7 @@ const first_tap = layers - slab.taps;
 /// The index layer whose blocks the later ones choose from (config candidate_source).
 const cand_source = 20;
 /// The layers with Engram's rows (config engram_layer_ids), in the slab's order.
-pub const engram_at = [slab.engram_layers]usize{ 1, 14 };
+pub const engram_at = slab.engram_at;
 /// Bytes of a group's dense scratch Z, its counters and its glue.
 const z_bytes = 16 << 20;
 const cn_bytes = 65536;

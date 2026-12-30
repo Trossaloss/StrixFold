@@ -226,7 +226,7 @@ const Bytes = struct {
 const Wait = struct { t0: u64 = 0, turns: u32 = 0 };
 
 /// Messages of a round at most, either way.
-const max_messages = slab.max_groups * (slab.layers + 1);
+const max_messages = slab.max_groups * (slab.layers + 1) + slab.engram_layers;
 
 pub const Core = struct {
     gpa: std.mem.Allocator,
@@ -481,8 +481,8 @@ pub const Core = struct {
         var v: [4]std.posix.iovec = undefined;
         v[0] = .{ .base = std.mem.asBytes(&wire), .len = @sizeOf(slab.Wire) };
         @memcpy(v[1..][0..parts.n], parts.v[0..parts.n]);
-        // a peer that has not begun this round yet reads nothing: layer 0's and a state's messages may wait for it
-        var limit = if (site.kind == .state or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
+        // a peer that has not begun this round yet reads nothing: layer 0's, the Engram rows' and a state's messages may wait for it
+        var limit = if (site.kind == .state or site.kind == .engram or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
         var head: usize = @sizeOf(slab.Wire);
         var w: Wait = .{};
         while (head > 0 or !parts.done()) {
@@ -582,6 +582,7 @@ pub const Core = struct {
             .part1 => .r1,
             .taps => .taps,
             .state => .state,
+            .engram => .engram,
             else => .none,
         };
         l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
