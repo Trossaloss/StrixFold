@@ -98,6 +98,16 @@ check "the server's port refused" 1 ".*holds SERVE_PORT 18731.*" "" 0 CARD=1 SER
 for k in 29649 29653; do check "CARD_PORT=$k: the fourth port or the first" $([ $k = 29649 ] && echo 1 || echo 0) "" "" 0 CARD=1 CARD_PORT=$k; done
 if grep -q CARD_CHECK "$here/serve.conf"; then bad "serve.conf names CARD_CHECK" ""; else ok "serve.conf does not name CARD_CHECK"; fi
 check "CARD_CHECK=2 refused" 1 ".*CARD_CHECK must be 1 or empty.*" "" 0 CARD=1 CARD_CHECK=2
+for c in 0 1; do
+  check "FORCE with CARD=$c" 0 "ENV TF_DS_FORCE=$HOME/t.json" "" 0 CARD=$c "FORCE='\$HOME/t.json'" FORCE_OUT=/o SERVE_PORT=18731
+  check "FORCE_OUT with CARD=$c" 0 "ENV TF_DS_FORCE_OUT=/o" ".*TF_DS_FORCE_REF.*" 0 CARD=$c FORCE=/t FORCE_OUT=/o SERVE_PORT=18731
+  check "FORCE_REF with CARD=$c" 0 "ENV TF_DS_FORCE_REF=/r" "" 0 CARD=$c FORCE=/t FORCE_OUT=/o FORCE_REF=/r SERVE_PORT=18731
+done
+check "FORCE on rank 1: nothing" 0 "ENV TF_DS_AUX=.*" ".*TF_DS_FORCE.*" 1 FORCE=/t FORCE_OUT=/o SERVE_PORT=18731
+check "no FORCE by default" 0 "ENV TF_DS_AUX=.*" ".*TF_DS_FORCE.*" 0
+check "FORCE refused on 8731" 1 ".*FORCE is a test setting: refused on port 8731.*" "" 0 FORCE=/t FORCE_OUT=/o SERVE_PORT=8731
+check "FORCE without FORCE_OUT refused" 1 ".*FORCE and FORCE_OUT go together.*" "" 0 FORCE=/t SERVE_PORT=18731
+check "FORCE_REF = FORCE_OUT refused" 1 ".*FORCE_REF is FORCE_OUT.*" "" 0 FORCE=/t FORCE_OUT=/o FORCE_REF=/o SERVE_PORT=18731
 check "a bad core refused" 1 ".*CARD_SEND_CPU must be a core number.*" "" 0 CARD=1 CARD_SEND_CPU=a
 check "WORLD=1 refused" 1 ".*TP2 pair.*" "" 0 CARD=1 WORLD=1
 check "ROUND_ROWS=17 refused" 1 ".*at most 16 ROUND_ROWS.*" "" 0 CARD=1 ROUND_ROWS=17 GRAPHS=0

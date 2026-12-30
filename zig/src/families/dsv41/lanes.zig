@@ -28,6 +28,7 @@ const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
+const forced_mod = @import("forced.zig");
 const Span = @import("prompt.zig").Span;
 const gpu = @import("gpu");
 /// The vision tower's type (vision.zig: CUDA's vit.zig, HIP's vit_hip.zig); an empty type in a build without one.
@@ -634,6 +635,7 @@ const Lane = struct {
     grammar_ns: u64 = 0,
     tel: Telemetry = .{},
     vocab: u32 = 0, // TF_DS_DRAFT_VOCAB: the request's list (0: the full head)
+    forced: ?u32 = null, // TF_DS_FORCE: the text it goes through
     seq: u64 = 0, // round_sha's key: the request's number (Lanes.next_seq when its prompt logits were read)
     round: u64 = 0, // and its verify windows so far
 
@@ -884,6 +886,7 @@ pub const Lanes = struct {
     image_rows_cap: ?usize = null, // test override for m.imageRowsCap() when gpu.backend != .hip
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
+    forced: ?*forced_mod.Forced = null, // TF_DS_FORCE, a test: requests answered with given texts (forced.zig)
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
@@ -1157,6 +1160,10 @@ pub const Lanes = struct {
         if (m.short) |*sv| tel.vocab = sv.arms.of(sv.asked);
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel, .vocab = tel.vocab orelse 0 });
         if (m.short) |*sv| sv.asked += 1;
+        if (self.forced) |x| self.streams.getPtr(s).?.forced = x.begin(gpa, s) catch |err| {
+            _ = self.streams.remove(s);
+            return err;
+        };
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1438,7 +1445,7 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > windowRowsCap(w.held)) return error.WindowTooWide;
+            if (rows > if (l.forced != null) forced_mod.most_rows else windowRowsCap(w.held)) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1452,9 +1459,11 @@ pub const Lanes = struct {
         var greedy = true;
         var want: usize = 1;
         var full = trace_rounds >= 2 or round_sha; // the diagnostics read the full logits whatever the round
+        var forcing = false; // a forced text's rows: every logit to the host, after the round
         for (windows) |w| {
             const l = self.streams.getPtr(w.stream) orelse continue;
             if (l.grammar != null) full = true; // a grammar row reads its row
+            if (l.forced != null) forcing = true;
             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
                 greedy = false;
                 if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
@@ -1463,6 +1472,10 @@ pub const Lanes = struct {
                     want = @max(want, sm.top_k + sampling.margin);
                 }
             };
+        }
+        if (forcing) {
+            full = true;
+            greedy = false;
         }
         // TF_DS_HEAD_ARGMAX: greedy -> half argmaxes, sampled -> half top candidates; rank 1 follows the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
@@ -1483,7 +1496,7 @@ pub const Lanes = struct {
         const t1 = m.now();
         var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
         if (head == .candidates) rows.want = @intCast(want);
-        const read: Model.VerifyRead = switch (head) {
+        const read: Model.VerifyRead = if (forcing) .none else switch (head) {
             .argmax => .argmax,
             .candidates => if (m.head_argmax == .check) .logits else .candidates,
             else => if (greedy) .argmax else .logits,
@@ -1528,6 +1541,9 @@ pub const Lanes = struct {
                 try self.drawWindow(c, w, ids[k][0..w.rows()], tokens, logits, row0, o.sampled);
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
+            } else if (l.forced) |text| {
+                const at: forced_mod.Round = .{ .round = self.forced.?.rounds, .rows = R, .streams = windows.len, .ms = @as(f64, @floatFromInt(t2 - t1)) / 1e6 };
+                for (0..w.rows()) |r| o.sampled[r] = try self.forced.?.row(text, @intCast(w.stream.cache_len - w.stream.prompt_len), r, w.rows(), ids[k][r], row0 + r, at, logits[(row0 + r) * V ..][0..V]);
             } else for (0..w.rows()) |r| {
                 if (use_cand) {
                     o.sampled[r] = if (check_cand)
@@ -1558,6 +1574,7 @@ pub const Lanes = struct {
             }
             l.round += 1;
         }
+        if (forcing) self.forced.?.rounds += 1;
     }
 
     /// A constrained window's draws: row r among the tokens the grammar allows after the reply and the window's rows

@@ -13,7 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   # only the config sets them, never the shell that starts the rank
-  unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  unset CARD CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS FORCE FORCE_OUT FORCE_REF
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -249,6 +249,19 @@ serve_card_load() {
   if [ -n "$CARD_CHECK" ]; then
     [ "$CARD" = 1 ] || die "CARD_CHECK=1 needs CARD=1"
     [ "$SERVE_PORT" != 8731 ] || die "CARD_CHECK is a test setting: refused on port $SERVE_PORT"
+  fi
+  # FORCE=FILE, a test (zig/src/families/dsv41/forced.zig): requests with one of FILE's prompts are answered with its text and
+  # what each row's logits say goes to FORCE_OUT; FORCE_REF: the FORCE_OUT of the run this one is compared with
+  FORCE=${FORCE:-} FORCE_OUT=${FORCE_OUT:-} FORCE_REF=${FORCE_REF:-}
+  if [ -n "$FORCE$FORCE_OUT$FORCE_REF" ]; then
+    [ "$SERVE_PORT" != 8731 ] || die "FORCE is a test setting: refused on port $SERVE_PORT"
+    [ -n "$FORCE" ] && [ -n "$FORCE_OUT" ] || die "FORCE and FORCE_OUT go together"
+    local f
+    for f in FORCE FORCE_OUT FORCE_REF; do
+      eval "$f=\"${!f}\""
+      [ -z "${!f}" ] || [[ ${!f} = /* ]] || die "$f must be an absolute path, not ${!f}"
+    done
+    [ "$FORCE_REF" != "$FORCE_OUT" ] || die "FORCE_REF is FORCE_OUT, which the start empties"
   fi
   [ "$CARD" = 1 ] || return 0
   local v
@@ -530,6 +543,11 @@ serve_env() {
   [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
+  # (rank 1 follows rank 0's rounds and reads none of it)
+  if [ -n "$FORCE" ] && [ "$RANK" = 0 ]; then
+    SERVE_ENV+=(TF_DS_FORCE="$FORCE" TF_DS_FORCE_OUT="$FORCE_OUT")
+    [ -z "$FORCE_REF" ] || SERVE_ENV+=(TF_DS_FORCE_REF="$FORCE_REF")
+  fi
   # the decode rounds on rank 0's card, both ranks alike (the handshake's plan says card=1); nothing at all when off
   if [ "$CARD" = 1 ]; then
     SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
