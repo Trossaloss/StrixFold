@@ -25,7 +25,7 @@ const gpa = std.heap.c_allocator;
 const Ev = enum { image, pool, begin, queue_round, launches, card_finish, link_finish, card_check, coll_check, card_logits, upload, sync, image_back, pool_back, push, pull, kept };
 
 /// What happened, a run of equal events once, and the call to fail.
-const Log = struct {
+pub const Log = struct {
     var got: [64]Ev = undefined;
     var n: usize = 0;
     var launches: usize = 0;
@@ -39,7 +39,7 @@ const Log = struct {
         }
         if (fail == e) return error.Refused;
     }
-    fn reset() void {
+    pub fn reset() void {
         n = 0;
         launches = 0;
         fail = null;
@@ -53,7 +53,7 @@ const Log = struct {
 const rows_a_table = 24 * 7;
 const cap = 4 * slab.piece_positions;
 
-const Rig = struct {
+pub const Rig = struct {
     f: exl3_experts.FakeDecode,
     log: @import("../tri.zig").Log,
     c: config.Config,
@@ -74,7 +74,7 @@ const Rig = struct {
     /// Asked of the card in the middle of a round: what must and must not be there yet.
     var now: *Rig = undefined;
 
-    fn init(r: *Rig, rank: u32) !void {
+    pub fn init(r: *Rig, rank: u32) !void {
         now = r;
         Log.reset();
         r.arena = .init(gpa);
@@ -201,7 +201,7 @@ const Rig = struct {
         r.j.eh.aio = r.j.aio;
     }
 
-    fn deinit(r: *Rig) void {
+    pub fn deinit(r: *Rig) void {
         r.j.aio.?.deinit();
         r.pool.deinit(gpa);
         r.tables.close();

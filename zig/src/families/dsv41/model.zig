@@ -2090,7 +2090,7 @@ pub const Model = struct {
     /// its logits, 16 rows at a time as a round's head (a collective: every rank runs it); rank 0 writes
     /// DIR/<k>-<start>-<n>.bin: u32 n, u32 vocab, u64 start, i32 ids[n + 1] (the rows' tokens and the one after them,
     /// -1 past the prompt), f32 logits[n][vocab] in vocabulary order. For comparing two settings teacher-forced.
-    fn dumpWindow(m: *Model, ch: *prompt.Chunk, seq: []const i32) !void {
+    pub fn dumpWindow(m: *Model, ch: *prompt.Chunk, seq: []const i32) !void {
         const dir = m.window_dir orelse return;
         const e = &m.eng;
         const hn = e.w.head.n;

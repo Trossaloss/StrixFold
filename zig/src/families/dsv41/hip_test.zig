@@ -70,6 +70,7 @@ test {
     _ = @import("card/state_test.zig");
     _ = @import("card/fill_state.zig");
     _ = @import("card/fill_state_test.zig");
+    _ = @import("card/fill_test.zig");
     _ = @import("card/forward.zig");
     _ = @import("card/forward_test.zig");
     _ = @import("card/link.zig");

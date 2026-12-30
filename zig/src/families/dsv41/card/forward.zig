@@ -169,7 +169,7 @@ fn nowNs() u64 {
 
 // ---- a failed round ----
 
-fn why(err: anyerror) slab.Why {
+pub fn why(err: anyerror) slab.Why {
     return switch (err) {
         error.Timeout => .timeout,
         error.PeerLost => .peer,
@@ -196,7 +196,7 @@ fn lost(s: *Side, err: anyerror) error{CollectiveFailed} {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     for (std.enums.values(slab.By)) |b| if (s.mem.fault(b)) |f|
-        w.print("; the {s} gave up ({s}) at {s}, group {d}, layer {d}", .{ @tagName(b), std.enums.tagName(slab.Why, f.why) orelse "?", std.enums.tagName(slab.At, f.at) orelse "?", f.group, f.layer }) catch {};
+        w.print("; the {s} gave up ({s}) at {s}, group {d}, layer {d}", .{ @tagName(b), std.enums.tagName(slab.Why, f.why) orelse "?", fill_api.slab.atName(f.at), f.group, f.layer }) catch {};
     std.log.warn("dsv41: rank {d}: card round {d} failed: {s}{s}", .{ s.rank, s.epoch, @errorName(err), w.buffered() });
     s.mem.fail(.host, .{ .why = why(err) }); // (no later round starts, whoever failed)
     return error.CollectiveFailed;
@@ -293,9 +293,9 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
     };
     for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
     if (x.prefill) try prefillConflicts(m, &x);
-    if (o.open_link == null) return refused("this build has no card link", .{});
+    if (o.open_link == null or x.prefill and o.open_fill_link == null) return refused("this build has no card link", .{});
     if (o.rank != 0) return;
-    if (o.open_card == null) return refused("this build has no card kernels (zig build native-hip -Dcard-nvcc=..)", .{});
+    if (o.open_card == null or x.prefill and o.open_fill_card == null) return refused("this build has no card kernels (zig build native-hip -Dcard-nvcc=..)", .{});
     if (x.lib == null or x.weights == null) return refused("TF_DS_CARD_LIB and TF_DS_CARD_WEIGHTS must name libcuda and the card's weight file", .{});
     if (o.engram_dir == null) return refused("rank 0 needs the Engram tables (TF_DS_ENGRAM)", .{});
 }
