@@ -155,6 +155,7 @@ pub const Join = struct {
         }
 
         // the card and the link done, then HIP's state of the encoder; its last wait passes the last take, give and back
+        // (in this order: after a wait that failed the card's rows may be torn, and only these checks keep them from use)
         try s.link.finish();
         if (s.card) |k| {
             try k.finish();
