@@ -73,7 +73,7 @@ extern "C" __global__ __launch_bounds__(TF_DS_CARD_FILL_BLOCK) void tf_ds_card_f
     };
     const auto stage_pick = [&](int u, const Pick& k) {
         if (col == 0) ok_s[16 * u + key] = k.ok;
-        const Fp4Table lo(k.ok ? k.s0 : 0u), hi(k.ok ? k.s1 : 0u);
+        const Fp4Table lo(k.ok ? k.s0 : 0x20u), hi(k.ok ? k.s1 : 0x20u);   // absent: any scale but 0, whose table is not finite
         const uint32_t cw[4] = {k.v.x, k.v.y, k.v.z, k.v.w};
         uint32_t x[8], y[8];
 #pragma unroll
