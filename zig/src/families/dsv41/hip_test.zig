@@ -75,6 +75,7 @@ test {
     _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");
     _ = @import("forced.zig");
+    _ = @import("prefill_kl.zig");
     _ = @import("stop_marker.zig");
     _ = @import("pair_exit.zig");
     _ = @import("disk.zig");
