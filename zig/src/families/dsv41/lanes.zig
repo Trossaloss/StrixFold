@@ -1146,7 +1146,8 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
+            else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1469,7 +1470,7 @@ pub const Lanes = struct {
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
-            try self.wire.int(gpa, u8, @backingInt(head));
+            try self.wire.int(gpa, u8, @intFromEnum(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
@@ -2034,11 +2035,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
+        const theirs: pd.Load = @enumFromInt(got[0]);
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @backingInt(out));
+            try self.wire.int(self.gpa, u8, @intFromEnum(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2792,8 +2793,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 const hv = try r.int(u8);
-                if (hv > @backingInt(round.HeadMode.check_candidates)) return error.BadFrame;
-                const head: round.HeadMode = @fromBackingInt(@intCast(hv));
+                if (hv > @intFromEnum(round.HeadMode.check_candidates)) return error.BadFrame;
+                const head: round.HeadMode = @enumFromInt(hv);
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
@@ -2943,14 +2944,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
+                if (held.disk) |d| d.finish(key, @enumFromInt(v));
             },
             .fill_pause => {
                 try r.end();
@@ -3755,7 +3756,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
+        const kind: Kind = @enumFromInt(try r.int(u8));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;

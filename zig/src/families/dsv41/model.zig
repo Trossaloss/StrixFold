@@ -1065,7 +1065,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @backingInt(o.modalities), .plan = "", .draft_margin = m.draft_margin, .draft_vocab = m.draft_vocab };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .draft_vocab = m.draft_vocab };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -1240,13 +1240,21 @@ pub const Model = struct {
         var db: [40]u8 = undefined;
         const dec = if (p.index_dec) try std.fmt.bufPrint(&db, " index_dec=1 index_dec_rows={d}", .{p.index_dec_rows}) else "";
         const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
-            if (p.disk) " disk=1" else "",                          if (p.edit.len > 0) " edit=" else "",        p.edit,
-            if (p.hc_inline) " hc_inline=1" else "",                img,                                         p.index_rows.suffix(),
-            mk_tok,                                                 if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
-            if (p.reply_states) " reply_states=1" else "",          lt,                                          if (p.vision.len > 0) " vision=" else "",
-            p.vision,                                               ha,                                          if (p.draft_head == .check) " draft_head_rows=check" else "",
-            if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "", ri,                                          sk,
-            late,                                                   re,                                          dec,
+            if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
+            if (p.hc_inline) " hc_inline=1" else "",
+            img,
+            p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
+            if (p.reply_states) " reply_states=1" else "",
+            lt,
+            if (p.vision.len > 0) " vision=" else "", p.vision,
+            ha,
+            if (p.draft_head == .check) " draft_head_rows=check" else "",
+            if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
+            ri,
+            sk,
+            late,
+            re,
+            dec,
             p.card,
         });
         return buf[0 .. a.len + b.len];
@@ -2235,7 +2243,7 @@ pub const Model = struct {
                 if (m.rd.head == .candidates) {
                     if (m.card) |x| try x.logits(m, rows) else try m.fullHeadGather(R);
                 } else if (!(overlap and read == .logits)) {
-                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
+                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logits);
                 }
             }
         }
