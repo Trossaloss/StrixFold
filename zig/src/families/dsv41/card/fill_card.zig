@@ -193,8 +193,10 @@ pub const Buffers = struct {
             for (if (@TypeOf(to.*) == u64) to[0..1] else to) |*x| {
                 x.* = for (free[0..spare.len]) |*r| {
                     const from = std.mem.alignForward(u64, r.at, align_to);
-                    if (from + n > r.at + r.len) continue;
-                    r.* = .{ .at = from + n, .len = r.at + r.len - from - n };
+                    const end = r.at + r.len;
+                    if (from + n > end) continue;
+                    r.at = from + n;
+                    r.len = end - r.at;
                     break from;
                 } else own: {
                     at += n;
@@ -897,6 +899,11 @@ fn selfTest(f: *Impl) !void {
                 std.atomic.spinLoopHint();
             }
             const x = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(m.bytesAt(&a, .xf, p, l))));
+            for (x) |v| if (v & 0x7f80 == 0x7f80) {
+                m.s.fail(.host, .{ .why = .data, .group = @intCast(p), .layer = @intCast(l) });
+                card.finish() catch {};
+                return error.CardChunkNotFinite;
+            };
             if (l + 1 >= fs.layers) hash.update(std.mem.sliceAsBytes(x));
             if (l == fs.layers) continue;
             const own = [2][]f32{ floats(m.bytesAt(&a, .own0, p, l)), floats(m.bytesAt(&a, .own1, p, l)) };

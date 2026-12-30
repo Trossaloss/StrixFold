@@ -42,7 +42,7 @@ fn rowsOk(rows: i32) bool {
     return rows >= 1 and rows <= rows_max;
 }
 pub fn mixOk(a: *const MixArgs) bool {
-    return rowsOk(a.rows) and a.np >= 0 and a.np <= 2 and a.x != a.xo and a.@"fn" % 16 == 0 and (a.np < 1 or (a.g[0] != 0 and a.g[0] % 16 == 0)) and
+    return rowsOk(a.rows) and a.np >= 0 and a.np <= 2 and a.@"fn" % 16 == 0 and (a.np < 1 or (a.g[0] != 0 and a.g[0] % 16 == 0)) and
         (a.np < 2 or (a.g[1] != 0 and a.g[1] % 16 == 0)) and (a.x | a.xo | a.out) % 8 == 0 and (a.post | a.comb | a.pre_in | a.part) % 4 == 0;
 }
 pub fn finishOk(a: *const FinishArgs) bool {

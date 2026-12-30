@@ -6,8 +6,8 @@
 //!                  the next even one; two chunks in a row against one; a decode round before and after them
 //!   dump DIR       one chunk (--start, --rows) with its state before and after, for tools/dsv41-cuda/fill/chunk.py
 //!   time           chunks whose partials are there at once, and with --work us an iGPU part; memory
-//!   fault KIND     xf0 (own0 never comes), own1, emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
-//! Options: round_main.zig's.
+//!   fault KIND     own0, own1 (these never come), emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
+//! Options: round_main.zig's; no --cubins: the kernels built into the program (step tf-dsv41-card-kit).
 const std = @import("std");
 const cuda = @import("cuda");
 const dsv41 = @import("dsv41");
@@ -417,11 +417,12 @@ pub fn main(init: std.process.Init) !u8 {
     var m = try fill_api.Fill.map(0);
     m.init(0, wait);
     var images: fill.Images = undefined;
-    for (std.enums.values(fill.Kernel.Mod)) |k| images.set(k, try rounds.file(a, io, o.cubins, try std.fmt.allocPrint(a, "{t}.{s}.cubin", .{ k, o.arch })));
+    if (o.cubins.len > 0) for (std.enums.values(fill.Kernel.Mod)) |k| images.set(k, try rounds.file(a, io, o.cubins, try std.fmt.allocPrint(a, "{t}.{s}.cubin", .{ k, o.arch })));
     try r.c.ctx.makeCurrent();
     const had = (try r.c.ctx.memInfo()).free;
     const t0 = r.now();
-    const f = fill.openImpl(init.gpa, io, r.c, m, &.{ .images = &images }) catch |err| {
+    const opened: anyerror!*fill.Impl = if (o.cubins.len > 0) fill.openImpl(init.gpa, io, r.c, m, &.{ .images = &images }) else if (fill.open(init.gpa, io, r.card, m)) |x| @ptrCast(@alignCast(x.ptr)) else |err| err;
+    const f = opened catch |err| {
         std.debug.print("open: {t}\n", .{err});
         r.close();
         return 1;
