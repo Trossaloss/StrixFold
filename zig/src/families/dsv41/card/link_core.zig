@@ -1,5 +1,6 @@
-//! The ranks' second connection, without the engine's types: std and slab.zig only, so its tests and ../card_link_main.zig
-//! build without a GPU module. link.zig hands it out as api.Link.
+//! The ranks' second connection, without the engine's types: std, slab.zig and fill_slab.zig only, so its tests and
+//! ../card_link_main.zig build without a GPU module. link.zig hands it out as api.Link, and as fill_api.Link for the prompt
+//! chunks shared with the card, which run on the same sockets and threads between the rounds (CHUNKS, below).
 //!
 //! CABLES. A message moves on one thread at each end, and there the packets' and copies' work on that core is the limit,
 //! not the cable. So with a second cable (ip2) every message of a round is cut in two halves by bytes, each with its own
@@ -23,8 +24,17 @@
 //! either rank, ends first and names the cause. A message begun (at either end): progress_ns without a byte moved, and as
 //! long for a half once the other is whole. Whoever gives up shuts all sockets down, which ends the peer at once.
 //! Opening: open_s for all of it. It succeeds only with the peer's word that it, too, took every cable.
+//!
+//! CHUNKS (attach, beginChunk, finishChunk). Work of the threads as a round is, with fill_slab's lists, flags and epochs and
+//! the faults in the chunks' own slab. The same halves: xf goes out and own1 comes back on both cables at once, a core for
+//! each of the four streams. No deadlock: a receiver never waits for a flag, and a sender only for one whose writer needs
+//! nothing that stands behind it in either list (fill_slab's THE LINK'S ORDER; Engram's flags come from the host alone).
+//! What differs: a message (up to 21 MB) does not fit into a socket, so its bytes stop until the peer reads. A peer that has
+//! not begun the chunk yet reads nothing: messages that may go out before that keep the limit of a first byte throughout
+//! (early). Whatever comes later has progress_ns once begun, as in a round.
 const std = @import("std");
 const slab = @import("slab.zig");
+const fill_slab = @import("fill_slab.zig");
 const c = std.c;
 const linux = std.os.linux;
 
@@ -79,6 +89,33 @@ fn layoutHash() u64 {
         for ([_]*const fn (*const slab.Desc, usize) ?slab.Message{ slab.toRank1, slab.toRank0 }) |list| {
             var i: usize = 0;
             while (list(&d, i)) |m| : (i += 1) {
+                h.update(std.mem.asBytes(&[_]u64{ @as(u32, @bitCast(m.site)), m.flag }));
+                for (m.parts[0..m.n]) |p| h.update(std.mem.asBytes(&[_]u64{ p.off, p.len }));
+            }
+        }
+    }
+    return h.final();
+}
+
+/// What the ranks tell each other in attach: the chunks' slab, which the hellos leave out (they are sent with
+/// TF_DS_CARD_PREFILL off too).
+pub const ChunkHello = extern struct {
+    magic: u32 = fill_slab.magic,
+    version: u32 = fill_slab.version,
+    rank: u32,
+    pad0: u32 = 0,
+    wait_ns: u64,
+    layout: u64,
+};
+
+/// layoutHash for chunks: both numbers of parts, their shortest and longest, rows handed back.
+fn chunkLayoutHash() u64 {
+    var h = std.hash.Wyhash.init(fill_slab.version);
+    for ([_]usize{ fill_slab.min_rows, fill_slab.three_parts - 1, fill_slab.three_parts, fill_slab.max_rows }) |rows| {
+        const x = fill_slab.describe(0, 0, 0, rows, rows - fill_slab.back_rows) catch unreachable;
+        for ([_]*const fn (*const fill_slab.Chunk, usize) ?slab.Message{ fill_slab.toRank1, fill_slab.toRank0 }) |list| {
+            var i: usize = 0;
+            while (list(&x, i)) |m| : (i += 1) {
                 h.update(std.mem.asBytes(&[_]u64{ @as(u32, @bitCast(m.site)), m.flag }));
                 for (m.parts[0..m.n]) |p| h.update(std.mem.asBytes(&[_]u64{ p.off, p.len }));
             }
@@ -225,11 +262,62 @@ const Bytes = struct {
 /// A wait's clock: it starts at the first turn that found nothing.
 const Wait = struct { t0: u64 = 0, turns: u32 = 0 };
 
-/// Messages of a round at most, either way.
-const max_messages = slab.max_groups * (slab.layers + 1) + slab.engram_layers;
+/// Messages of a round or a chunk at most, either way.
+const max_messages = @max(slab.max_groups * (slab.layers + 1) + slab.engram_layers, fill_slab.max_parts * (fill_slab.layers + 1 + fill_slab.engram_layers) + 1);
+
+const Work = union(enum) {
+    round: slab.Desc,
+    chunk: fill_slab.Chunk,
+
+    fn epoch(w: *const Work) u32 {
+        return switch (w.*) {
+            inline else => |*x| x.epoch,
+        };
+    }
+
+    /// The i-th message of rank 0's list, or of rank 1's.
+    fn message(w: *const Work, from: u32, i: usize) ?slab.Message {
+        return switch (w.*) {
+            .round => |*d| if (from == 0) slab.toRank1(d, i) else slab.toRank0(d, i),
+            .chunk => |*x| if (from == 0) fill_slab.toRank1(x, i) else fill_slab.toRank0(x, i),
+        };
+    }
+};
+
+/// A chunk's message that may go out before the peer has begun the chunk: nothing of the peer's comes before it.
+fn early(site: slab.Site) bool {
+    return switch (@backingInt(site.kind)) {
+        @backingInt(fill_slab.Kind.xf) => site.layer == 0,
+        @backingInt(fill_slab.Kind.engram) => site.layer == fill_slab.engram_at[0],
+        else => false,
+    };
+}
+
+/// A fault's `at` for a message.
+fn atOf(site: slab.Site) slab.At {
+    return switch (site.kind) {
+        .x => .pub_x,
+        .part1 => .r1,
+        .taps => .taps,
+        .state => .state,
+        .engram => .engram,
+        else => switch (@backingInt(site.kind)) {
+            @backingInt(fill_slab.Kind.xf) => fill_slab.Region.xf.at(),
+            @backingInt(fill_slab.Kind.own1) => fill_slab.Region.own1.at(),
+            @backingInt(fill_slab.Kind.back) => fill_slab.Region.back.at(),
+            @backingInt(fill_slab.Kind.engram) => fill_slab.Region.eg1.at(),
+            else => .none,
+        },
+    };
+}
 
 pub const Core = struct {
     gpa: std.mem.Allocator,
+    /// the rounds' slab
+    rounds: slab.Slab,
+    /// the chunks', from attach on
+    chunks: ?slab.Slab = null,
+    /// the one of the work in hand: its flags, bytes and faults. The host changes it, only while no thread runs
     mem: slab.Slab,
     o: Options,
     /// for what the other side may still have to work for
@@ -239,13 +327,13 @@ pub const Core = struct {
     in: [max_cables]c.fd_t = undefined,
     /// sender and receiver a cable
     threads: [2 * max_cables]std.Thread = undefined,
-    /// the round the threads run: written by begin before `turn` moves
-    d: slab.Desc = undefined,
+    /// what the threads run: written by begin and beginChunk before `turn` moves
+    work: Work = undefined,
     /// halves of each message that have come
     halves: [max_messages]std.atomic.Value(u32) = undefined,
-    /// futex: moves when there is something to do (a round, or the end)
+    /// futex: moves when there is something to do (a round, a chunk, or the end)
     turn: std.atomic.Value(u32) = .init(0),
-    /// futex: threads still in the round
+    /// futex: threads still in the round or chunk
     running: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     /// the sockets are shut down: set before they are, so an end of stream after it is this side's own doing
@@ -266,7 +354,7 @@ pub const Core = struct {
         const n: usize = if (o.ip2 == null) 1 else 2;
         const l = try gpa.create(Core);
         errdefer gpa.destroy(l);
-        l.* = .{ .gpa = gpa, .mem = mem, .o = o, .late_ns = mem.at(slab.Head, slab.head_off).wait_ns + o.progress_ns };
+        l.* = .{ .gpa = gpa, .rounds = mem, .mem = mem, .o = o, .late_ns = mem.at(slab.Head, slab.head_off).wait_ns + o.progress_ns };
         l.o.identity = "";
         var ears: [2 * max_cables]c.fd_t = undefined;
         var open_ears: usize = 0;
@@ -356,9 +444,64 @@ pub const Core = struct {
     // ---- the host thread's calls ----
 
     pub fn begin(l: *Core, d: *const slab.Desc) Error!void {
+        try l.idle(l.rounds);
+        l.start(.{ .round = d.* });
+    }
+
+    pub fn finish(l: *Core) Error!void {
+        l.wait();
+        return l.status();
+    }
+
+    /// Both ranks at the same point, no round in flight: `mem` is the prompt chunks' slab (fill_slab.Fill.s), initialised.
+    /// Compares the two ranks' layouts and limits over cable 1 within open_s. After an error the connection is down.
+    pub fn attach(l: *Core, mem: slab.Slab) !void {
+        const head = mem.at(slab.Head, slab.head_off);
+        if (l.chunks != null or head.magic != fill_slab.magic or head.rank != l.o.rank or mem.mem.len != fill_slab.bytesOf(l.o.rank)) return error.BadSetting;
+        try l.idle(l.rounds);
+        errdefer l.hangUp();
+        const mine: ChunkHello = .{ .rank = l.o.rank, .wait_ns = head.wait_ns, .layout = chunkLayoutHash() };
+        var theirs: ChunkHello = undefined;
+        try l.exchange(0, std.mem.asBytes(&mine), std.mem.asBytes(&theirs), monotonicNs() + @as(u64, l.o.open_s) * std.time.ns_per_s);
+        var want = mine;
+        want.rank = 1 - l.o.rank;
+        if (!std.meta.eql(theirs, want)) {
+            std.log.warn("dsv41: card link: the ranks' prompt chunks differ: here version {d}, wait {d} ms, layout {x}; rank {d} has magic {x}, version {d}, wait {d} ms, layout {x}", .{
+                mine.version, mine.wait_ns / std.time.ns_per_ms, mine.layout, theirs.rank, theirs.magic, theirs.version, theirs.wait_ns / std.time.ns_per_ms, theirs.layout,
+            });
+            return error.Mismatch;
+        }
+        l.chunks = mem;
+    }
+
+    /// After Fill.publish(x), in the place of a round.
+    pub fn beginChunk(l: *Core, x: *const fill_slab.Chunk) Error!void {
+        const mem = l.chunks.?;
+        std.debug.assert(x.epoch == mem.desc().epoch and x.parts >= 1 and x.parts <= fill_slab.max_parts);
+        try l.idle(mem);
+        l.start(.{ .chunk = x.* });
+    }
+
+    /// After it no thread touches the chunks' slab or the sockets; rounds, push and pull are as before.
+    pub fn finishChunk(l: *Core) Error!void {
+        l.wait();
+        defer l.use(l.rounds);
+        return l.status();
+    }
+
+    fn use(l: *Core, mem: slab.Slab) void {
         std.debug.assert(l.running.load(.acquire) == 0);
-        try l.status();
-        l.d = d.*;
+        l.mem = mem;
+        l.late_ns = mem.at(slab.Head, slab.head_off).wait_ns + l.o.progress_ns;
+    }
+
+    fn idle(l: *Core, mem: slab.Slab) Error!void {
+        l.use(mem);
+        return l.status();
+    }
+
+    fn start(l: *Core, work: Work) void {
+        l.work = work;
         l.begun = monotonicNs();
         for (&l.halves) |*h| h.store(0, .monotonic);
         l.running.store(@intCast(2 * l.cables), .monotonic);
@@ -367,7 +510,7 @@ pub const Core = struct {
     }
 
     /// Bounded, since every wait in the threads is.
-    pub fn finish(l: *Core) Error!void {
+    fn wait(l: *Core) void {
         var turns: u32 = 0;
         while (true) {
             const n = l.running.load(.acquire);
@@ -375,12 +518,11 @@ pub const Core = struct {
             turns +|= 1;
             if (turns > 2000) futexWait(&l.running, n) else std.atomic.spinLoopHint();
         }
-        return l.status();
     }
 
     pub fn push(l: *Core, site: slab.Site, bytes: []const u8) Error!void {
         std.debug.assert(l.running.load(.acquire) == 0 and site.kind == .state);
-        try l.status();
+        try l.idle(l.rounds);
         var parts: Bytes = .{};
         parts.add(@constCast(bytes)); // (only read)
         return l.send(0, site, l.mem.desc().epoch, &parts, bytes.len);
@@ -388,7 +530,7 @@ pub const Core = struct {
 
     pub fn pull(l: *Core, site: slab.Site, out: []u8) Error!void {
         std.debug.assert(l.running.load(.acquire) == 0 and site.kind == .state);
-        try l.status();
+        try l.idle(l.rounds);
         var parts: Bytes = .{};
         parts.add(out);
         return l.receive(0, site, l.mem.desc().epoch, &parts, out.len, null);
@@ -436,29 +578,31 @@ pub const Core = struct {
             seen = l.turn.load(.acquire);
             if (l.stop.load(.acquire)) return;
             l.woke_ns[n] = monotonicNs() - l.begun;
-            (if (n % 2 == 0) l.sendRound(k) else l.receiveRound(k)) catch {}; // (the fault is in the slab, finish returns it)
+            (if (n % 2 == 0) l.sendAll(k) else l.receiveAll(k)) catch {}; // (the fault is in the slab, finish returns it)
             if (l.running.fetchSub(1, .acq_rel) == 1) futexWake(&l.running);
         }
     }
 
-    fn sendRound(l: *Core, k: usize) Error!void {
+    fn sendAll(l: *Core, k: usize) Error!void {
+        const epoch = l.work.epoch();
         var i: usize = 0;
-        while (if (l.o.rank == 0) slab.toRank1(&l.d, i) else slab.toRank0(&l.d, i)) |m| : (i += 1) {
+        while (l.work.message(l.o.rank, i)) |m| : (i += 1) {
             var w: Wait = .{};
-            while (!l.mem.isUp(m.flag, l.d.epoch)) try l.turnOver(k, &w, 1024, l.late_ns, m.site);
+            while (!l.mem.isUp(m.flag, epoch)) try l.turnOver(k, &w, 1024, l.late_ns, m.site);
             const h = half(m.len(), l.cables, k);
             var bytes = l.bytesOf(&m, h.lo, h.hi);
-            try l.send(k, m.site, l.d.epoch, &bytes, h.hi - h.lo);
+            try l.send(k, m.site, epoch, &bytes, h.hi - h.lo);
         }
     }
 
-    fn receiveRound(l: *Core, k: usize) Error!void {
+    fn receiveAll(l: *Core, k: usize) Error!void {
+        const epoch = l.work.epoch();
         var i: usize = 0;
-        while (if (l.o.rank == 0) slab.toRank0(&l.d, i) else slab.toRank1(&l.d, i)) |m| : (i += 1) {
+        while (l.work.message(1 - l.o.rank, i)) |m| : (i += 1) {
             const h = half(m.len(), l.cables, k);
             var bytes = l.bytesOf(&m, h.lo, h.hi);
-            try l.receive(k, m.site, l.d.epoch, &bytes, h.hi - h.lo, &l.halves[i]);
-            if (l.halves[i].fetchAdd(1, .acq_rel) + 1 == l.cables) l.mem.raise(m.flag, l.d.epoch);
+            try l.receive(k, m.site, epoch, &bytes, h.hi - h.lo, &l.halves[i]);
+            if (l.halves[i].fetchAdd(1, .acq_rel) + 1 == l.cables) l.mem.raise(m.flag, epoch);
         }
     }
 
@@ -482,7 +626,8 @@ pub const Core = struct {
         v[0] = .{ .base = std.mem.asBytes(&wire), .len = @sizeOf(slab.Wire) };
         @memcpy(v[1..][0..parts.n], parts.v[0..parts.n]);
         // a peer that has not begun this round yet reads nothing: layer 0's, the Engram rows' and a state's messages may wait for it
-        var limit = if (site.kind == .state or site.kind == .engram or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
+        const waits = early(site);
+        var limit = if (waits or site.kind == .state or site.kind == .engram or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
         var head: usize = @sizeOf(slab.Wire);
         var w: Wait = .{};
         while (head > 0 or !parts.done()) {
@@ -499,7 +644,7 @@ pub const Core = struct {
                     const of_head = @min(head, n);
                     head -= of_head;
                     parts.moved(n - of_head);
-                    limit = l.o.progress_ns;
+                    if (!waits) limit = l.o.progress_ns;
                     w = .{};
                 },
                 .idle => try l.turnOver(k, &w, 64, limit, site),
@@ -518,7 +663,7 @@ pub const Core = struct {
         try l.fill(k, &head, l.late_ns, site, other);
         if (!std.meta.eql(wire, want)) {
             const got: slab.Site = @bitCast(wire.site);
-            if (l.giveUp(k, .mismatch, site)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round {d}, {d} bytes (magic {x})", .{
+            if (l.giveUp(k, .mismatch, site)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes (magic {x})", .{
                 l.o.rank, k + 1, @backingInt(site.kind), site.group, site.layer, epoch, len, @backingInt(got.kind), got.group, got.layer, wire.epoch, wire.len, wire.magic,
             });
             return error.CollectiveFailed;
@@ -577,16 +722,9 @@ pub const Core = struct {
         if (l.mem.fault(.link) != null) return false;
         // a socket that ends after another writer's fault is not the cause
         const why = if ((cause == .peer or cause == .driver) and l.mem.failed()) .stopped else cause;
-        const at: slab.At = switch (site.kind) {
-            .x => .pub_x,
-            .part1 => .r1,
-            .taps => .taps,
-            .state => .state,
-            .engram => .engram,
-            else => .none,
-        };
+        const at = atOf(site);
         l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
-        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), @tagName(at), site.group, site.layer });
+        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), fill_slab.atName(at), site.group, site.layer });
         return true;
     }
 
