@@ -240,7 +240,7 @@ pub const Run = struct {
     }
 
     /// Both ranks, after the chunk of rows [start, start + n) and with the stream idle: the state it left (Kept).
-    pub fn after(x: *Run, e: *const prompt.Engine, view: *const prompt.Caches, rings: []const u64, rank: usize, start: usize, n: usize) !void {
+    pub fn after(x: *Run, e: *const prompt.Engine, view: *const prompt.Caches, rings: []const u64, rank: usize, on_card: bool, start: usize, n: usize) !void {
         const c = e.c;
         if (c.window + prompt.ring_extra != ring_rows or c.head_dim * 2 > ring_rows * 16 or rings.len < state_layers) return error.BadShape;
         if (x.old) |*row| {
@@ -265,7 +265,7 @@ pub const Run = struct {
             at += p.len;
         }
         k.hash = std.hash.Wyhash.hash(0, bytes);
-        std.log.info("dsv41: read state: pass {d}, rows {d} to {d}: {x:0>16}", .{ x.pass, start, start + n, k.hash });
+        std.log.info("dsv41: read state: pass {d}, rows {d} to {d}: {x:0>16}, {s}", .{ x.pass, start, start + n, k.hash, if (on_card) "read on the card" else "read on HIP" });
         if (rank == 0) if (x.sink) |s| if (s.state) |f| try f(s.ctx, k, bytes);
     }
 

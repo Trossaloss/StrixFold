@@ -1561,11 +1561,11 @@ pub const Model = struct {
 
     /// TF_DS_PREFILL_KL, a test: after a chunk of a forced text, on either path and both ranks, the encoder's state it left on
     /// HIP. (A chunk on the card has mirrored it by then.)
-    pub fn readState(m: *Model, start: usize, n: usize) !void {
+    pub fn readState(m: *Model, on_card: bool, start: usize, n: usize) !void {
         const x = if (m.prefill_kl) |*x| x else return;
         if (!x.takes()) return;
         try m.stream.synchronize();
-        try x.after(&m.eng, &m.view, m.ring_view, m.rank, start, n);
+        try x.after(&m.eng, &m.view, m.ring_view, m.rank, on_card, start, n);
     }
 
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first

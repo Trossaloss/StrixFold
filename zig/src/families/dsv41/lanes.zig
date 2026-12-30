@@ -1305,7 +1305,7 @@ pub const Lanes = struct {
                 x.sink = if (self.streams.getPtr(s).?.forced) |at| self.forced.?.sink(at) else null;
             }
             f.head = try m.fillEither(cf.card, seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
-            try m.readState(f.start, n);
+            try m.readState(cf.card, f.start, n);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
@@ -2825,7 +2825,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
                 _ = m.fillEither(kind == .fill_card, seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
-                m.readState(f.start, f.n) catch |err| try refused(m, err);
+                m.readState(kind == .fill_card, f.start, f.n) catch |err| try refused(m, err);
             },
             .verify => {
                 const nw = try r.int(u32);
