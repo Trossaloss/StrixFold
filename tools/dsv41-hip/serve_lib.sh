@@ -13,7 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   # only the config sets them, never the shell that starts the rank
-  unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_CHECK CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS COLL_PROMPT_THREADS COLL_PROMPT_CPU
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -237,6 +237,17 @@ serve_load() {
     done
   fi
   serve_card_load
+  # a prompt's gathers on two threads, one a cable (after CARD, which chooses the engine's cores)
+  COLL_PROMPT_THREADS=${COLL_PROMPT_THREADS:-1} COLL_PROMPT_CPU=${COLL_PROMPT_CPU:-23}
+  case $COLL_PROMPT_THREADS in 1|2) ;; *) die "COLL_PROMPT_THREADS must be 1 or 2, not $COLL_PROMPT_THREADS";; esac
+  if [ "$COLL_PROMPT_THREADS" = 2 ]; then
+    [ -n "$TP_STRIPE" ] || die "COLL_PROMPT_THREADS=2 needs the second cable (TP_STRIPE)"
+    [[ $COLL_PROMPT_CPU =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "COLL_PROMPT_CPU must be a core number, not $COLL_PROMPT_CPU"
+    [ -z "${ENGINE_CPUS:-}" ] || ! serve_cpu_in "$COLL_PROMPT_CPU" "$ENGINE_CPUS" || die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is one of the engine's cores ($ENGINE_CPUS): that thread spins and needs a core of its own"
+    for v in COLL_PROXY_CPU COLL_PROXY_CPU2 $([ "$CARD" = 0 ] || echo CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2); do
+      [ "$COLL_PROMPT_CPU" != "${!v:-}" ] || die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is $v's core"
+    done
+  fi
 }
 
 # serve_card_load: CARD=1 (decode rounds on an NVIDIA card beside rank 0's iGPU) with its other keys' defaults, and the
@@ -476,6 +487,7 @@ serve_env() {
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
   [ -n "${COLL_GPU_WARN_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WARN_S="$COLL_GPU_WARN_S")
+  if [ "$COLL_PROMPT_THREADS" = 2 ]; then SERVE_ENV+=(TF_COLL_PROMPT_THREADS=2 TF_COLL_PROMPT_CPU="$COLL_PROMPT_CPU"); fi
   # rank 0's Pillow child runs python3 -I, which ignores PYTHONPATH: a Pillow the box lacks comes by TF_PIL_PATH
   [ -n "${PIL_PATH:-}" ] && [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_PIL_PATH="$PIL_PATH")
   # COLL_TIME (1 or sync; empty: off): TF_DS_COLL_TIME, rank 0's collective time by kind on its lanes lines

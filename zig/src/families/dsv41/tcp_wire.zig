@@ -113,6 +113,8 @@ pub const Wire = struct {
     trace: ?*Trace = null,
     trace_seq: u64 = 0,
     trace_part: u32 = 0,
+    /// the second thread of striped calls (null, the default: the caller's thread moves every part)
+    second: ?*Second = null,
 
     /// Rank 0: listen on each address (one per link, its USB4 address), take one connection on each, and check its
     /// hello (magic, version, rank, epoch, link index). Rank 1: connect to each, retrying while rank 0 starts.
@@ -229,8 +231,21 @@ pub const Wire = struct {
                 .in = in[lo..hi],
             };
         }
-        return w.run(io[0..parts]);
+        const t0 = monotonicNs();
+        var call: Call = .{ .t0 = t0, .last = .init(t0) };
+        defer w.peer_wait_ns = call.arrived.load(.monotonic);
+        if (parts == 2) if (w.second) |s| return s.share(w, &call, &io);
+        return w.run(&call, io[0..parts]);
     }
+
+    /// One call's clocks, for every thread that moves a part of it.
+    const Call = struct {
+        t0: u64,
+        /// when any byte last moved
+        last: std.atomic.Value(u64),
+        /// how long after t0 the peer's first byte came
+        arrived: std.atomic.Value(u64) = .init(never_arrived),
+    };
 
     fn failed(w: *Wire, e: Error, why: []const u8) Error {
         w.fail(e, why);
@@ -252,9 +267,7 @@ pub const Wire = struct {
         }
     };
 
-    fn run(w: *Wire, parts: []Part) Error!void {
-        const t0 = monotonicNs();
-        var last = t0;
+    fn run(w: *Wire, call: *Call, parts: []Part) Error!void {
         var idle: u32 = 0;
         while (true) {
             var moved = false;
@@ -275,9 +288,13 @@ pub const Wire = struct {
                         .moved => {
                             moved = true;
                             // marked here: a small call can end in the pass its first byte arrives
-                            if (w.peer_wait_ns == never_arrived) {
-                                w.peer_wait_ns = monotonicNs() - t0;
-                                if (w.trace) |tr| tr.record(.tcp_peer_seen, w.trace_seq, p.hdr_out.site, p.hdr_out.bytes, w.trace_part);
+                            if (call.arrived.load(.monotonic) == never_arrived) {
+                                const now = monotonicNs();
+                                // first: who sees the peer's arrival judges progress from here, not from the call's start
+                                _ = call.last.fetchMax(now, .monotonic); // (never back: the other thread's may be newer)
+                                const first = call.arrived.cmpxchgStrong(never_arrived, now - call.t0, .release, .monotonic) == null;
+                                holdAt(.peer_arrived);
+                                if (first) if (w.trace) |tr| tr.record(.tcp_peer_seen, w.trace_seq, p.hdr_out.site, p.hdr_out.bytes, w.trace_part);
                             }
                         },
                         .again => {},
@@ -297,17 +314,17 @@ pub const Wire = struct {
             if (w.state.load(.monotonic) != 0) return w.status().?;
             if (moved) {
                 idle = 0;
-                last = monotonicNs();
+                _ = call.last.fetchMax(monotonicNs(), .monotonic);
                 continue;
             }
             idle +%= 1;
             if (idle % 1024 != 0) continue;
             const now = monotonicNs();
-            if (w.peer_wait_ns == never_arrived) {
+            if (call.arrived.load(.acquire) == never_arrived) {
                 // the peer has not entered this call: our stalled sends and empty receives are not judged yet
-                if (now - t0 > @max(w.opt.arrival_ns, w.opt.progress_ns))
+                if (now - call.t0 > @max(w.opt.arrival_ns, w.opt.progress_ns))
                     return w.failed(error.Timeout, "the peer did not arrive within the limit");
-            } else if (now - last > w.opt.progress_ns) {
+            } else if (now -| call.last.load(.monotonic) > w.opt.progress_ns) {
                 return w.failed(error.Timeout, "no progress within the deadline");
             }
         }
@@ -335,13 +352,120 @@ pub const Wire = struct {
     }
 };
 
+/// A second thread for a wire's striped calls: it moves the second link's part while the caller moves the first's, so
+/// each cable has a thread for both directions. Same headers, bytes and places as without it. Between begin and end it
+/// spins, else it sleeps. A part it has not taken when the caller is done with its own is the caller's again, so a
+/// call never waits for this thread to be scheduled; a part it took ends as any does (progress, arrival, a failure of
+/// either thread).
+pub const Second = struct {
+    /// its core (< 0: none of its own)
+    cpu: i32 = -1,
+    state: std.atomic.Value(u32) = .init(free),
+    bell: std.atomic.Value(u32) = .init(0),
+    asleep: std.atomic.Value(u32) = .init(0),
+    watching: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(u32) = .init(0),
+    w: *Wire = undefined,
+    call: *Wire.Call = undefined,
+    part: *Wire.Part = undefined,
+    failure: ?Error = null,
+    /// parts it moved, and parts the caller took back (diagnostics; the caller's thread writes them)
+    moved: u64 = 0,
+    taken_back: u64 = 0,
+    thread: ?std.Thread = null,
+
+    const free = 0;
+    const posted = 1;
+    const taken = 2;
+    const done = 3;
+
+    pub fn start(s: *Second) !void {
+        s.thread = try std.Thread.spawn(.{}, loop, .{s});
+    }
+
+    /// Ends the thread; no call may be in flight.
+    pub fn stop(s: *Second) void {
+        s.stopping.store(1, .seq_cst);
+        s.ring();
+        if (s.thread) |t| t.join();
+        s.thread = null;
+    }
+
+    /// Striped calls follow soon: the thread wakes and spins until end.
+    pub fn begin(s: *Second) void {
+        s.watching.store(1, .seq_cst);
+        s.ring();
+    }
+
+    pub fn end(s: *Second) void {
+        s.watching.store(0, .release);
+    }
+
+    fn ring(s: *Second) void {
+        _ = s.bell.fetchAdd(1, .seq_cst);
+        if (s.asleep.load(.seq_cst) != 0) _ = linux.futex_3arg(&s.bell.raw, .{ .cmd = .WAKE, .private = true }, 1);
+    }
+
+    fn share(s: *Second, w: *Wire, call: *Wire.Call, parts: *[max_links]Wire.Part) Error!void {
+        s.w = w;
+        s.call = call;
+        s.part = &parts[1];
+        s.state.store(posted, .seq_cst);
+        s.ring();
+        const mine = w.run(call, parts[0..1]);
+        if (s.state.cmpxchgStrong(posted, free, .acquire, .acquire) == null) {
+            s.taken_back += 1;
+            try mine;
+            return w.run(call, parts[1..2]);
+        }
+        // (parts and call are on this stack: never leave before it has)
+        while (s.state.load(.acquire) != done) std.atomic.spinLoopHint();
+        s.state.store(free, .release);
+        s.moved += 1;
+        try mine;
+        if (s.failure) |e| return e;
+    }
+
+    fn loop(s: *Second) void {
+        if (s.cpu >= 0) s.pin();
+        while (true) {
+            const bell = s.bell.load(.seq_cst); // before what it announces is read
+            if (s.state.load(.seq_cst) == posted and s.state.cmpxchgStrong(posted, taken, .acquire, .monotonic) == null) {
+                holdAt(.second_took);
+                s.failure = if (s.w.run(s.call, s.part[0..1])) |_| null else |e| e;
+                s.state.store(done, .release);
+                continue;
+            }
+            if (s.stopping.load(.seq_cst) != 0) return;
+            if (s.watching.load(.seq_cst) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            s.asleep.store(1, .seq_cst);
+            _ = linux.futex_4arg(&s.bell.raw, .{ .cmd = .WAIT, .private = true }, bell, null);
+            s.asleep.store(0, .seq_cst);
+        }
+    }
+
+    fn pin(s: *const Second) void {
+        const bits = @bitSizeOf(usize);
+        const cpu: usize = @intCast(s.cpu);
+        var set: linux.cpu_set_t = @splat(0);
+        if (cpu / bits < set.len) {
+            set[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
+            if (linux.sched_setaffinity(0, &set)) |_| return else |_| {}
+        }
+        std.log.warn("tcp_wire: the second thread of striped calls could not take core {d}; it runs where the scheduler puts it", .{s.cpu});
+    }
+};
+
 const Step = enum { moved, again, closed, err };
 
 /// Tests only: a place where a thread can be held (Hold); nothing in any other build.
 inline fn holdAt(comptime p: Place) void {
     if (builtin.is_test) Hold.pass(p);
 }
-const Place = enum { exchange_entered, failure_shutdown, close_waits };
+const Place = enum { exchange_entered, failure_shutdown, close_waits, second_took, peer_arrived };
 
 fn sendPart(p: *Wire.Part) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
@@ -718,4 +842,258 @@ test "a peer from another session is refused" {
     t.join();
     try testing.expectEqual(@as(?Error, error.Mismatch), p0.result);
     try testing.expectEqual(@as(?Error, error.Mismatch), p1.result);
+}
+
+/// Two ranks' wires over two TCP loopback connections each (one a cable), as the ranks open them.
+fn loopback(port: u16, opt: Options) ![2]Wire {
+    const ips: [2][4]u8 = @splat(.{ 127, 0, 0, 1 });
+    const Far = struct {
+        fn run(p: u16, o: Options, w: *Error!Wire) void {
+            w.* = Wire.open(1, &ips, p, test_epoch, o);
+        }
+    };
+    var far: Error!Wire = error.SocketFailed;
+    const t = try std.Thread.spawn(.{}, Far.run, .{ port, opt, &far });
+    const near = Wire.open(0, &ips, port, test_epoch, opt);
+    t.join();
+    return .{ try near, try far };
+}
+
+fn testPort() u16 {
+    const S = struct {
+        var next: std.atomic.Value(u16) = .init(0);
+    };
+    return 27000 + @as(u16, @intCast(@mod(linux.getpid(), 90))) * 10 + S.next.fetchAdd(2, .monotonic);
+}
+
+test "a second thread on either rank, both or none: the same payloads, small, striped and odd" {
+    var sizes: [160]usize = undefined;
+    var sites: [160]u32 = undefined;
+    var x: u64 = 0x2545F4914F6CDD1D;
+    for (&sizes, &sites, 0..) |*n, *s, i| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        n.* = switch (i % 8) {
+            0 => 1 << 20, // the smallest striped call, and one byte either side
+            1 => (1 << 20) - 1,
+            2 => (1 << 20) + 1,
+            3 => x % 4096,
+            else => x % (3 << 20),
+        };
+        s.* = @truncate(i);
+    }
+    for (0..4) |who| {
+        var w = try loopback(testPort(), test_opt);
+        defer for (&w) |*k| k.close(std.time.ns_per_s);
+        var seconds: [2]Second = .{ .{}, .{} };
+        defer for (&seconds) |*s| s.stop();
+        for (&w, &seconds, 0..) |*k, *s, r| if (who >> @intCast(r) & 1 != 0) {
+            try s.start();
+            if (r == 0) s.begin(); // (rank 1's sleeps between calls: each one rings it awake)
+            k.second = s;
+        };
+        var p0: Peer = .{ .w = &w[0], .sizes = &sizes, .sites = &sites };
+        var p1: Peer = .{ .w = &w[1], .sizes = &sizes, .sites = &sites };
+        const t = try std.Thread.spawn(.{}, Peer.run, .{&p1});
+        p0.run();
+        t.join();
+        try testing.expectEqual(@as(?Error, null), p0.result);
+        try testing.expectEqual(@as(?Error, null), p1.result);
+        try testing.expectEqual(@as(usize, 0), p0.bad + p1.bad);
+        var striped: u64 = 0;
+        for (sizes) |n| striped += @intFromBool(n >= test_opt.stripe_min);
+        for (seconds, 0..) |s, r| try testing.expectEqual(if (who >> @intCast(r) & 1 != 0) striped else 0, s.moved + s.taken_back);
+    }
+}
+
+test "a second thread that never runs: the caller moves its part too" {
+    var w = try loopback(testPort(), test_opt);
+    defer for (&w) |*k| k.close(std.time.ns_per_s);
+    var never: Second = .{};
+    w[0].second = &never;
+    const sizes = [_]usize{ 1 << 20, 3 << 20, 5 };
+    var p0: Peer = .{ .w = &w[0], .sizes = &sizes, .sites = &.{ 1, 2, 3 } };
+    var p1: Peer = .{ .w = &w[1], .sizes = &sizes, .sites = &.{ 1, 2, 3 } };
+    const t = try std.Thread.spawn(.{}, Peer.run, .{&p1});
+    p0.run();
+    t.join();
+    try testing.expect(p0.result == null and p1.result == null and p0.bad + p1.bad == 0);
+    try testing.expectEqual(@as(u64, 2), never.taken_back);
+    try testing.expectEqual(@as(u64, 0), never.moved);
+}
+
+const Fault = enum { silent, one_cable, lost_cable, other_site, abort };
+
+/// One striped call of rank 0 with a second thread, against a peer that `fault`s: its error, and how long it took.
+fn withFault(fault: Fault) !struct { e: ?Error, peer: ?Error, ms: u64, after: ?Error } {
+    const n = 2 << 20;
+    const a = testing.allocator;
+    const bufs = try a.alloc(u8, 4 * n);
+    defer a.free(bufs);
+    @memset(bufs, 3);
+    var opt = test_opt;
+    opt.arrival_ns = 5 * std.time.ns_per_s;
+    if (fault == .silent) opt.arrival_ns = 400 * std.time.ns_per_ms;
+    var w = try loopback(testPort(), opt);
+    defer for (&w) |*k| k.close(std.time.ns_per_s);
+    var s: Second = .{};
+    try s.start();
+    defer s.stop();
+    s.begin();
+    w[0].second = &s;
+    const Other = struct {
+        fn run(x: *[2]Wire, f: Fault, out: []const u8, in: []u8, e: *?Error) void {
+            var d: c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            switch (f) {
+                .silent => {},
+                .abort => {
+                    _ = c.nanosleep(&d, null);
+                    x[0].abort();
+                },
+                .lost_cable => _ = c.shutdown(x[1].fds[1], linux.SHUT.RDWR),
+                // the first cable's part whole, the second's never
+                .one_cable => {
+                    const h: Header = .{ .magic = magic, .version = version, .flags = 0, .epoch = test_epoch, .seq = 1, .bytes = out.len, .site = 1, .rank = 1, .part = 0, .parts = 2 };
+                    sendAll(x[1].fds[0], std.mem.asBytes(&h)) catch {};
+                    var sent: usize = 0;
+                    var got: usize = 0;
+                    const t0 = monotonicNs();
+                    while ((sent < out.len / 2 or got < out.len / 2 + @sizeOf(Header)) and monotonicNs() - t0 < 2 * std.time.ns_per_s) {
+                        const r = c.send(x[1].fds[0], out.ptr + sent, out.len / 2 - sent, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+                        if (r > 0) sent += @intCast(r);
+                        const q = c.recv(x[1].fds[0], in.ptr, in.len, linux.MSG.DONTWAIT);
+                        if (q > 0) got += @intCast(q);
+                    }
+                },
+                .other_site => x[1].exchange(2, out, in) catch |err| {
+                    e.* = err;
+                },
+            }
+        }
+    };
+    var peer: ?Error = null;
+    const t = try std.Thread.spawn(.{}, Other.run, .{ &w, fault, @as([]const u8, bufs[2 * n .. 3 * n]), bufs[3 * n ..], &peer });
+    const t0 = monotonicNs();
+    const e: ?Error = if (w[0].exchange(1, bufs[0..n], bufs[n .. 2 * n])) |_| null else |x| x;
+    const ms = (monotonicNs() - t0) / std.time.ns_per_ms;
+    t.join();
+    try testing.expectEqual(Second.free, s.state.load(.acquire)); // its part is back
+    return .{ .e = e, .peer = peer, .ms = ms, .after = if (w[0].exchange(1, bufs[0..n], bufs[n .. 2 * n])) |_| null else |x| x };
+}
+
+test "a striped call on two threads fails as one does: silent peer, one dead cable, another site, abort" {
+    const silent = try withFault(.silent);
+    try testing.expectEqual(@as(?Error, error.Timeout), silent.e);
+    try testing.expect(silent.ms >= 350 and silent.ms < 3000);
+    // one cable's part arrived: the other's has the progress deadline, not the arrival's 5 s
+    const one = try withFault(.one_cable);
+    try testing.expectEqual(@as(?Error, error.Timeout), one.e);
+    try testing.expect(one.ms >= 250 and one.ms < 3000);
+    const lost = try withFault(.lost_cable);
+    try testing.expectEqual(@as(?Error, error.PeerLost), lost.e);
+    try testing.expect(lost.ms < 3000);
+    const site = try withFault(.other_site);
+    try testing.expect(site.e != null and site.peer != null);
+    try testing.expect(site.e.? == error.Mismatch or site.peer.? == error.Mismatch);
+    const gone = try withFault(.abort);
+    try testing.expectEqual(@as(?Error, error.Aborted), gone.e);
+    try testing.expect(gone.ms < 3000);
+    // and it sticks
+    for ([_]?Error{ silent.after, one.after, lost.after, site.after, gone.after }) |x| try testing.expect(x != null);
+}
+
+test "a call does not return while the second thread still has its part, failed or not" {
+    var w = try loopback(testPort(), test_opt);
+    defer for (&w) |*k| k.close(std.time.ns_per_s);
+    var hold: Hold = .{ .place = .second_took };
+    var s: Second = .{};
+    const T = struct {
+        fn second(x: *Second, h: *Hold) void {
+            Hold.mine = h;
+            x.loop();
+        }
+        fn call(x: *Wire, buf: []u8, returned: *std.atomic.Value(bool), e: *?Error) void {
+            e.* = if (x.exchange(1, buf[0 .. buf.len / 2], buf[buf.len / 2 ..])) |_| null else |err| err;
+            returned.store(true, .release);
+        }
+    };
+    s.thread = try std.Thread.spawn(.{}, T.second, .{ &s, &hold });
+    defer s.stop();
+    s.begin();
+    w[0].second = &s;
+    const buf = try testing.allocator.alloc(u8, 4 << 20);
+    defer testing.allocator.free(buf);
+    @memset(buf, 1);
+    var returned: std.atomic.Value(bool) = .init(false);
+    var e: ?Error = null;
+    const t = try std.Thread.spawn(.{}, T.call, .{ &w[0], buf, &returned, &e });
+    {
+        defer t.join();
+        defer hold.go.store(true, .release);
+        try testing.expect(Hold.await(&hold.reached));
+        w[0].abort(); // the caller's own part ends at once
+        var d: c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+        _ = c.nanosleep(&d, null);
+        try testing.expect(!returned.load(.acquire));
+    }
+    try testing.expect(!hold.timed_out);
+    try testing.expectEqual(@as(?Error, error.Aborted), e);
+}
+
+test "a peer that comes late on the second cable first: the first cable's thread does not call it a stall" {
+    var opt = test_opt;
+    opt.progress_ns = 300 * std.time.ns_per_ms;
+    opt.arrival_ns = 5 * std.time.ns_per_s;
+    var w = try loopback(testPort(), opt);
+    defer for (&w) |*k| k.close(std.time.ns_per_s);
+    var hold: Hold = .{ .place = .peer_arrived };
+    var s: Second = .{};
+    const T = struct {
+        fn second(x: *Second, h: *Hold) void {
+            Hold.mine = h;
+            x.loop();
+        }
+        fn call(x: *Wire, out: []const u8, in: []u8, e: *?Error) void {
+            e.* = if (x.exchange(1, out, in)) |_| null else |err| err;
+        }
+    };
+    s.thread = try std.Thread.spawn(.{}, T.second, .{ &s, &hold });
+    defer s.stop();
+    s.begin();
+    w[0].second = &s;
+    const n = opt.stripe_min;
+    const buf = try testing.allocator.alloc(u8, 4 * n);
+    defer testing.allocator.free(buf);
+    @memset(buf[0..n], 1);
+    @memset(buf[n .. 2 * n], 2);
+    var io: [2]Wire.Part = undefined; // the peer's call, a cable at a time
+    for (&io, 0..) |*p, i| p.* = .{
+        .fd = w[1].fds[i],
+        .hdr_out = .{ .magic = magic, .version = version, .flags = 0, .epoch = w[1].epoch, .seq = 1, .bytes = n, .site = 1, .rank = 1, .part = @intCast(i), .parts = 2 },
+        .out = buf[n + i * n / 2 ..][0 .. n / 2],
+        .in = buf[3 * n + i * n / 2 ..][0 .. n / 2],
+    };
+    w[1].seq = 1;
+    var e: ?Error = null;
+    const t = try std.Thread.spawn(.{}, T.call, .{ &w[0], buf[0..n], buf[2 * n .. 3 * n], &e });
+    var peer: ?Error = null;
+    {
+        defer t.join();
+        defer hold.go.store(true, .release);
+        var d: c.timespec = .{ .sec = 0, .nsec = 600 * std.time.ns_per_ms }; // past progress_ns, within arrival_ns
+        _ = c.nanosleep(&d, null);
+        const t0 = monotonicNs();
+        var call: Wire.Call = .{ .t0 = t0, .last = .init(t0) };
+        while (io[1].sent < io[1].total()) if (sendPart(&io[1]) != .moved) std.atomic.spinLoopHint();
+        try testing.expect(Hold.await(&hold.reached));
+        d.nsec = 50 * std.time.ns_per_ms; // the first cable's thread looks at the clocks meanwhile
+        _ = c.nanosleep(&d, null);
+        hold.go.store(true, .release);
+        peer = if (w[1].run(&call, &io)) |_| null else |err| err;
+    }
+    try testing.expect(!hold.timed_out);
+    try testing.expectEqual(@as(?Error, null), e);
+    try testing.expectEqual(@as(?Error, null), peer);
+    try testing.expect(std.mem.eql(u8, buf[2 * n .. 3 * n], buf[n .. 2 * n]) and std.mem.eql(u8, buf[3 * n ..], buf[0..n]));
 }
