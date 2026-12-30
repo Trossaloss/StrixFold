@@ -16,7 +16,8 @@ const coll = @import("../coll.zig");
 const model = @import("../model.zig");
 const lanes = @import("../lanes.zig");
 const link = @import("../link.zig");
-const Stream = @import("lanes").Stream;
+const lanes_core = @import("lanes");
+const Stream = lanes_core.Stream;
 const slab = api.slab;
 const Model = model.Model;
 const t = std.testing;
@@ -432,6 +433,61 @@ test "a flagged candidate row reads the card's full logits, never the ranks' gat
     r.cand[at] = 0;
     try r.verify(rows, .full);
     try t.expect((try r.m.roundLogits(5)).len == 5 * slab.vocab);
+}
+
+test "TF_DS_FORCE: a text's window of sixteen rows, and one that its end cuts, go through Lanes.verify and the card; their logits to its records" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const forced = @import("../forced.zig");
+    var r: Rig = undefined;
+    try r.init(0);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var json: std.Io.Writer.Allocating = .init(a);
+    try json.writer.writeAll("{\"k\": 8, \"full_every\": 100, \"texts\": [{\"name\": \"x\", \"prompt\": [1, 2, 3], \"rows\": [16], \"tokens\": [10");
+    for (11..30) |i| try json.writer.print(", {d}", .{i});
+    try json.writer.writeAll("]}]}");
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "texts.json", .data = json.written() });
+    const at = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/", .{&dir.sub_path});
+    const x = try forced.Forced.open(gpa, t.io, try std.mem.concat(a, u8, &.{ at, "texts.json" }), try std.mem.concat(a, u8, &.{ at, "a" }), null, slab.vocab, 16);
+    defer x.close();
+    r.m.world = 1;
+    r.m.eng.round_rows = 16;
+    var ln: lanes.Lanes = .{ .gpa = gpa, .m = &r.m, .peer = null, .forced = x };
+    defer ln.streams.deinit(gpa);
+    defer for (&ln.seqs) |*q| q.deinit(gpa);
+    var s: Stream = try .init(gpa, .{ .id = "x", .prompt = &.{ 1, 2, 3 }, .max_new = 20, .eos = &.{} });
+    defer s.deinit(gpa);
+    try ln.streams.put(gpa, &s, .{ .slot = 0, .base = 0, .end = 8192, .forced = try x.begin(gpa, &s) });
+    try t.expect(s.force.items.len == 20 and s.forcedWidth(6) == 16);
+    try ln.seqs[0].appendSlice(gpa, &.{ 1, 2, 3 });
+    // (the fake copies leave the host's logits as the test wrote them)
+    for (0..16) |i| for (r.m.logits[i * slab.vocab ..][0..slab.vocab], 0..) |*v, id| {
+        v.* = if (id == 1000 + i) 20 else -@as(f32, @floatFromInt(id % 7));
+    };
+    var ids: [15]u32 = undefined;
+    for (&ids, 11..) |*v, i| v.* = @intCast(i);
+    var pos: [16]u64 = undefined;
+    for (&pos, 4..) |*v, i| v.* = i;
+    var sampled: [16]u32 = undefined;
+    var drafts: [15]u32 = undefined;
+    var out = [_]lanes_core.backend.Verified{.{ .sampled = &sampled, .drafts = &drafts }};
+    s.cache_len = 3;
+    try ln.backend().verify(&.{.{ .stream = &s, .pending = 10, .held = 0, .tokens = &ids, .parents = null, .positions = &pos }}, &out);
+    try t.expect(r.m.rd.head == .full and r.m.rd.r == 16 and r.j.side.epoch == 1 and x.rounds == 1);
+    for (sampled, 0..) |v, i| try t.expectEqual(@as(u32, @intCast(1000 + i)), v);
+    try t.expectEqualSlices(u32, &ids, &drafts);
+    s.cache_len = 19;
+    for (&pos, 20..) |*v, i| v.* = i;
+    out[0] = .{ .sampled = sampled[0..4], .drafts = drafts[0..3] };
+    try ln.backend().verify(&.{.{ .stream = &s, .pending = 26, .held = 0, .tokens = &.{ 27, 28, 29 }, .parents = null, .positions = pos[0..4] }}, &out);
+    const all = try dir.dir.readFileAllocOptions(t.io, "a", a, .limited(1 << 20), .@"4", null);
+    for (0..19) |j| {
+        const m: *const forced.Meta = @ptrCast(@alignCast(all[forced.head_bytes + j * forced.Forced.recordBytes(8, false) ..].ptr));
+        const row = if (j < 16) j else j - 16;
+        try t.expect(m.done == 1 and m.j == j and m.round == @intFromBool(j >= 16) and m.row == row and m.top[0] == 1000 + row and m.target == 11 + j);
+    }
 }
 
 test "what is refused before publish leaves no trace, alike on both ranks" {

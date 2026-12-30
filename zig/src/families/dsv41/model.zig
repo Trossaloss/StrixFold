@@ -16,6 +16,7 @@ const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const card_api = @import("card/api.zig");
 const card_state = @import("card/state.zig");
+const prefill_kl = @import("prefill_kl.zig");
 const card_rounds = @import("card/forward.zig");
 const card_fill = @import("card/fill.zig");
 const fill_api = @import("card/fill_api.zig");
@@ -299,6 +300,7 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
+    prefill_kl: ?prefill_kl.Run = null, // TF_DS_PREFILL_KL, a test (both ranks alike)
     card_set: ?card_rounds.Settings = null, // TF_DS_CARD: decode rounds on rank 0's card (both ranks; null: off)
     card: ?*card_rounds.Join = null,
     card_fill: ?*card_fill.Join = null, // TF_DS_CARD_PREFILL: prompt chunks' first layers on it too (null: off)
@@ -564,12 +566,14 @@ pub const Model = struct {
         m.window_l = null;
         m.window_g = null;
         m.window_k = 0;
+        m.prefill_kl = null;
         m.card = null;
         m.card_fill = null;
         m.card_set = try card_rounds.settings(o.port);
         try card_rounds.conflicts(m, &o);
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
+        if (try prefill_kl.settings(m.cfg.layers / 2, o.disk)) |set| m.prefill_kl = .{ .set = set };
         const c = &m.cfg;
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
@@ -1000,6 +1004,7 @@ pub const Model = struct {
         if (m.cand_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
         if (m.snap_spare) |*b| b.free();
+        if (m.prefill_kl) |*x| x.close();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
         m.spans.deinit(m.gpa);
@@ -1116,6 +1121,7 @@ pub const Model = struct {
             .index_dec = m.index_dec,
             .index_dec_rows = m.index_dec_rows,
             .card = card_rounds.Settings.plan(m.card_set),
+            .prefill_kl = if (m.prefill_kl) |*x| x.set.text else "",
         });
         return id;
     }
@@ -1192,9 +1198,10 @@ pub const Model = struct {
         index_dec: bool = false, // TF_DS_INDEX_DEC: " index_dec=1" and " index_dec_rows=N" last, only when on
         index_dec_rows: usize = tri_index.dec_rows_default,
         card: []const u8 = "", // TF_DS_CARD: " card=1" (a test: " card=check") last, only when on; then " card_prefill=1"
+        prefill_kl: []const u8 = "", // TF_DS_PREFILL_KL, a test: " prefill_kl=<its list>" after it, only when set
     };
 
-    pub const plan_text_max = 848; // the longest planText, every optional setting in it
+    pub const plan_text_max = 848 + " prefill_kl=".len + prefill_kl.most_text; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -1239,7 +1246,7 @@ pub const Model = struct {
         });
         var db: [40]u8 = undefined;
         const dec = if (p.index_dec) try std.fmt.bufPrint(&db, " index_dec=1 index_dec_rows={d}", .{p.index_dec_rows}) else "";
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1256,6 +1263,7 @@ pub const Model = struct {
             re,
             dec,
             p.card,
+            if (p.prefill_kl.len > 0) " prefill_kl=" else "", p.prefill_kl,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1535,6 +1543,7 @@ pub const Model = struct {
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         try m.coll.configureProducerPoll(n);
+        if (m.prefill_kl) |*x| x.begin(start, n, m.ch.spans.len > 0);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1620,6 +1629,10 @@ pub const Model = struct {
             }
         }
         for (0..c.layers) |li| {
+            if (m.prefill_kl) |*x| if (x.changes(li)) {
+                try m.stream.synchronize();
+                try x.apply(e, ch, li);
+            };
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
@@ -1887,6 +1900,11 @@ pub const Model = struct {
         var pipe_phase0_done: usize = std.math.maxInt(usize); // Engram layer whose phase-0 gathers were queued early
         var pipe_phase1_done: usize = std.math.maxInt(usize); // Engram layer whose phase-1 gathers were queued early
         for (0..cut) |li| {
+            if (m.prefill_kl) |*x| if (x.changes(li)) {
+                try Zip.flushAll(e, &pend, &pend_e, &pend_unpack);
+                try m.stream.synchronize();
+                for (hs) |ch| try x.apply(e, ch, li);
+            };
             const lay = e.w.layers[li];
             // Overlap phase-0 and phase-1 Engram gathers in side tickets alongside hidden gathers.
             const pipe_rows_at_0 = engram_pipe and li == 0 and pre_read and cut > 1 and e.w.layers[1].engram_wkv != null;
@@ -2090,8 +2108,9 @@ pub const Model = struct {
     /// its logits, 16 rows at a time as a round's head (a collective: every rank runs it); rank 0 writes
     /// DIR/<k>-<start>-<n>.bin: u32 n, u32 vocab, u64 start, i32 ids[n + 1] (the rows' tokens and the one after them,
     /// -1 past the prompt), f32 logits[n][vocab] in vocabulary order. For comparing two settings teacher-forced.
+    /// TF_DS_PREFILL_KL takes the same rows' logits, on rank 0 to its sink and no file.
     pub fn dumpWindow(m: *Model, ch: *prompt.Chunk, seq: []const i32) !void {
-        const dir = m.window_dir orelse return;
+        if (m.window_dir == null and m.prefill_kl == null) return;
         const e = &m.eng;
         const hn = e.w.head.n;
         const world = e.world;
@@ -2116,6 +2135,8 @@ pub const Model = struct {
                 @memcpy(logits[(r0 + r) * vocab + k * hn ..][0..hn], blk[(k * rows + r) * hn ..][0..hn]);
             };
         }
+        if (m.rank == 0) if (m.prefill_kl) |*x| if (x.sink) |k| try k.take(k.ctx, ch.start, n, logits);
+        const dir = m.window_dir orelse return;
         m.window_k += 1;
         if (m.rank != 0) return;
         std.mem.writeInt(u32, bytes[0..4], @intCast(n), .little);
@@ -2654,12 +2675,13 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .round_index = .check,
         .split_keys = .check,
         .coll_fold_late = 64,
+        .prefill_kl = &@as([prefill_kl.most_text]u8, @splat('-')),
         .round_engram = .check,
         .index_dec = true,
         .index_dec_rows = 16,
         .card = " card=1 card_prefill=1",
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check index_dec=1 index_dec_rows=16 card=1 card_prefill=1"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check index_split_keys=check coll_fold_late=64 round_engram_rows=check index_dec=1 index_dec_rows=16 card=1 card_prefill=1 prefill_kl=" ++ @as([prefill_kl.most_text]u8, @splat('-'))));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
