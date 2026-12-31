@@ -217,6 +217,9 @@ pub const Join = struct {
         try s.link.begin(c);
         if (s.card) |k| try k.begin(c);
         j.feed.start(s, m, eh, seq, c);
+        var watch: Watch = .{ .s = s, .c = c.*, .io = m.io };
+        if (prof) watch.start();
+        defer if (prof) watch.report();
 
         // the iGPU's stream: every wait in it ends by the card, the link's threads and the feed, none by what is queued behind
         const ch = &m.ch;
@@ -331,6 +334,52 @@ pub const Join = struct {
 
 const slab_base = base_api.slab;
 const slab_head = slab_base.Head;
+
+/// TF_DS_CARD_FILL_PROFILE=1: a thread that clocks this rank's own turn at each (part, layer): from x in the slab to this
+/// rank's partial in it (the iGPU's take, experts and give). It reads flags only.
+const Watch = struct {
+    s: *api.Side,
+    c: Chunk,
+    io: std.Io,
+    thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = .init(false),
+    ns: u64 = 0,
+    most: u64 = 0,
+    n: u64 = 0,
+
+    fn start(w: *Watch) void {
+        w.thread = std.Thread.spawn(.{}, run, .{w}) catch null;
+    }
+
+    fn run(w: *Watch) void {
+        const own: slab.Region = if (w.s.base.rank == 0) .own0 else .own1;
+        const mem = w.s.mem.s;
+        for (0..slab.layers) |l| for (0..w.c.parts) |p| {
+            var t: [2]?std.Io.Timestamp = .{ null, null };
+            while (t[1] == null) {
+                if (w.stop.load(.acquire) or mem.failed()) return;
+                const now = std.Io.Timestamp.now(w.io, .awake);
+                if (t[0] == null and mem.isUp(slab.flagAt(.xf, p, l), w.c.epoch)) t[0] = now;
+                if (mem.isUp(slab.flagAt(own, p, l), w.c.epoch)) t[1] = now;
+                std.atomic.spinLoopHint();
+            }
+            if (t[0]) |x| {
+                const d: u64 = @intCast(x.durationTo(t[1].?).nanoseconds);
+                w.ns += d;
+                w.most = @max(w.most, d);
+                w.n += 1;
+            }
+        };
+    }
+
+    fn report(w: *Watch) void {
+        w.stop.store(true, .release);
+        if (w.thread) |th| th.join();
+        if (w.n > 0) std.log.info("dsv41: fill_profile: rank {d} start={d}: x -> this rank's partial: {d:.2} ms a (part, layer), the longest {d:.2}, of {d}", .{
+            w.s.base.rank, w.c.start, @as(f64, @floatFromInt(w.ns)) / 1e6 / @as(f64, @floatFromInt(w.n)), @as(f64, @floatFromInt(w.most)) / 1e6, w.n,
+        });
+    }
+};
 
 /// Rank 0's frame to rank 1 once the card has its prompt kernels.
 const card_open = "card fill".*;

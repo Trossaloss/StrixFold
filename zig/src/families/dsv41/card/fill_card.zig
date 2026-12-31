@@ -329,6 +329,10 @@ pub const Summer = struct {
     stop: std.atomic.Value(bool) = .init(false),
     done: [fs.max_parts * fs.layers]std.atomic.Value(u32) = @splat(.init(0)),
     ns: std.atomic.Value(u64) = .init(0),
+    /// Thread 0's clock of a chunk's pairs (TF_DS_CARD_FILL_PROFILE): ns from both partials up to the sum's flag, and how
+    /// many pairs. (From x to a rank's partial: fill.zig's Watch, on each rank.)
+    lat: [2]u64 = @splat(0),
+    timed: bool = false,
 
     pub fn flag(p: usize, l: usize) usize {
         return fs.flagAt(.own0, p, 0) + (sum_slot + l) * fs.flag_step;
@@ -342,6 +346,7 @@ pub const Summer = struct {
         s.stop.store(false, .release);
         s.go.store(0, .release);
         s.ns.store(0, .release);
+        s.lat = @splat(0);
         for (&s.done) |*d| d.store(0, .release);
         // (as Fill.setFlags does for the slab's own flags, which these are not among)
         if (c.epoch % (1 << 30) == 0) for (0..fs.max_parts) |p| for (0..fs.layers) |l| s.m.s.raise(flag(p, l), c.epoch -% 1);
@@ -377,7 +382,9 @@ pub const Summer = struct {
             const f0 = fs.flagAt(.own0, p, l);
             const f1 = fs.flagAt(.own1, p, l);
             var turns: u32 = 0;
-            while (!(s.m.s.isUp(f0, c.epoch) and s.m.s.isUp(f1, c.epoch))) : (turns +%= 1) {
+            const clock = s.timed and k == 0;
+            while (true) : (turns +%= 1) {
+                if (s.m.s.isUp(f0, c.epoch) and s.m.s.isUp(f1, c.epoch)) break;
                 if (s.stop.load(.acquire)) return;
                 if (turns % 64 == 63 and s.m.s.failed()) return;
                 if (turns < 4096) std.atomic.spinLoopHint() else std.Io.sleep(s.io, .fromMicroseconds(20), .awake) catch {};
@@ -392,6 +399,10 @@ pub const Summer = struct {
             sumRows(to, a[lo * D .. hi * D], b[lo * D .. hi * D]);
             _ = s.ns.fetchAdd(@intCast(t0.durationTo(Io.Timestamp.now(s.io, .awake)).nanoseconds), .monotonic);
             if (s.done[p * fs.layers + l].fetchAdd(1, .acq_rel) + 1 == n) s.m.s.raise(flag(p, l), c.epoch);
+            if (clock) {
+                s.lat[0] += @intCast(t0.durationTo(Io.Timestamp.now(s.io, .awake)).nanoseconds);
+                s.lat[1] += 1;
+            }
         };
     }
 
@@ -978,6 +989,7 @@ pub const Impl = struct {
     g_card_buf: ?cuda.DeviceBuffer = null,
     own_hot_mod: ?cuda.Module = null,
     summer: ?*Summer = null,
+    queue_ns: u64 = 0, // the launch thread's time in Queue.queue of the last chunk (profile)
     sum_pinned: ?cuda.HostBuffer = null,
     status: cuda.DeviceBuffer,
     pinned: cuda.HostBuffer,
@@ -1017,6 +1029,10 @@ pub const Impl = struct {
     /// The card's launch thread, its context current.
     fn launchAll(ptr: *anyopaque) anyerror!void {
         const f = of(ptr);
+        const t0 = if (f.q.prof_on) Io.Timestamp.now(f.io, .awake) else undefined;
+        defer if (f.q.prof_on) {
+            f.queue_ns = @intCast(t0.durationTo(Io.Timestamp.now(f.io, .awake)).nanoseconds);
+        };
         f.q.queue(&f.last) catch |err| {
             const w = f.q.where;
             std.log.err("dsv41: card chunk {d}: {s} of layer {d}, part {d}: {s} ({t})", .{ f.last.epoch, w.step, w.layer, w.part, if (err == error.CardRefused) "its arguments are outside the kernel's limits, not launched" else "the driver refused it", err });
@@ -1066,9 +1082,15 @@ pub const Impl = struct {
                     var buf: [1024]u8 = undefined;
                     var w: std.Io.Writer = .fixed(&buf);
                     for (std.enums.values(Fam)) |fam| w.print(" {t}={d:.1}ms/{d}", .{ fam, ms.get(fam), calls.get(fam) }) catch {};
-                    std.log.info("dsv41: card_fill_kprof: rows={d} parts={d} start={d} back={d}:{s} | down={d:.1}ms/{d} sum_cpu={d:.1}ms{s}", .{
+                    var lat: f64 = 0;
+                    if (f.summer) |sm| if (sm.lat[1] > 0) {
+                        lat = @as(f64, @floatFromInt(sm.lat[0])) / 1e6 / @as(f64, @floatFromInt(sm.lat[1]));
+                    };
+                    std.log.info("dsv41: card_fill_kprof: rows={d} parts={d} start={d} back={d}:{s} | down={d:.1}ms/{d} sum_cpu={d:.1}ms, {d:.2} ms a pair; queue() {d:.1}ms for {d} launches{s}", .{
                         f.last.rows, parts, f.last.start, f.last.back_count, w.buffered(), down, kp.dn_n,
                         if (f.summer) |sm| @as(f64, @floatFromInt(sm.ns.load(.monotonic))) / 1e6 else 0,
+                        lat,
+                        @as(f64, @floatFromInt(f.queue_ns)) / 1e6, f.q.launches,
                         if (kp.over) " (marks ran out: later launches uncounted)" else "",
                     });
                 }
@@ -1297,7 +1319,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
             var want: usize = 3;
             if (std.c.getenv("TF_DS_CARD_FILL_SUM_THREADS")) |v| want = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3, 1, Summer.max_threads);
             const sm = try gpa.create(Summer);
-            sm.* = .{ .io = io, .m = mem, .out = f.sum_pinned.?.bytes, .want = want };
+            sm.* = .{ .io = io, .m = mem, .out = f.sum_pinned.?.bytes, .want = want, .timed = q.prof_on };
             f.summer = sm;
             q.sum = f.sum_pinned.?.bytes;
             std.log.info("dsv41: card: CARD_PREFILL partials summed on rank 0's CPU ({d} threads): one bf16 row up for two fp32 ({d} MiB pinned)", .{ want, (fs.max_rows * fs.x_row) / mib });
