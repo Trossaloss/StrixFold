@@ -443,13 +443,14 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
 
     const prof_on = if (std.c.getenv("TF_DS_CARD_PROFILE")) |v| v[0] == '1' and v[1] == 0 else false;
     const prefill_on = if (std.c.getenv("TF_DS_CARD_PREFILL")) |v| v[0] == '1' and v[1] == 0 else false;
-    const hot_on = if (std.c.getenv("TF_DS_CARD_HOT_PACK")) |v| v[0] != 0 else false;
     const sched_graphs_force_on = if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '1' and v[1] == 0 else false;
-    // On ROCm/gfx1201, card sched HIP graphs suffer a ~2.2x slowdown when CARD_PREFILL=1 and HOT_PACK coexist (~2.2 GiB free VRAM);
-    // keep iGPU graphs on and disable card sched graphs by default in that combo (override with TF_DS_CARD_SCHED_GRAPHS=1).
+    // On ROCm/gfx1201, card sched HIP graphs run decode rounds about half as fast once CARD_PREFILL=1 has opened its own
+    // streams, with or without a hot pack (CP-10a, hot pack off: code 48.2 -> 85.2 tok/s, prose 39.5 -> 54.3 with them off;
+    // CP-9d saw the same with a hot pack). Without CARD_PREFILL they neither help nor hurt. So CARD_PREFILL=1 keeps the iGPU
+    // graphs and runs the card's rounds eagerly (override with TF_DS_CARD_SCHED_GRAPHS=1).
     const graphs_off = (if (std.c.getenv("TF_DS_CARD_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
         (if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
-        (@hasDecl(cuda, "is_hip") and prefill_on and hot_on and !sched_graphs_force_on);
+        (@hasDecl(cuda, "is_hip") and prefill_on and !sched_graphs_force_on);
     if (@hasDecl(cuda, "is_hip") and !prof_on and !graphs_off) {
         try c.s.graphs.init(gpa, c.modules.get(.link));
     }

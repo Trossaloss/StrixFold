@@ -1009,6 +1009,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_fill_add_f32(uint64
     }
 }
 
+/* dst fp32 [n] = src bf16 [n], exactly (CARD_PREFILL's summed partial: rank 0's CPU sends bf16(own0 + own1), which is all
+ * fill_mix's post_y takes of the two partials; widened here it packs to the same bf16). n: a multiple of 4. */
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_fill_y16(uint64_t dst, uint64_t src, uint32_t n) {
+    const uint32_t n4 = n >> 2;
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t stride = gridDim.x * 256u;
+    float4* d = reinterpret_cast<float4*>(dst);
+    const uint2* s = reinterpret_cast<const uint2*>(src);
+    for (uint32_t i = tid; i < n4; i += stride) {
+        const uint2 u = *tf_ds_card_gl(s + i);
+        *tf_ds_card_glw(d + i) = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                                              __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+    }
+}
+
 /* Exact gfx1201 port of aux_gate.hip gate_logits<128, 64, 4, 2>: x bf16 [rows, 5120] @ w fp16 [384, 5120]^T -> fp32 [rows, 384]. */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_card_fill_gate_logits(uint64_t x, uint64_t w, uint64_t out, int32_t rows) {
     using namespace tf_ds_card_fill_hot;
