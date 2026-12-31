@@ -128,7 +128,7 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_collapse(tf_ds_card_
 extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_engram_gate(tf_ds_card_engram_args a) {
     __shared__ float sh[4][3][8];
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
-    uint2 hv[NQ][4], val[NQ];
+    uint2 hv[NQ][4];
     Coef k[4];
     if (a.np > 0)
 #pragma unroll
@@ -141,12 +141,11 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_engram_gate(tf_ds_ca
         for (int i = 0; i < 3; ++i)
 #pragma unroll
             for (int e = 0; e < 4; ++e) t[s][i][e] = 0.f;
-#pragma unroll
+#pragma unroll 1
     for (int c = 0; c < NQ; ++c) {
         const int q4 = c * 256 + tid;
         Quad q;
         load_quad(a.g, a.np, a.h, row, q4 * 4, q);
-        val[c] = kv[4 * (D / 4) + q4];
         float x[4][4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) { hv[c][s] = q.x[s]; unpack(q.x[s], x[s]); }
@@ -161,8 +160,8 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_engram_gate(tf_ds_ca
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             float kk[4];
-            unpack(kv[s * (D / 4) + q4], kk);
-            const float4 w = gp<const float4>(a.qk)[s * (D / 4) + q4];
+            unpack(*tf_ds_card_gl(&kv[s * (D / 4) + q4]), kk);
+            const float4 w = *tf_ds_card_gl(&gp<const float4>(a.qk)[s * (D / 4) + q4]);
             const float wv[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -180,7 +179,7 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_engram_gate(tf_ds_ca
             if (lane == 0) sh[s][i][tid >> 5] = v;
         }
     __syncthreads();
-#pragma unroll
+#pragma unroll 1
     for (int s = 0; s < 4; ++s) {
         float z[3];
 #pragma unroll
@@ -192,14 +191,14 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_engram_gate(tf_ds_ca
         const float dot = z[2] * rstd * (1.0f / sqrtf((float)D));
         const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
         const float gate = 1.0f / (1.0f + exp_(dot < 0.f ? mag : -mag));
-#pragma unroll
+#pragma unroll 1
         for (int c = 0; c < NQ; ++c) {
             float x[4], v[4];
             unpack(hv[c][s], x);
-            unpack(val[c], v);
+            unpack(*tf_ds_card_gl(&kv[4 * (D / 4) + c * 256 + tid]), v);
 #pragma unroll
             for (int e = 0; e < 4; ++e) v[e] = fmaf(gate, v[e], x[e]);
-            gp<uint2>(a.out)[(int64_t)row * D + s * (D / 4) + c * 256 + tid] = pack(v);
+            *tf_ds_card_glw(&gp<uint2>(a.out)[(int64_t)row * D + s * (D / 4) + c * 256 + tid]) = pack(v);
         }
     }
 }

@@ -38,15 +38,15 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_fill_mix(const __gri
         for (int s = 0; s < 4; ++s) o[s] = post_stream(load_coef(a.post, a.comb, row, s), y, x);
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            *reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + c * KB + k) = o[s];
+            *tf_ds_card_glw(reinterpret_cast<uint2*>(gp<uint16_t>(a.xo) + (int64_t)row * WIDE + s * D + c * KB + k)) = o[s];
             *reinterpret_cast<uint2*>(&xs[s][rl][k]) = o[s];
             unpack(o[s], x[s]);
         }
         const float* p = gp<const float>(a.pre_in) + (int64_t)row * 4;
-        const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+        const float p0 = *tf_ds_card_gl(&p[0]), p1 = *tf_ds_card_gl(&p[1]), p2 = *tf_ds_card_gl(&p[2]), p3 = *tf_ds_card_gl(&p[3]);
 #pragma unroll
         for (int e = 0; e < 4; ++e) v[e] = fmaf(p3, x[3][e], fmaf(p2, x[2][e], fmaf(p0, x[0][e], p1 * x[1][e])));
-        *reinterpret_cast<uint2*>(gp<uint16_t>(a.out) + (int64_t)row * D + c * KB + k) = pack(v);
+        *tf_ds_card_glw(reinterpret_cast<uint2*>(gp<uint16_t>(a.out) + (int64_t)row * D + c * KB + k)) = pack(v);
     }
     __syncthreads();
     const int w = tid >> 5, s = (tid >> 3) & 3, r = tid & 7, row = r0 + r;
@@ -61,7 +61,7 @@ extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_fill_mix(const __gri
 #pragma unroll
         for (int u = 0; u < AHEAD; ++u)
 #pragma unroll
-            for (int m = 0; m < 3; ++m) f[u][m] = fn[k + u + m * (WIDE / 4)];
+            for (int m = 0; m < 3; ++m) f[u][m] = *tf_ds_card_gl(&fn[k + u + m * (WIDE / 4)]);
 #pragma unroll
         for (int u = 0; u < AHEAD; ++u) {
             float x[4];

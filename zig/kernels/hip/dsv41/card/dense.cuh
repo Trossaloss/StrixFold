@@ -45,24 +45,24 @@ TF_FI float bf16r(float f) { return __uint_as_float(f2b(f) << 16); }
 
 TF_FI void load4(uint64_t p, int dt, size_t i, float (&v)[4]) {
     if (dt == F32) {
-        const float4 q = *(const float4*)((const float*)p + i);
+        const float4 q = *tf_ds_card_gl(reinterpret_cast<const float4*>((const float*)p + i));
         v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
         return;
     }
-    const uint2 q = *(const uint2*)((const uint16_t*)p + i);
+    const uint2 q = *tf_ds_card_gl(reinterpret_cast<const uint2*>((const uint16_t*)p + i));
     const uint32_t h[4] = {q.x & 0xffffu, q.x >> 16, q.y & 0xffffu, q.y >> 16};
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = dt == F16 ? h2f(h[j]) : __uint_as_float(h[j] << 16);
 }
 TF_FI void store4(uint64_t p, int dt, size_t i, const float (&v)[4]) {
     if (dt == F32) {
-        *(float4*)((float*)p + i) = make_float4(v[0], v[1], v[2], v[3]);
+        *tf_ds_card_glw(reinterpret_cast<float4*>((float*)p + i)) = make_float4(v[0], v[1], v[2], v[3]);
         return;
     }
     uint32_t h[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) h[j] = dt == F16 ? f2h(v[j]) : f2b(v[j]);
-    *(uint2*)((uint16_t*)p + i) = make_uint2(h[0] | h[1] << 16, h[2] | h[3] << 16);
+    *tf_ds_card_glw(reinterpret_cast<uint2*>((uint16_t*)p + i)) = make_uint2(h[0] | h[1] << 16, h[2] | h[3] << 16);
 }
 
 /* ---- the rotations and the epilogue (linear_common.cuh's order; compiled without contraction, fused ops as fmaf) ---- */
@@ -105,11 +105,12 @@ TF_FI void finish(const tf_ds_exl3_glayer& L, float (&v)[4], int lane, size_t ro
     if (L.rcos) {
         const int d0 = TF_DS_CARD_DENSE_BREAK == 6 ? col0 % L.rhd + 4 * lane : col % L.rhd, lo = L.rhd - L.rrd, hr = L.rrd >> 1;
         if (d0 >= lo) {
-            const int64_t p = ((const int64_t*)L.rpos)[row];
+            const int64_t p = *tf_ds_card_gl((const int64_t*)L.rpos + row);
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
                 const int j = (d0 + 2 * q - lo) >> 1;
-                const float cs = ((const float*)L.rcos)[p * hr + j], sn = ((const float*)L.rsin)[p * hr + j];
+                const float cs = *tf_ds_card_gl((const float*)L.rcos + p * hr + j);
+                const float sn = *tf_ds_card_gl((const float*)L.rsin + p * hr + j);
                 const float xe = bf16r(v[2 * q]), xo = bf16r(v[2 * q + 1]);
                 v[2 * q] = fmaf(xe, cs, -(xo * sn));
                 v[2 * q + 1] = fmaf(xe, sn, xo * cs);
@@ -133,7 +134,45 @@ template <int K2>
 __host__ __device__ constexpr int stream_end(int p) {
     return (K2 & 1) ? ((p + 1) * K2 - ((p + 1) & 1)) / 2 : (p + 1) * (K2 / 2);
 }
-/* The three words holding lane l's windows 8 l .. 8 l + 7, and the first window's bit offset in the first. */
+/* Direct gfx1201 wave32 WMMA B-fragment trellis windows (0 ds_bpermute shuffles).
+ * Lane l (col c = l & 15, half = l >> 4) owns K pairs:
+ *   half=0: (0,1), (2,3), (8,9), (10,11);  half=1: (4,5), (6,7), (12,13), (14,15) of column c.
+ * Tile format: p = 32*(c&7) + 8*q + 4*(c>>3) + 2*h gives col c, K row 8*h + 2*q (and p+1 is +1). */
+template <int K2>
+struct Gfx12LaneWin {
+    static constexpr int TW = 4 * K2;
+    static constexpr int D = stream_end<K2>(1) - stream_end<K2>(0);
+    int hi[4], lo[4], sh[4];
+    TF_FI explicit Gfx12LaneWin(int lane) {
+        const int c = lane & 15, half = lane >> 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int q = 2 * half + (i & 1);
+            const int h = i >> 1;
+            const int p0 = 32 * (c & 7) + 8 * q + 4 * (c >> 3) + 2 * h;
+            const int s = (stream_end<K2>(p0) - 16 + 128 * K2) % (128 * K2);
+            const int o = s & 31;
+            hi[i] = s >> 5;
+            lo[i] = o ? (hi[i] + 1) % TW : hi[i];
+            sh[i] = (32 - o) & 31;
+        }
+    }
+};
+template <int D>
+TF_FI uint32_t decode_pair_u32(uint32_t u) {
+    const uint32_t w0 = u >> 16;
+    const uint32_t w1 = __builtin_amdgcn_ubfe(u, 16 - D, 16);
+    return tf_ds_card_decode2_mul1(w0, w1, TF_DS_CARD_DENSE_BREAK == 1 ? 0x1eef1eeeu : 0x1eee1eeeu);
+}
+template <int K2>
+TF_FI tf_card_f16x8 decode_gfx12_b(const uint32_t* tp, const Gfx12LaneWin<K2>& w) {
+    uint32_t bv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        bv[i] = decode_pair_u32<Gfx12LaneWin<K2>::D>(__builtin_amdgcn_alignbit(tp[w.hi[i]], tp[w.lo[i]], w.sh[i]));
+    return __builtin_bit_cast(tf_card_f16x8, tf_card_u32x4{bv[0], bv[1], bv[2], bv[3]}); // bitcast-ok: gfx1201 wmma B pack
+}
+/* Kept for fill_gemm.cu compatibility until migrated. */
 struct LaneWords { int w0, w1, w2, off; };
 template <int K2>
 TF_FI LaneWords lane_words(int lane) {
@@ -178,8 +217,8 @@ TF_FI void mma16816_pair(float (&d0)[4], float (&d1)[4], const uint32_t (&a)[4],
  * MEMBAR.SC.GPU + CCTL.IVALL on sm_86, which drops the SM's L1 lines (tools/dsv41-cuda/dense/litmus.cu). */
 template <int K2, bool PAIR, typename Args>
 TF_FI void glinear_block(const Args& args, int* ctl) {
-    constexpr int TW = 4 * K2, PW = 2 * TW, RING = 2; /* double-buffered LDS staging per warp (replaces cp.async ring) */
-    __shared__ __align__(16) uint32_t ring[4][RING][PW];
+    constexpr int TW = 4 * K2, PW = 2 * TW; /* single-slot per-warp LDS staging + AS=1 global prefetch */
+    __shared__ __align__(16) uint32_t ring[4][PW];
     __shared__ int last;
     extern __shared__ __align__(16) float red[];
 
@@ -197,15 +236,15 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
     const tf_ds_exl3_glayer& L = args.l[li];
     const int M = args.M, N = L.N, SK = L.SK, NB = N >> 7;
     const int b = task - L.first, nb = b % NB, split = b / NB, col0 = nb * 128;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rc = lane & 15, half = lane >> 4;
     const int steps = (L.K >> 4) / SK, kt0 = split * steps;
     const int64_t stride_k = L.stride_k;
     const uint32_t* words = (const uint32_t*)L.T + nb * L.stride_nb + (int64_t)kt0 * stride_k + warp * PW + lane * 4;
-    const LaneWords lw = lane_words<K2>(lane);
+    const Gfx12LaneWin<K2> lw(lane);
     const int64_t step_bytes = stride_k * 4;
     const bool loads = lane < PW / 4;
     uint4 next_w = make_uint4(0u, 0u, 0u, 0u);
-    if (loads && steps > 0) next_w = *reinterpret_cast<const uint4*>(words);
+    if (loads && steps > 0) next_w = *tf_ds_card_gl(reinterpret_cast<const uint4*>(words));
     words = (const uint32_t*)((const char*)words + step_bytes);
 
     if constexpr (PAIR) {
@@ -221,45 +260,36 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
         }
     }
 
-    /* this lane's A words: rows g and g + 8, k = 2 t4, + 1 and 2 t4 + 8, + 9 of the k tile. Up to 8 rows the product's
-     * rows 8-15 are never stored: they repeat rows 0-7 instead of loading their own words */
-    const uint16_t* xh = (const uint16_t*)L.xh + kt0 * 16;
-    const uint32_t* x0 = (const uint32_t*)(xh + (size_t)min(g, M - 1) * L.ldx) + t4;
-    const uint32_t* x1 = (const uint32_t*)(xh + (size_t)min(g + 8, M - 1) * L.ldx) + t4;
-    float acc[2][2][4] = {};
-    const auto walk = [&](auto wide) {
-        for (int j = 0; j < steps; ++j) {
-            uint32_t a[4];
-            a[0] = *x0; a[2] = x0[4]; x0 += 8;
-            if constexpr (decltype(wide)::value) { a[1] = *x1; a[3] = x1[4]; x1 += 8; }
-            else { a[1] = a[0]; a[3] = a[2]; }
-            uint32_t* slot_p = ring[warp][j & (RING - 1)];
-            if (loads) *reinterpret_cast<uint4*>(slot_p + lane * 4) = next_w;
-            tf_ds_card_lds_fence();
-            if (loads && j + 1 < steps) next_w = *reinterpret_cast<const uint4*>(words);
-            words = (const uint32_t*)((const char*)words + step_bytes);
+    /* Native gfx1201 wave32 WMMA A/B/C layout: 0 A-shuffles, 0 B-shuffles, 0 C-shuffles, AS=1 global prefetch. */
+    const uint16_t* xrow = (const uint16_t*)L.xh + kt0 * 16 + (size_t)min(rc, M - 1) * L.ldx + 4 * half;
+    uint32_t* const slot_p = ring[warp];
+    tf_card_f32x8 acc[2] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+#pragma unroll 1
+    for (int j = 0; j < steps; ++j) {
+        const uint2 a_lo = *tf_ds_card_gl(reinterpret_cast<const uint2*>(xrow));
+        const uint2 a_hi = *tf_ds_card_gl(reinterpret_cast<const uint2*>(xrow + 8));
+        xrow += 16;
+        if (loads) *reinterpret_cast<uint4*>(slot_p + lane * 4) = next_w;
+        tf_ds_card_lds_fence();
+        if (loads && j + 1 < steps) next_w = *tf_ds_card_gl(reinterpret_cast<const uint4*>(words));
+        words = (const uint32_t*)((const char*)words + step_bytes);
+        const tf_card_f16x8 fa = __builtin_bit_cast(tf_card_f16x8, tf_card_u32x4{a_lo.x, a_lo.y, a_hi.x, a_hi.y}); // bitcast-ok: gfx1201 wmma A pack
+        const tf_card_f32x8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                uint32_t v[8], w[4];
-                const uint32_t* tp = slot_p + t * TW;
-                lane_states<K2>(tp[lw.w0], tp[lw.w1], tp[lw.w2], lw, v);
-#pragma unroll
-                for (int q = 0; q < 4; ++q) w[q] = decode2(v[2 * q], v[2 * q + 1]);
-                mma16816_pair(acc[t][0], acc[t][1], a, w);
-            }
-            tf_ds_card_lds_fence();
+        for (int t = 0; t < 2; ++t) {
+            const tf_card_f16x8 fb = decode_gfx12_b<K2>(slot_p + t * TW, lw);
+            acc[t] += __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa, fb, z);
         }
-    };
-    if (M > 8) walk(Bool<true>{});
-    else walk(Bool<false>{});
+    }
+    const int r_base = 8 * half;
 #pragma unroll
-    for (int t = 0; t < 2; ++t)
+    for (int t = 0; t < 2; ++t) {
+        const int col = warp * 32 + t * 16 + rc;
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int c = warp * 32 + t * 16 + h * 8 + 2 * t4;
-            if (g < M) *(float2*)(red + g * 128 + c) = make_float2(acc[t][h][0], acc[t][h][1]);
-            if (g + 8 < M) *(float2*)(red + (g + 8) * 128 + c) = make_float2(acc[t][h][2], acc[t][h][3]);
+        for (int r = 0; r < 8; ++r) {
+            if (r_base + r < M) red[(r_base + r) * 128 + col] = acc[t][r];
         }
+    }
     __syncthreads();
 #if TF_DS_CARD_DENSE_BREAK == 4
     if (M == 9) red[8 * 128 + threadIdx.x] = 0.f;
@@ -283,7 +313,7 @@ TF_FI void glinear_block(const Args& args, int* ctl) {
     float* Z = (float*)L.Z;
     int* counters = (int*)L.counters;
     for (int r = warp; r < M; r += 4)
-        *(float4*)(Z + ((size_t)split * M + r) * N + col0 + 4 * lane) = *(const float4*)(red + r * 128 + 4 * lane);
+        *tf_ds_card_glw(reinterpret_cast<float4*>(Z + ((size_t)split * M + r) * N + col0 + 4 * lane)) = *(const float4*)(red + r * 128 + 4 * lane);
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(counters + nb, 1) == SK - 1;

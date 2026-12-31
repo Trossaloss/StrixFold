@@ -33,8 +33,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_ca
     __shared__ int ok_s[KB];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, r = blockIdx.x, kb = blockIdx.z;
     const int hg = w >> 2, quarter = w & 3;    // heads 16 hg .., values 128 quarter ..
-    const int g = lane >> 2, q = lane & 3;     // mma fragment coordinates
-    const int mr = lane & 7, mm = lane >> 3;   // ldmatrix: row and matrix
+    const int rc = lane & 15, half = lane >> 4; // native gfx1201 wave32 WMMA coordinates
     const int key = tid >> 4, col = tid & 15;  // staging: keys key, key + 16 and a sixteenth of their bytes
     const bool picks = kb >= WIN / KB;
 
@@ -43,43 +42,50 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_ca
     uint32_t scl[2];
     bool ok[2];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) qv[i] = qg[i * 256 + tid];
+    for (int i = 0; i < 8; ++i) qv[i] = *tf_ds_card_gl(&qg[i * 256 + tid]);
     if (!picks) {
-        const int64_t p = gp<const int64_t>(a.pos)[r], base = a.rbase ? gp<const int64_t>(a.rbase)[r] : 0;
+        const int64_t p = *tf_ds_card_gl(gp<const int64_t>(a.pos) + r), base = a.rbase ? *tf_ds_card_gl(gp<const int64_t>(a.rbase) + r) : 0;
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int back = WIN - 1 - (kb * KB + 16 * u + key);
             ok[u] = p >= back;
             const uint4* src = gp<const uint4>(a.ring) + (ok[u] ? ring_row(p, back, a.ring_size) + base : 0) * 64 + col;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) win[u][i] = ok[u] ? src[16 * i] : make_uint4(0, 0, 0, 0);
+            for (int i = 0; i < 4; ++i) {
+                if (ok[u]) win[u][i] = *tf_ds_card_gl(&src[16 * i]);
+                else win[u][i] = make_uint4(0, 0, 0, 0);
+            }
         }
     } else {
-        const int64_t base = a.cbase ? gp<const int64_t>(a.cbase)[r] : 0;
+        const int64_t base = a.cbase ? *tf_ds_card_gl(gp<const int64_t>(a.cbase) + r) : 0;
         const int64_t* ix = gp<const int64_t>(a.idx) + (int64_t)r * a.n_idx;
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int t = kb * KB - WIN + 16 * u + key;
-            const int64_t i = t < a.n_idx ? ix[t] : -1;
+            const int64_t i = t < a.n_idx ? *tf_ds_card_gl(&ix[t]) : -1;
             ok[u] = i >= 0;
             code[u] = make_uint4(0, 0, 0, 0);
             scl[u] = 0;
             if (ok[u]) {
-                code[u] = gp<const uint4>(a.codes)[(i + base) * 16 + col];
+                code[u] = *tf_ds_card_gl(gp<const uint4>(a.codes) + (i + base) * 16 + col);
                 const uint8_t* s = gp<const uint8_t>(a.scales) + (i + base) * 32 + col;
-                scl[u] = (uint32_t)s[0] | ((uint32_t)s[16] << 8);
+                scl[u] = (uint32_t)*tf_ds_card_gl(&s[0]) | ((uint32_t)*tf_ds_card_gl(&s[16]) << 8);
             }
         }
     }
-    // the queries through shared memory into A fragments
-    uint32_t qf[8][4];
+    // the queries through shared memory directly into native gfx1201 WMMA A fragments (0 shuffles)
+    tf_card_s16x8 qf[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) reinterpret_cast<uint4*>(kc[i * 4 + (tid >> 6)])[tid & 63] = qv[i];
     __syncthreads();
     {
-        const uint32_t* src = &kc[hg * 16 + mr + 8 * (mm & 1)][quarter * 64 + 4 * (mm >> 1)];
+        const uint32_t* qrow = &kc[hg * 16 + rc][quarter * 64 + 2 * half];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) ldm(qf[k], src + 8 * k);
+        for (int k = 0; k < 8; ++k) {
+            const uint2 lo = *reinterpret_cast<const uint2*>(qrow + 8 * k);
+            const uint2 hi = *reinterpret_cast<const uint2*>(qrow + 8 * k + 4);
+            qf[k] = __builtin_bit_cast(tf_card_s16x8, tf_card_u32x4{lo.x, lo.y, hi.x, hi.y}); // bitcast-ok: gfx1201 wmma A pack
+        }
     }
     __syncthreads();
 #pragma unroll
@@ -105,28 +111,33 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_ca
         }
     }
     __syncthreads();
-    float s[4][4];
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[n][i] = 0.f;
+    tf_card_f32x8 s0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    tf_card_f32x8 s1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     {
-        const uint32_t* kp = &kc[mr + 8 * (mm >> 1)][quarter * 64 + 4 * (mm & 1)];
+        const uint32_t* k0 = &kc[rc][quarter * 64 + 2 * half];
+        const uint32_t* k1 = &kc[16 + rc][quarter * 64 + 2 * half];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            uint32_t b[4], d[4];
-            ldm(b, kp + 8 * k);
-            ldm(d, kp + 16 * KW + 8 * k);
-            mma_pair(s[0], s[1], qf[k], b);
-            mma_pair(s[2], s[3], qf[k], d);
+            const uint2 b0_lo = *reinterpret_cast<const uint2*>(k0 + 8 * k);
+            const uint2 b0_hi = *reinterpret_cast<const uint2*>(k0 + 8 * k + 4);
+            const tf_card_s16x8 kb0 = __builtin_bit_cast(tf_card_s16x8, tf_card_u32x4{b0_lo.x, b0_lo.y, b0_hi.x, b0_hi.y}); // bitcast-ok: gfx1201 wmma B pack
+            const tf_card_f32x8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            s0 += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qf[k], kb0, z);
+
+            const uint2 b1_lo = *reinterpret_cast<const uint2*>(k1 + 8 * k);
+            const uint2 b1_hi = *reinterpret_cast<const uint2*>(k1 + 8 * k + 4);
+            const tf_card_s16x8 kb1 = __builtin_bit_cast(tf_card_s16x8, tf_card_u32x4{b1_lo.x, b1_lo.y, b1_hi.x, b1_hi.y}); // bitcast-ok: gfx1201 wmma B pack
+            s1 += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qf[k], kb1, z);
         }
     }
     __syncthreads();
-    float2* sp = reinterpret_cast<float2*>(kc);  // [4 quarters][32 heads][16 key pairs], over the keys
+    float* spf = reinterpret_cast<float*>(kc);  // [4 quarters][32 heads][32 keys], over the keys
+    float2* sp = reinterpret_cast<float2*>(kc);
 #pragma unroll
-    for (int n = 0; n < 4; ++n) {
-        sp[(quarter * 32 + hg * 16 + g) * 16 + 4 * n + q] = make_float2(s[n][0], s[n][1]);
-        sp[(quarter * 32 + hg * 16 + g + 8) * 16 + 4 * n + q] = make_float2(s[n][2], s[n][3]);
+    for (int r_i = 0; r_i < 8; ++r_i) {
+        const int row_base = (quarter * 32 + hg * 16 + 8 * half + r_i) * 32;
+        spf[row_base + rc] = s0[r_i];
+        spf[row_base + 16 + rc] = s1[r_i];
     }
     __syncthreads();
     const int h = tid >> 3, e = 2 * (tid & 7);
@@ -153,8 +164,8 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_score(tf_ds_ca
 #pragma unroll
     for (int x = 1; x < 8; x <<= 1) l = __fadd_rn(l, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, l, x));
     const int64_t hr = (int64_t)r * a.heads + blockIdx.y * 32 + h;
-    gp<uint2>(a.scores)[hr * 160 + kb * (KB / 4) + (tid & 7)] = make_uint2(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]));
-    if ((tid & 7) == 0) scratch_ml(a, hr)[kb] = make_float2(m, l);
+    *tf_ds_card_glw(&gp<uint2>(a.scores)[hr * 160 + kb * (KB / 4) + (tid & 7)]) = make_uint2(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]));
+    if ((tid & 7) == 0) *tf_ds_card_glw(&scratch_ml(a, hr)[kb]) = make_float2(m, l);
 }
 
 // (row r, 16 heads, 128 of the 512 values): m = max m_b, o = bf16(sum_b exp(m_b - m) P_b V_b / (sum_b exp(m_b - m) l_b +
@@ -167,66 +178,75 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
     __shared__ __align__(16) uint32_t vc[2][KB][VW];  // two blocks of keys' 128 values
     __shared__ float al_s[16][MAXB], l_s[16];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, r = blockIdx.x, part = blockIdx.z;
-    const int g = lane >> 2, q = lane & 3, mr = lane & 7, mm = lane >> 3;
+    const int rc = lane & 15, half = lane >> 4;
     const int h = tid >> 4, hl = tid & 15;   // P, m, l: a head and a sixteenth of its keys
     const int key = tid >> 3, c8 = tid & 7;  // staging: a key and an eighth of its 128 values
     const int64_t h0 = (int64_t)r * a.heads + blockIdx.y * 16;
     const int blocks = WIN / KB + (a.n_idx + KB - 1) / KB, nib = part & 2 ? 4 : 0;
 
-    uint4 win[4][2];
-    int32_t row[MAXB];  // the picks' ids (below 2^31)
-    uint4 pv[MAXB / 4];
-    uint4 code[MAXB];   // 16 code bytes: the values are their low (parts 0, 1) or high nibbles
-    uint32_t scl[MAXB];
-    {
-        const int64_t p = gp<const int64_t>(a.pos)[r], base = a.rbase ? gp<const int64_t>(a.rbase)[r] : 0;
+    const int64_t p_row = *tf_ds_card_gl(gp<const int64_t>(a.pos) + r), r_base = a.rbase ? *tf_ds_card_gl(gp<const int64_t>(a.rbase) + r) : 0;
+    // Write P directly into LDS pc[h] before prefetching keys so pv[5] (20 VGPRs) is never live alongside key buffers.
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const int back = WIN - 1 - key - b * KB;
-            const bool ok = p >= back;
-            const uint4* src = gp<const uint4>(a.ring) + (ok ? ring_row(p, back, a.ring_size) + base : 0) * 64 + part * 16 + c8;
-            win[b][0] = ok ? src[0] : make_uint4(0, 0, 0, 0);
-            win[b][1] = ok ? src[8] : make_uint4(0, 0, 0, 0);
+    for (int i = 0; i < MAXB / 4; ++i) {
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (i * 4 + (hl >> 2) < blocks) v = *tf_ds_card_gl(gp<const uint4>(a.scores) + (h0 + h) * 80 + 16 * i + hl);
+        reinterpret_cast<uint4*>(pc[h])[16 * i + hl] = v;
+    }
+    uint4 win_n0 = make_uint4(0, 0, 0, 0), win_n1 = make_uint4(0, 0, 0, 0);
+    uint4 code0 = make_uint4(0, 0, 0, 0), code1 = make_uint4(0, 0, 0, 0);
+    uint32_t scl0 = 0, scl1 = 0;
+    auto fetch_win = [&](int b) {
+        const int back = WIN - 1 - key - b * KB;
+        const bool ok = p_row >= back;
+        const uint4* src = gp<const uint4>(a.ring) + (ok ? ring_row(p_row, back, a.ring_size) + r_base : 0) * 64 + part * 16 + c8;
+        if (ok) {
+            win_n0 = *tf_ds_card_gl(&src[0]);
+            win_n1 = *tf_ds_card_gl(&src[8]);
+        } else {
+            win_n0 = make_uint4(0, 0, 0, 0);
+            win_n1 = make_uint4(0, 0, 0, 0);
         }
-    }
-#pragma unroll
-    for (int b = 4; b < MAXB; ++b) {
-        const int t = (b - 4) * KB + key;
-        row[b] = t < a.n_idx ? (int32_t)gp<const int64_t>(a.idx)[(int64_t)r * a.n_idx + t] : -1;
-    }
-#pragma unroll
-    for (int i = 0; i < MAXB / 4; ++i) pv[i] = i * 4 + (hl >> 2) < blocks ? gp<const uint4>(a.scores)[(h0 + h) * 80 + 16 * i + hl] : make_uint4(0, 0, 0, 0);
+    };
+    fetch_win(0);
     const float2* ml = scratch_ml(a, h0 + h);
-    const float2 none = make_float2(-0x1.fffffep+127f, 0.f), ml0 = hl < blocks ? ml[hl] : none, ml1 = hl + 16 < blocks ? ml[hl + 16] : none;
-    const float sink = gp<const float>(a.sink)[blockIdx.y * 16 + h];
-    const int64_t cb = a.cbase && a.n_idx ? gp<const int64_t>(a.cbase)[r] : 0;
+    const float2 none = make_float2(-0x1.fffffep+127f, 0.f);
+    float2 ml0 = none, ml1 = none;
+    if (hl < blocks) ml0 = *tf_ds_card_gl(&ml[hl]);
+    if (hl + 16 < blocks) ml1 = *tf_ds_card_gl(&ml[hl + 16]);
+    const float sink = *tf_ds_card_gl(gp<const float>(a.sink) + blockIdx.y * 16 + h);
+    const int64_t cb = a.cbase && a.n_idx ? *tf_ds_card_gl(gp<const int64_t>(a.cbase) + r) : 0;
+    const int64_t* ix = gp<const int64_t>(a.idx) + (int64_t)r * a.n_idx;
     auto fetch = [&](int b) {
-        code[b] = make_uint4(0, 0, 0, 0);
-        scl[b] = 0;
-        if (row[b] >= 0) {
-            code[b] = gp<const uint4>(a.codes)[(row[b] + cb) * 16 + (part & 1) * 8 + c8];
-            scl[b] = gp<const uint8_t>(a.scales)[(row[b] + cb) * 32 + part * 8 + c8];
+        const int t = (b - 4) * KB + key;
+        const int32_t rid = t < a.n_idx ? (int32_t)*tf_ds_card_gl(&ix[t]) : -1;
+        uint4 cd = make_uint4(0, 0, 0, 0);
+        uint32_t sc = 0;
+        if (rid >= 0) {
+            cd = *tf_ds_card_gl(gp<const uint4>(a.codes) + (rid + cb) * 16 + (part & 1) * 8 + c8);
+            sc = *tf_ds_card_gl(gp<const uint8_t>(a.scales) + (rid + cb) * 32 + part * 8 + c8);
         }
+        if (b & 1) { code1 = cd; scl1 = sc; }
+        else { code0 = cd; scl0 = sc; }
     };
     auto stage = [&](int b) {
         uint32_t* dst = vc[b & 1][key];
         if (b < 4) {
-            reinterpret_cast<uint4*>(dst)[c8] = win[b & 3][0];
-            reinterpret_cast<uint4*>(dst)[c8 + 8] = win[b & 3][1];
+            reinterpret_cast<uint4*>(dst)[c8] = win_n0;
+            reinterpret_cast<uint4*>(dst)[c8 + 8] = win_n1;
             return;
         }
-        const Fp4Table tab(scl[b]);
-        const uint32_t cw[4] = {code[b].x, code[b].y, code[b].z, code[b].w};
+        const uint4 cd = (b & 1) ? code1 : code0;
+        const uint32_t sc = (b & 1) ? scl1 : scl0;
+        const Fp4Table tab(sc);
+        const uint32_t cw[4] = {cd.x, cd.y, cd.z, cd.w};
         uint32_t o[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) tab.four(cw[i] >> nib, o[2 * i], o[2 * i + 1]);
         reinterpret_cast<uint4*>(dst)[2 * c8] = make_uint4(o[0], o[1], o[2], o[3]);
         reinterpret_cast<uint4*>(dst)[2 * c8 + 1] = make_uint4(o[4], o[5], o[6], o[7]);
     };
-#pragma unroll
-    for (int b = 4; b < 4 + AHEAD; ++b) fetch(b);
-#pragma unroll
-    for (int i = 0; i < MAXB / 4; ++i) reinterpret_cast<uint4*>(pc[h])[16 * i + hl] = pv[i];
+    if (4 < blocks) fetch(4);
+    if (5 < blocks) fetch(5);
     {
         float m = fmaxf(ml0.x, ml1.x);
 #pragma unroll
@@ -242,51 +262,53 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
         if (hl == 0) l_s[h] = __fadd_rn(l, expf(__fsub_rn(sink, m)));
     }
     stage(0);
+    if (1 < blocks) fetch_win(1);
     __syncthreads();
-    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    tf_card_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    constexpr int VS = VW * 2;
+#pragma unroll 1
+    for (int b = 0; b < blocks; ++b) {
+        const bool more = b + 1 < blocks;
+        // warps w and w + 4 share a tensor core: one unpacks the next keys first while the other multiplies
+        if (more && (w & 4)) stage(b + 1);
+        tf_card_f32x8 t = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int b = 0; b < MAXB; ++b) {
-        if (b < blocks) {
-            const bool more = b + 1 < MAXB && b + 1 < blocks;
-            // warps w and w + 4 share a tensor core: one unpacks the next keys first while the other multiplies
-            if (more && (w & 4)) stage(b + 1);
-            float t[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                uint32_t pf[4], v[4];
-                ldm(pf, &pc[mr + 8 * (mm & 1)][b * 16 + k * 8 + 4 * (mm >> 1)]);
-                ldm_t(v, &vc[b & 1][16 * k + mr + 8 * (mm & 1)][w * 8 + 4 * (mm >> 1)]);
-                mma_pair(t[0], t[1], pf, v);
-            }
-            if (more && !(w & 4)) stage(b + 1);
-            const float a0 = al_s[g][b], a1 = al_s[g + 8][b];
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                acc[j][0] = __fmaf_rn(t[j][0], a0, acc[j][0]);
-                acc[j][1] = __fmaf_rn(t[j][1], a0, acc[j][1]);
-                acc[j][2] = __fmaf_rn(t[j][2], a1, acc[j][2]);
-                acc[j][3] = __fmaf_rn(t[j][3], a1, acc[j][3]);
-            }
-            if (b + 1 + AHEAD < MAXB && b + 1 >= 4) fetch(b + 1 + AHEAD);
-            __syncthreads();
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t* pp = &pc[rc][b * 16 + k * 8 + 2 * half];
+            const uint2 p_lo = *reinterpret_cast<const uint2*>(pp);
+            const uint2 p_hi = *reinterpret_cast<const uint2*>(pp + 4);
+            const tf_card_s16x8 pf = __builtin_bit_cast(tf_card_s16x8, tf_card_u32x4{p_lo.x, p_lo.y, p_hi.x, p_hi.y}); // bitcast-ok: gfx1201 wmma A pack
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vc[b & 1][16 * k + 4 * half][0]) + w * 16 + rc;
+            const tf_card_s16x8 vf = {
+                (short)vp[0 * VS], (short)vp[1 * VS], (short)vp[2 * VS], (short)vp[3 * VS],
+                (short)vp[8 * VS], (short)vp[9 * VS], (short)vp[10 * VS], (short)vp[11 * VS],
+            };
+            const tf_card_f32x8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            t += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf, vf, z);
         }
+        if (more && !(w & 4)) stage(b + 1);
+#pragma unroll
+        for (int r_i = 0; r_i < 8; ++r_i) acc[r_i] = __fmaf_rn(t[r_i], al_s[8 * half + r_i][b], acc[r_i]);
+        if (b + 2 < 4 && b + 2 < blocks) fetch_win(b + 2);
+        else if (b + 3 < blocks && b + 1 >= 4) fetch(b + 3);
+        __syncthreads();
     }
     // the rows through shared memory: from 16 values of 16 heads a warp to 128 values of two heads
     uint32_t* ex = &vc[0][0][0];
-    const float l0 = l_s[g], l1 = l_s[g + 8];
+    uint16_t* ex16 = reinterpret_cast<uint16_t*>(ex);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        ex[g * 64 + w * 8 + 4 * j + q] = pack_bf16(__fdiv_rn(acc[j][0], l0), __fdiv_rn(acc[j][1], l0));
-        ex[(g + 8) * 64 + w * 8 + 4 * j + q] = pack_bf16(__fdiv_rn(acc[j][2], l1), __fdiv_rn(acc[j][3], l1));
+    for (int r_i = 0; r_i < 8; ++r_i) {
+        const int hh = 8 * half + r_i;
+        ex16[hh * 128 + w * 16 + rc] = (uint16_t)bf16_bits(__fdiv_rn(acc[r_i], l_s[hh]));
     }
     __syncthreads();
     const bool rot = a.flags & 1, roped = rot && part == 3 && lane >= 16;
     const int64_t at = (int64_t)(part * 32 + lane);
     float2 cs = make_float2(1.f, 1.f), sn = make_float2(0.f, 0.f);
     if (roped) {
-        const int64_t t = gp<const int64_t>(a.pos)[r] * 16 + lane - 16;
-        cs = gp<const float2>(a.cos)[t];
-        sn = gp<const float2>(a.sin)[t];
+        const int64_t t = *tf_ds_card_gl(gp<const int64_t>(a.pos) + r) * 16 + lane - 16;
+        cs = *tf_ds_card_gl(gp<const float2>(a.cos) + t);
+        sn = *tf_ds_card_gl(gp<const float2>(a.sin) + t);
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -297,19 +319,19 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_card_attn_value(tf_ds_ca
             rope_pair(y[0], y[1], cs.x, -sn.x);
             rope_pair(y[2], y[3], cs.y, -sn.y);
         }
-        gp<uint2>(a.out)[(h0 + hh) * 128 + at] = make_uint2(pack_bf16(y[0], y[1]), pack_bf16(y[2], y[3]));
+        *tf_ds_card_glw(&gp<uint2>(a.out)[(h0 + hh) * 128 + at]) = make_uint2(pack_bf16(y[0], y[1]), pack_bf16(y[2], y[3]));
         if (rot) {
-            const uint2 z = gp<const uint2>(a.suh)[(int64_t)head * 128 + at];
+            const uint2 z = *tf_ds_card_gl(gp<const uint2>(a.suh) + (int64_t)head * 128 + at);
             const float su[4] = {lo_f16(z.x), hi_f16(z.x), lo_f16(z.y), hi_f16(z.y)};
             rot128(y, su, lane);
-            gp<uint2>(a.xh)[(((int64_t)(head / a.gh) * a.rows + r) * a.gh + head % a.gh) * 128 + at] = make_uint2(pack_f16(y[0], y[1]), pack_f16(y[2], y[3]));
+            *tf_ds_card_glw(&gp<uint2>(a.xh)[(((int64_t)(head / a.gh) * a.rows + r) * a.gh + head % a.gh) * 128 + at]) = make_uint2(pack_f16(y[0], y[1]), pack_f16(y[2], y[3]));
         }
     }
 }
 
 // Four consecutive bf16 / fp16 values
 TF_FN void load4_bf16(const uint2* p, float (&v)[4]) {
-    const uint2 u = *p;
+    const uint2 u = *tf_ds_card_gl(p);
     v[0] = lo_bf16(u.x); v[1] = hi_bf16(u.x); v[2] = lo_bf16(u.y); v[3] = hi_bf16(u.y);
 }
 TF_FN uint2 pack4_bf16(const float (&v)[4]) { return make_uint2(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3])); }

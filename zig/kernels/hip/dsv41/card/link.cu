@@ -7,6 +7,9 @@
 template <class T> static __device__ __forceinline__ T* gp(uint64_t a) { return reinterpret_cast<T*>(a); }
 static __device__ __forceinline__ uint32_t peek(uint64_t a) { return tf_ds_card_ld_sys_u32(a); }
 static __device__ __forceinline__ uint64_t clock_ns() { return tf_ds_card_clock_ns(); }
+static __device__ __forceinline__ uint32_t round_epoch(uint64_t slab, uint32_t arg_epoch) {
+    return arg_epoch ? arg_epoch : peek(slab + TF_DS_CARD_DESC_OFF);
+}
 static __device__ __forceinline__ bool any_fault(uint64_t slab) {
     uint32_t w = 0;
     for (int i = 0; i < 4; ++i) w |= peek(slab + TF_DS_CARD_FAULT_OFF + 64 * i);
@@ -14,11 +17,11 @@ static __device__ __forceinline__ bool any_fault(uint64_t slab) {
 }
 
 // `failed` and the card's line, by the first poll that ends without its flag; a fault the host put on that line stays
-static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t state, uint32_t why) {
+static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t epoch, uint32_t state, uint32_t why) {
     if (atomicCAS(&gp<tf_ds_card_link_state>(a.state)->failed, 0u, state) != 0) return;
     const uint64_t line = a.slab + TF_DS_CARD_FAULT_OFF + 64 * (TF_DS_CARD_BY_CARD - 1);
     if (peek(line + offsetof(tf_ds_card_slab_fault, why))) return;
-    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = a.epoch;
+    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = epoch;
     __threadfence_system();
     *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, why)) = (a.fault & ~255u) | why;
     __threadfence_system();
@@ -27,19 +30,21 @@ static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t state, ui
 // thread 0's: whether the flag came up in time
 static __device__ bool wait_flag(const tf_ds_card_poll_args& a) {
     if (*(volatile uint32_t*)&gp<tf_ds_card_link_state>(a.state)->failed) return false;
+    const uint32_t epoch = round_epoch(a.slab, a.epoch);
     const uint64_t t0 = clock_ns();
     for (uint32_t turn = 1;; ++turn) {
-        if (tf_ds_card_reached(peek(a.slab + a.flag), a.epoch)) {
+        if (tf_ds_card_reached(peek(a.slab + a.flag), epoch)) {
             __threadfence_system();
             return true;
         }
         if (turn % TF_DS_CARD_POLL_TURNS == 0 && any_fault(a.slab)) {
-            give_up(a, 2, TF_DS_CARD_WHY_STOPPED);
+            give_up(a, epoch, 2, TF_DS_CARD_WHY_STOPPED);
             return false;
         }
         if (clock_ns() - t0 > a.wait_ns) break;
+        __builtin_amdgcn_s_sleep(8);
     }
-    give_up(a, 1, TF_DS_CARD_WHY_TIMEOUT);
+    give_up(a, epoch, 1, TF_DS_CARD_WHY_TIMEOUT);
     return false;
 }
 
@@ -54,7 +59,8 @@ KERNEL tf_ds_card_poll(const tf_ds_card_poll_args a) {
 }
 
 template <class T> static __device__ __forceinline__ void copy_part(uint64_t dst, uint64_t src, uint32_t bytes) {
-    for (uint32_t i = blockIdx.x * TF_DS_CARD_LINK_BLOCK + threadIdx.x; i < bytes / sizeof(T); i += gridDim.x * TF_DS_CARD_LINK_BLOCK) gp<T>(dst)[i] = gp<const T>(src)[i];
+    for (uint32_t i = blockIdx.x * TF_DS_CARD_LINK_BLOCK + threadIdx.x; i < bytes / sizeof(T); i += gridDim.x * TF_DS_CARD_LINK_BLOCK)
+        *tf_ds_card_glw(gp<T>(dst) + i) = *tf_ds_card_gl(gp<const T>(src) + i);
 }
 
 KERNEL tf_ds_card_publish(const tf_ds_card_publish_args a) {
@@ -76,8 +82,8 @@ KERNEL tf_ds_card_publish(const tf_ds_card_publish_args a) {
         st->done[a.group] = 0;
         __threadfence_system();
     }
-    *gp<volatile uint32_t>(a.slab + a.flag) = a.epoch;
-    __threadfence_system();
+    const uint32_t epoch = round_epoch(a.slab, a.epoch);
+    tf_ds_card_st_sys_u32(a.slab + a.flag, epoch);
 }
 
 KERNEL tf_ds_card_spans(const tf_ds_card_spans_args a) {
@@ -96,4 +102,28 @@ KERNEL tf_ds_card_spans(const tf_ds_card_spans_args a) {
         for (uint64_t j = threadIdx.x; j < n / 4; j += TF_DS_CARD_LINK_BLOCK) gp<uint32_t>(s.dst + from)[j] = gp<const uint32_t>(s.src + from)[j];
     }
     __threadfence_system();
+}
+
+// Device-side inter-stream KV-ready fence for independent per-stream HIP graphs (zero PCIe atomics, epoch-tagged).
+extern "C" __global__ __launch_bounds__(32) void tf_ds_card_mark_kv(uint64_t slab, uint64_t flag_ptr) {
+    if (threadIdx.x != 0) return;
+    __threadfence();
+    const uint32_t epoch = peek(slab + TF_DS_CARD_DESC_OFF);
+    __hip_atomic_store(gp<uint32_t>(flag_ptr), epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+extern "C" __global__ __launch_bounds__(32) void tf_ds_card_wait_kv(uint64_t slab, uint64_t state, uint64_t flag_ptr, uint64_t wait_ns) {
+    if (threadIdx.x != 0) return;
+    if (*(volatile uint32_t*)&gp<tf_ds_card_link_state>(state)->failed) return;
+    const uint32_t epoch = peek(slab + TF_DS_CARD_DESC_OFF);
+    const uint64_t t0 = clock_ns();
+    for (uint32_t turn = 1;; ++turn) {
+        if (tf_ds_card_reached(__hip_atomic_load(gp<uint32_t>(flag_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT), epoch)) {
+            __threadfence();
+            return;
+        }
+        if (turn % TF_DS_CARD_POLL_TURNS == 0 && any_fault(slab)) return;
+        if (clock_ns() - t0 > wait_ns) return;
+        __builtin_amdgcn_s_sleep(1);
+    }
 }

@@ -26,6 +26,16 @@ static __device__ __forceinline__ uint64_t tf_ds_card_clock_ns() {
     return (uint64_t)wall_clock64() * TF_DS_CARD_WALL_TICK_NS;
 }
 
+// Global address-space (AS=1) casts: prevents flat_load/flat_store from entangling with s_wait_dscnt (LDS counter).
+template <class T>
+static __device__ __forceinline__ const __attribute__((address_space(1))) T* tf_ds_card_gl(const T* p) {
+    return (const __attribute__((address_space(1))) T*)p;
+}
+template <class T>
+static __device__ __forceinline__ __attribute__((address_space(1))) T* tf_ds_card_glw(T* p) {
+    return (__attribute__((address_space(1))) T*)p;
+}
+
 // System-scope relaxed load / release store for host-mapped PCIe/TB3 slab flags (matches helper_hot.hip).
 static __device__ __forceinline__ uint32_t tf_ds_card_ld_sys_u32(uint64_t addr) {
     return __hip_atomic_load(reinterpret_cast<uint32_t*>(addr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -65,20 +75,19 @@ static __device__ __forceinline__ uint16_t tf_ds_card_f32_to_f16_rn(float f) {
     return __half_as_ushort(__float2half_rn(f));
 }
 
-// Exact PTX prmt.b32 generic mode: nibble k selects byte (n & 7) of (hi:lo); if bit 3 (n & 8) is set,
-// sign-extends bit 7 of that selected byte (0xFF or 0x00). Fast-paths to single __byte_perm when bit 3 is clear.
+// Exact PTX prmt.b32 generic mode using native AMDGPU v_perm_b32 (__builtin_amdgcn_perm) — zero scratch memory.
+// Nibble k selects byte (n & 7) of (hi:lo); if bit 3 (n & 8) is set, sign-extends bit 7 of that selected byte (0xFF/0x00).
 static __device__ __forceinline__ uint32_t tf_ds_card_prmt(uint32_t lo, uint32_t hi, uint32_t sel) {
-    const uint32_t raw = __byte_perm(lo, hi, sel & 0x7777u);
-    if ((sel & 0x8888u) == 0u) return raw;
-    uint32_t out = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const uint32_t n = (sel >> (4 * k)) & 0xFu;
-        uint32_t b = (raw >> (8 * k)) & 0xFFu;
-        if (n & 8u) b = (b & 0x80u) ? 0xFFu : 0x00u;
-        out |= b << (8 * k);
-    }
-    return out;
+    const uint32_t s = sel & 0x7777u;
+    const uint32_t bsel = (s & 0x000Fu) | ((s & 0x00F0u) << 4) | ((s & 0x0F00u) << 8) | ((s & 0xF000u) << 12);
+    const uint32_t raw = __builtin_amdgcn_perm(hi, lo, bsel);
+    if (__builtin_constant_p(sel) && (sel & 0x8888u) == 0u) return raw;
+    const uint32_t e = sel & 0x8888u;
+    const uint32_t ones = ((e >> 3) & 0x00000001u) | ((e << 1) & 0x00000100u)
+                        | ((e << 5) & 0x00010000u) | ((e << 9) & 0x01000000u);
+    const uint32_t ext_mask = ones * 0xFFu;
+    const uint32_t sign_bytes = ((raw & 0x80808080u) >> 7) * 0xFFu;
+    return (raw & ~ext_mask) | (sign_bytes & ext_mask);
 }
 
 static __device__ __forceinline__ int32_t tf_ds_card_dp4a(int32_t a, int32_t b, int32_t c) {

@@ -147,30 +147,43 @@ __device__ __forceinline__ void route_row(const float* S, const float* bias, int
     float sc[4 * J];
     int32_t key[4 * J];
     float lg[J][4] = {};
-    float4 v[KS ? KS : 1][J];                                  // every load issued before the first sum
+    constexpr int TOT = KS ? KS : 1;
+    constexpr int CH = KS ? 4 : 1;
+#pragma unroll 1
+    for (int c0 = 0; c0 < TOT; c0 += CH) {
+        float4 v[CH][J];
 #pragma unroll
-    for (int c = 0; c < (KS ? KS : 1); ++c)
+        for (int dc = 0; dc < CH; ++dc)
 #pragma unroll
-        for (int j = 0; j < J; ++j) v[c][j] = ld_cg(reinterpret_cast<const float4*>(S + c * NE + 4 * (lane + 32 * j)));
+            for (int j = 0; j < J; ++j) {
+                if constexpr (KS == 0)
+                    v[dc][j] = *tf_ds_card_gl(reinterpret_cast<const float4*>(S + (c0 + dc) * NE + 4 * (lane + 32 * j)));
+                else
+                    v[dc][j] = ld_cg(reinterpret_cast<const float4*>(S + (c0 + dc) * NE + 4 * (lane + 32 * j)));
+            }
 #pragma unroll
-    for (int c = 0; c < (KS ? KS : 1); ++c)
+        for (int dc = 0; dc < CH; ++dc)
 #pragma unroll
-        for (int j = 0; j < J; ++j) {
-            lg[j][0] += v[c][j].x;
-            lg[j][1] += v[c][j].y;
-            lg[j][2] += v[c][j].z;
-            lg[j][3] += v[c][j].w;
-        }
+            for (int j = 0; j < J; ++j) {
+                lg[j][0] += v[dc][j].x;
+                lg[j][1] += v[dc][j].y;
+                lg[j][2] += v[dc][j].z;
+                lg[j][3] += v[dc][j].w;
+            }
+    }
 #pragma unroll
-    for (int j = 0; j < J; ++j)
+    for (int j = 0; j < J; ++j) {
+        const float4 b4 = *tf_ds_card_gl(reinterpret_cast<const float4*>(bias + 4 * (lane + 32 * j)));
+        const float bv[4] = {b4.x, b4.y, b4.z, b4.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float s = sqrt_softplus(lg[j][i]);
             sc[4 * j + i] = s;
-            const float v = s + bias[4 * (lane + 32 * j) + i];
+            const float v = s + bv[i];
             const int32_t b = __float_as_int(v + 0.0f);       // ordered as signed integers; retired and NaN: INT_MIN
             key[4 * j + i] = v == v ? (b < 0 ? b ^ 0x7fffffff : b) : INT32_MIN;
         }
+    }
     float tot = 0.f, my_w = 1.f;
     int my_pick = shared_id;
     for (int k = 0; k < topk; ++k) {
@@ -233,10 +246,10 @@ __device__ __forceinline__ void gemv_rows(const tf_ds_card_gate_logits_args& a) 
     float sum[RB] = {};
     for (int j = tid; j < D / 8; j += 128) {
         // every row's load issued before the first use: a branch a row would wait for them one by one
-        const uint4 wq = w8[j];
+        const uint4 wq = *tf_ds_card_gl(&w8[j]);
         uint4 xq[RB];
 #pragma unroll
-        for (int r = 0; r < RB; ++r) xq[r] = x8[(r < R ? r : 0) * xs8 + j];
+        for (int r = 0; r < RB; ++r) xq[r] = *tf_ds_card_gl(&x8[(r < R ? r : 0) * xs8 + j]);
         const uint32_t wu[4] = {wq.x, wq.y, wq.z, wq.w};
 #pragma unroll
         for (int r = 0; r < RB; ++r) {
@@ -265,6 +278,12 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_GATE_LOGITS_BLOCK) tf_ds
     else gemv_rows<4>(a);
 }
 
+// Keep the 20-chunk path out-of-line so the common kc==0 route_parts launch stays at low VGPR count (~40 vs 249).
+static __device__ __noinline__ void route_row_chunked(const float* S, const float* bias, int32_t* pick, float* wts,
+                                                      float scale, int shared_id, int topk, int slots) {
+    route_row<KC>(S, bias, pick, wts, scale, shared_id, topk, slots);
+}
+
 // aux.hip's tf_ds_aux_route_parts: a row a block, a thread up to two experts
 extern "C" __global__ void __launch_bounds__(TF_DS_CARD_ROUTE_PARTS_BLOCK) tf_ds_card_route_parts(tf_ds_card_route_parts_args a) {
     __shared__ float wv[2][8], wsc[2][8];
@@ -275,7 +294,7 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_ROUTE_PARTS_BLOCK) tf_ds
         if (warp) return;
         int32_t* pick = at<int32_t>(a.pick) + (int64_t)r * a.slots;
         float* wts = at<float>(a.wts) + (int64_t)r * a.slots;
-        if (a.kc) route_row(S, bias, pick, wts, a.scale, a.shared_id, a.topk, a.slots);
+        if (a.kc) route_row_chunked(S, bias, pick, wts, a.scale, a.shared_id, a.topk, a.slots);
         else route_row<0>(S, bias, pick, wts, a.scale, a.shared_id, a.topk, a.slots);
         return;
     }
@@ -352,8 +371,9 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_SWIGLU_BLOCK) tf_ds_card
     const int lane = threadIdx.x & 31, nblk = a.width / 128, item = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int r = item / nblk, n = (item % nblk) * 128 + 4 * lane;
     if (r >= a.rows) return;
-    const float4 g4 = *at<const float4>(a.g + ((int64_t)r * a.ld + n) * 4), u4 = *at<const float4>(a.u + ((int64_t)r * a.ld + n) * 4);
-    const uint2 s2 = *at<const uint2>(a.suh + n * 2);
+    const float4 g4 = *tf_ds_card_gl(at<const float4>(a.g + ((int64_t)r * a.ld + n) * 4));
+    const float4 u4 = *tf_ds_card_gl(at<const float4>(a.u + ((int64_t)r * a.ld + n) * 4));
+    const uint2 s2 = *tf_ds_card_gl(at<const uint2>(a.suh + n * 2));
     const float gv[4] = {g4.x, g4.y, g4.z, g4.w}, uv[4] = {u4.x, u4.y, u4.z, u4.w};
     const float s[4] = {hf(s2.x & 0xffffu), hf(s2.x >> 16), hf(s2.y & 0xffffu), hf(s2.y >> 16)};
     float v[4];
@@ -381,7 +401,7 @@ extern "C" __global__ void __launch_bounds__(TF_DS_CARD_SWIGLU_BLOCK) tf_ds_card
     uint32_t h[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) h[j] = __half_as_ushort(__float2half_rn(v[j] * HAD_SCALE));
-    *at<uint2>(a.h + ((int64_t)r * a.ldh + n) * 2) = make_uint2(h[0] | (h[1] << 16), h[2] | (h[3] << 16));
+    *tf_ds_card_glw(at<uint2>(a.h + ((int64_t)r * a.ldh + n) * 2)) = make_uint2(h[0] | (h[1] << 16), h[2] | (h[3] << 16));
 }
 
 // dense.hip tf_ds_dense_swiglu: a NaN stays one through the clamps

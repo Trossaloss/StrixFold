@@ -41,34 +41,32 @@ __device__ __forceinline__ uint32_t e2m1x4(uint32_t p, uint32_t x) {
 // D[16, 8] += A[16, 32] B[32, 8], signed bytes, a warp's fragments
 __device__ __forceinline__ void mma(int (&d)[4], const uint32_t* a, const uint32_t* b) { tf_ds_card_wmma_i8_m16n8k32(d, a, b); }
 
-// A row's query: head 8 s + c is column c of B in product s; block g is 32 elements.
+// A row's query in native gfx1201 wave32 i8 WMMA B-fragment layout:
+// pair = h >> 4 (heads 0..15 and 16..31), g = 0..3 (32-elem scale blocks), h16 = h & 15, word = 0..7 (4 signed bytes each).
 struct Query {
-    uint32_t q[4][4][64];       // [s][g]: column c's eight words at 8 c, a lane's two at 2 lane
-    int zero[4][4][8];          // [s][g][c]: the bits of 1.5 * 2^23 u, u the value of one (q unit)(k unit at scale 1): adding
-                                // the integer i gives those of (1.5 * 2^23 + i) u
-    float w[4][8];
+    uint32_t q[2][4][16][8];
+    int zero[2][4][16];         // [pair][g][h16]: bits of 1.5 * 2^23 u
+    float w[2][16];
 };
 
 // Block g of head h of a row's q (bf16) into shared bytes; false when it is no E2M1 block.
 __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h, int g) {
-    uint32_t v[8][4];
+    uint32_t raw[16];
     int top = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint4 x = ((const uint4*)q)[i];
-        const uint32_t y[4] = {x.x, x.y, x.z, x.w};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            v[2 * i + (j >> 1)][2 * (j & 1)] = y[j] & 0xFFFFu;
-            v[2 * i + (j >> 1)][2 * (j & 1) + 1] = y[j] >> 16;
-        }
+        const uint4 x = *tf_ds_card_gl(&((const uint4*)q)[i]);
+        raw[4 * i + 0] = x.x;
+        raw[4 * i + 1] = x.y;
+        raw[4 * i + 2] = x.z;
+        raw[4 * i + 3] = x.w;
     }
 #pragma unroll
-    for (int i = 0; i < 32; ++i) top = max(top, (int)(v[i >> 2][i & 3] & 0x7FFFu));
-    // the largest value is 1, 1.5, ... times 2^(E - 127): in units of 2^(E - 130) every value of the block is an integer
-    // below 16. fp4_qd's least scale is 2^-126, whose least value is 2^-127: E = 3 serves every block below (zeros too). The
-    // unit times 1.5 * 2^23 is a normal fp32 for every E here, and its integer multiples are exact, subnormal ones too.
-    const int E = max(top >> 7, 3), s = h >> 3, c = h & 7;
+    for (int i = 0; i < 16; ++i) {
+        top = max(top, (int)(raw[i] & 0x7FFFu));
+        top = max(top, (int)((raw[i] >> 16) & 0x7FFFu));
+    }
+    const int E = max(top >> 7, 3), pair = h >> 4, h16 = h & 15;
     const float inv = __int_as_float((257 - E) << 23);
     bool ok = E < 236;
 #pragma unroll
@@ -77,33 +75,36 @@ __device__ __forceinline__ bool query_words(const uint16_t* q, Query& out, int h
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int e = (i >> 1) * 8 + (i & 1) * 2 + (j >> 1) + 4 * (j & 1);
-            const float f = __fmul_rn(__uint_as_float(v[e >> 2][e & 3] << 16), inv);
+            const uint32_t b16 = (e & 1) ? (raw[e >> 1] >> 16) : (raw[e >> 1] & 0xFFFFu);
+            const float f = __fmul_rn(__uint_as_float(b16 << 16), inv);
             const int k = __float2int_rn(f);
             ok = ok && (float)k == f;
             word |= (uint32_t)(k & 0xFF) << (8 * j);
         }
-        out.q[s][g][c * 8 + i] = word;
+        out.q[pair][g][h16][i] = word;
     }
-    out.zero[s][g][c] = MAGIC + (E - 131) * (1 << 23);            // u = 2^(E - 130) times k's 1/2
+    out.zero[pair][g][h16] = MAGIC + (E - 131) * (1 << 23);      // u = 2^(E - 130) times k's 1/2
     return ok;
 }
 
-// A warp scores a tile of 64 keys, a row at a time: four products of 16 keys by 8 heads per 32 elements and 16 keys. Lane
-// 4 g + c holds words 2 c, 2 c + 1 of keys g + 8 i, i = 0 .. 7. CAND: slot j's key is cblk's.
+// Native gfx1201 wave32 i8 WMMA index_score: processes 16 keys (chunk o = 0..3) at a time with 2x packed 16-head WMMAs,
+// reading Query directly from LDS (0 B/zero VGPR arrays, 0 A/B/C shuffles, ~0 scratch spills).
 template <int RBM, bool CAND> __device__ __forceinline__ void index_score(const tf_ds_card_index_args& a) {
     __shared__ __align__(16) Query qs[RBM];
-    __shared__ int64_t lims[RBM], bases[RBM];                     // each row's visible keys and first pool row
-    const int tid = threadIdx.x, lane = tid & 31, warps = blockDim.x >> 5, g8 = lane >> 2, c4 = lane & 3;
+    __shared__ int64_t lims[RBM], bases[RBM];
+    __shared__ uint32_t ke_s[8][16];                             // per-warp scales for the 16 keys of chunk o
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, warps = blockDim.x >> 5;
+    const int k16 = lane & 15, half = lane >> 4;
     const int rb = CAND ? 1 : a.rb, r0 = blockIdx.y * rb, rows = min(rb, a.rows - r0);
     if (rows <= 0) return;
     const int nt = (a.n + TILE - 1) / TILE;
     int64_t end = 0;
 #pragma unroll 1
     for (int i = 0; i < rows; ++i) {
-        const int64_t v = gp<const int64_t>(a.vis)[r0 + i], lim = v < a.n ? v : (int64_t)a.n;
+        const int64_t v = *tf_ds_card_gl(gp<const int64_t>(a.vis) + r0 + i), lim = v < a.n ? v : (int64_t)a.n;
         if (tid == 0) {
             lims[i] = lim;
-            bases[i] = a.base ? gp<const int64_t>(a.base)[r0 + i] : 0;
+            bases[i] = a.base ? *tf_ds_card_gl(gp<const int64_t>(a.base) + r0 + i) : 0;
         }
         end = lim > end ? lim : end;
     }
@@ -113,146 +114,161 @@ template <int RBM, bool CAND> __device__ __forceinline__ void index_score(const 
     for (int i = tid; i < rows * IH * 4; i += blockDim.x) {
         const int r = i >> 7, h = (i >> 2) & 31, g = i & 3;
         ok = query_words(gp<const uint16_t>(a.q) + ((int64_t)(r0 + r) * IH + h) * ID + g * 32, qs[r], h, g) && ok;
-        if (g == 0) qs[r].w[h >> 3][h & 7] = __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[(int64_t)(r0 + r) * IH + h] << 16);
+        if (g == 0) qs[r].w[h >> 4][h & 15] = __uint_as_float((uint32_t)*tf_ds_card_gl(gp<const uint16_t>(a.w) + (int64_t)(r0 + r) * IH + h) << 16);
     }
     if (!ok && a.err) atomicOr(gp<int>(a.err), 1);
     __syncthreads();
 
-    for (int T = blockIdx.x * warps + (tid >> 5); T < tiles; T += gridDim.x * warps) {
-        uint32_t kw[4][4][4];                                     // [16 keys][g]: their fragment of A
-        uint32_t ke[8];                                           // the four scale bytes of each of the lane's keys
-        int64_t t[8];                                             // and its column
-        int64_t have = -1, upto = 0;                              // the first pool row and the visible count kw was read for
+    for (int T = blockIdx.x * warps + warp; T < tiles; T += gridDim.x * warps) {
+        int tmax_r[RBM];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            t[i] = (int64_t)T * TILE + 8 * i + g8;
-            if (CAND) {
-                const int blk = (gp<const int>(a.cblk) + (int64_t)r0 * POOL)[T * 8 + i];
-                t[i] = blk < 0 ? (int64_t)1 << 40 : (int64_t)blk * CB + g8;
-            }
-        }
+        for (int r = 0; r < RBM; ++r) tmax_r[r] = DEAD;
 #pragma unroll 1
-        for (int r = 0; r < rows; ++r) {
-            const int64_t lim = lims[r], base = bases[r];
-            if (!CAND && (int64_t)T * TILE >= lim) continue;
-            if (have != base || upto < min(lim, (int64_t)(T + 1) * TILE)) {
-                have = base;
-                upto = lim;
-                uint2 c0[8], c1[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    c0[i] = c1[i] = make_uint2(0, 0);
-                    ke[i] = 0x7F7F7F7Fu;
-                    if (t[i] < lim) {
-                        const uint2* p = (const uint2*)(gp<const uint8_t>(a.k) + (base + t[i]) * (ID / 2)) + c4;
-                        c0[i] = p[0];
-                        c1[i] = p[4];
-                        ke[i] = gp<const uint32_t>(a.ks)[base + t[i]];
-                    }
-                }
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {                 // elements 0 .. 31 and 64 .. 95, then the other halves
-                        const uint2 v = h ? c1[i] : c0[i];
-                        const uint32_t lo = (v.x & 0x0F0F0F0Fu) | ((v.y & 0x0F0F0F0Fu) << 4), lx = lo ^ 0x88888888u;
-                        const uint32_t hi = ((v.x >> 4) & 0x0F0F0F0Fu) | (v.y & 0xF0F0F0F0u), hx = hi ^ 0x88888888u;
-                        uint32_t(&A)[4][4] = kw[i >> 1];
-                        A[h][i & 1] = e2m1x4(lo, lx);
-                        A[h][2 + (i & 1)] = e2m1x4(lo >> 16, lx >> 16);
-                        A[2 + h][i & 1] = e2m1x4(hi, hx);
-                        A[2 + h][2 + (i & 1)] = e2m1x4(hi >> 16, hx >> 16);
-                    }
+        for (int o = 0; o < 4; ++o) {
+            int64_t t_key = (int64_t)T * TILE + 16 * o + k16;
+            if (CAND) {
+                const int blk = *tf_ds_card_gl(gp<const int>(a.cblk) + (int64_t)r0 * POOL + T * 8 + 2 * o + (k16 >> 3));
+                t_key = blk < 0 ? ((int64_t)1 << 40) : (int64_t)blk * CB + (k16 & 7);
             }
-            const Query& Q = qs[r];
-            uint32_t B[4][4][2];
-            int zero[4][4][2];
-            float w[4][2];
+            uint32_t ka[4][2][2];                                 // [g=0..3][pass=0..1][2 words]: 16 VGPRs total
+            int64_t have = -1, upto = 0;
+#pragma unroll 1
+            for (int r = 0; r < rows; ++r) {
+                const int64_t lim = lims[r], base = bases[r];
+                if (!CAND && (int64_t)T * TILE >= lim) continue;
+                const int valid_mine = t_key < lim ? 1 : 0;
+                if (have != base || upto < min(lim, (int64_t)(T + 1) * TILE)) {
+                    have = base;
+                    upto = lim;
+                    uint2 c0[2], c1[2];
+                    uint32_t ke = 0x7F7F7F7Fu;
+                    if (valid_mine) {
+                        const uint2* kp = (const uint2*)(gp<const uint8_t>(a.k) + (base + t_key) * (ID / 2));
+                        c0[0] = *tf_ds_card_gl(&kp[half]);
+                        c0[1] = *tf_ds_card_gl(&kp[2 + half]);
+                        c1[0] = *tf_ds_card_gl(&kp[4 + half]);
+                        c1[1] = *tf_ds_card_gl(&kp[6 + half]);
+                        if (half == 0) ke = *tf_ds_card_gl(gp<const uint32_t>(a.ks) + base + t_key);
+                    } else {
+                        c0[0] = c0[1] = c1[0] = c1[1] = make_uint2(0, 0);
+                    }
+                    if (half == 0) ke_s[warp][k16] = ke;
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-#pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint2 q = *(const uint2*)(Q.q[s][g] + 2 * lane);
-                    B[s][g][0] = q.x;
-                    B[s][g][1] = q.y;
-                    const int2 z = *(const int2*)(Q.zero[s][g] + 2 * c4);
-                    zero[s][g][0] = z.x;
-                    zero[s][g][1] = z.y;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const uint2 v0 = c0[pass];
+                        const uint32_t lo0 = (v0.x & 0x0F0F0F0Fu) | ((v0.y & 0x0F0F0F0Fu) << 4), lx0 = lo0 ^ 0x88888888u;
+                        const uint32_t hi0 = ((v0.x >> 4) & 0x0F0F0F0Fu) | (v0.y & 0xF0F0F0F0u), hx0 = hi0 ^ 0x88888888u;
+                        ka[0][pass][0] = e2m1x4(lo0, lx0);
+                        ka[0][pass][1] = e2m1x4(lo0 >> 16, lx0 >> 16);
+                        ka[2][pass][0] = e2m1x4(hi0, hx0);
+                        ka[2][pass][1] = e2m1x4(hi0 >> 16, hx0 >> 16);
+
+                        const uint2 v1 = c1[pass];
+                        const uint32_t lo1 = (v1.x & 0x0F0F0F0Fu) | ((v1.y & 0x0F0F0F0Fu) << 4), lx1 = lo1 ^ 0x88888888u;
+                        const uint32_t hi1 = ((v1.x >> 4) & 0x0F0F0F0Fu) | (v1.y & 0xF0F0F0F0u), hx1 = hi1 ^ 0x88888888u;
+                        ka[1][pass][0] = e2m1x4(lo1, lx1);
+                        ka[1][pass][1] = e2m1x4(lo1 >> 16, lx1 >> 16);
+                        ka[3][pass][0] = e2m1x4(hi1, hx1);
+                        ka[3][pass][1] = e2m1x4(hi1 >> 16, hx1 >> 16);
+                    }
+                    tf_ds_card_lds_fence();
                 }
-                const float2 v = *(const float2*)(Q.w[s] + 2 * c4);
-                w[s][0] = v.x;
-                w[s][1] = v.y;
-            }
-            float sc[8];
+                const Query& Q = qs[r];
+                // Compute pair=1 (heads 16..31) first into p_acc = relu(hi) * w1, then pair=0 (heads 0..15)
+                // into d and fold p_acc = fma(relu(lo), w0, p_acc): bit-identical FMA order, half the VGPRs.
+                float p_acc[8];
+                {
+                    float d[8];
 #pragma unroll
-            for (int o = 0; o < 4; ++o) {
-                float ks[2][4];
-#pragma unroll
-                for (int x = 0; x < 2; ++x)
-#pragma unroll
-                    for (int g = 0; g < 4; ++g) ks[x][g] = __uint_as_float(((ke[2 * o + x] >> (8 * g)) & 0xFFu) << 23);
-                float d[4][4];                                    // [s]: relu(dot) of keys x = 0, 1 by heads 8 s + 2 c4 + y
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-#pragma unroll
+                    for (int x = 0; x < 8; ++x) d[x] = 0.f;
+#pragma unroll 1
                     for (int g = 0; g < 4; ++g) {
-                        int m[4] = {zero[s][g][0], zero[s][g][1], zero[s][g][0], zero[s][g][1]};
-                        mma(m, kw[o][g], B[s][g]);
+                        const int z0 = Q.zero[1][g][k16];
+                        const tf_card_i32x8 zvec = {z0, z0, z0, z0, z0, z0, z0, z0};
+                        const uint2 b0 = *reinterpret_cast<const uint2*>(&Q.q[1][g][k16][2 * half]);
+                        const uint2 b1 = *reinterpret_cast<const uint2*>(&Q.q[1][g][k16][4 + 2 * half]);
+                        const tf_card_i32x2 fa0 = {(int)ka[g][0][0], (int)ka[g][0][1]};
+                        const tf_card_i32x2 fb0 = {(int)b0.x, (int)b0.y};
+                        tf_card_i32x8 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa0, true, fb0, zvec, false);
+                        const tf_card_i32x2 fa1 = {(int)ka[g][1][0], (int)ka[g][1][1]};
+                        const tf_card_i32x2 fb1 = {(int)b1.x, (int)b1.y};
+                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa1, true, fb1, acc, false);
+                        const float zf = __int_as_float(z0);
+                        const int sh = 8 * g;
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const float v = __fsub_rn(__int_as_float(m[e]), __int_as_float(zero[s][g][e & 1]));
-                            d[s][e] = g == 0 ? __fmul_rn(v, ks[e >> 1][g]) : __fmaf_rn(v, ks[e >> 1][g], d[s][e]);
+                        for (int x = 0; x < 8; ++x) {
+                            const float ks = __uint_as_float(((ke_s[warp][8 * half + x] >> sh) & 0xFFu) << 23);
+                            const float v = __fsub_rn(__int_as_float(acc[x]), zf);
+                            d[x] = g == 0 ? __fmul_rn(v, ks) : __fmaf_rn(v, ks, d[x]);
                         }
                     }
+                    const float w1 = Q.w[1][k16];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) d[s][e] = fmaxf(d[s][e], 0.f);
+                    for (int x = 0; x < 8; ++x) p_acc[x] = __fmul_rn(fmaxf(d[x], 0.f), w1);
                 }
+                {
+                    float d[8];
 #pragma unroll
-                for (int x = 0; x < 2; ++x) {
-                    float p[2];
+                    for (int x = 0; x < 8; ++x) d[x] = 0.f;
+#pragma unroll 1
+                    for (int g = 0; g < 4; ++g) {
+                        const int z0 = Q.zero[0][g][k16];
+                        const tf_card_i32x8 zvec = {z0, z0, z0, z0, z0, z0, z0, z0};
+                        const uint2 b0 = *reinterpret_cast<const uint2*>(&Q.q[0][g][k16][2 * half]);
+                        const uint2 b1 = *reinterpret_cast<const uint2*>(&Q.q[0][g][k16][4 + 2 * half]);
+                        const tf_card_i32x2 fa0 = {(int)ka[g][0][0], (int)ka[g][0][1]};
+                        const tf_card_i32x2 fb0 = {(int)b0.x, (int)b0.y};
+                        tf_card_i32x8 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa0, true, fb0, zvec, false);
+                        const tf_card_i32x2 fa1 = {(int)ka[g][1][0], (int)ka[g][1][1]};
+                        const tf_card_i32x2 fb1 = {(int)b1.x, (int)b1.y};
+                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa1, true, fb1, acc, false);
+                        const float zf = __int_as_float(z0);
+                        const int sh = 8 * g;
 #pragma unroll
-                    for (int y = 0; y < 2; ++y) {                 // heads l = 2 c4 + y: l, l + 16 and l + 8, l + 24
-                        const int e = 2 * x + y;
-                        p[y] = __fadd_rn(__fmaf_rn(d[0][e], w[0][y], __fmul_rn(d[2][e], w[2][y])),
-                                         __fmaf_rn(d[1][e], w[1][y], __fmul_rn(d[3][e], w[3][y])));
-                        p[y] = __fadd_rn(p[y], __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p[y], 2));
-                        p[y] = __fadd_rn(p[y], __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p[y], 1));
+                        for (int x = 0; x < 8; ++x) {
+                            const float ks = __uint_as_float(((ke_s[warp][8 * half + x] >> sh) & 0xFFu) << 23);
+                            const float v = __fsub_rn(__int_as_float(acc[x]), zf);
+                            d[x] = g == 0 ? __fmul_rn(v, ks) : __fmaf_rn(v, ks, d[x]);
+                        }
                     }
-                    sc[2 * o + x] = __fadd_rn(p[0], p[1]);        // (the same bits in the key's four lanes)
+                    const float w0 = Q.w[0][k16];
+#pragma unroll
+                    for (int x = 0; x < 8; ++x) p_acc[x] = __fmaf_rn(fmaxf(d[x], 0.f), w0, p_acc[x]);
+                }
+                const int64_t R = r0 + r;
+                float* out = gp<float>(a.out) + R * (CAND ? POOL * CB : nt * TILE) + T * TILE + 16 * o + 8 * half;
+                int bmax_val = DEAD;
+#pragma unroll
+                for (int x = 0; x < 8; ++x) {
+                    float p = p_acc[x];
+                    p = __fadd_rn(p, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p, 8));
+                    p = __fadd_rn(p, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p, 4));
+                    p = __fadd_rn(p, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p, 2));
+                    p = __fadd_rn(p, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, p, 1));
+                    const bool vx = __shfl(valid_mine, 8 * half + x, 32) != 0;
+                    const float v = vx ? p : __uint_as_float(0xFF800000u);
+                    const int okv = vx ? okey(__float_as_int(v)) : DEAD;
+                    if (k16 == x) *tf_ds_card_glw(&out[x]) = v;
+                    bmax_val = max(bmax_val, okv);
+                }
+                if (!CAND) {
+                    if (a.bmax && k16 == 0) *tf_ds_card_glw(gp<int>(a.bmax) + (R * nt + T) * 8 + 2 * o + half) = bmax_val;
+                    tmax_r[r] = max(tmax_r[r], bmax_val);
                 }
             }
-            // the slots, then the largest of each block of 8 and of the tile
-            const int64_t R = r0 + r;
-            float* out = gp<float>(a.out) + R * (CAND ? POOL * CB : nt * TILE) + T * TILE + g8;
-            int best[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float v = t[i] < lim ? sc[i] : __uint_as_float(0xFF800000u);
-                best[i] = t[i] < lim ? okey(__float_as_int(v)) : DEAD;
-                if (i >> 1 == c4) out[8 * i] = v;
-            }
-            if (CAND) continue;
-            if (a.bmax) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-#pragma unroll
-                    for (int x = 4; x < 32; x <<= 1) best[i] = max(best[i], __shfl_xor_sync(TF_DS_CARD_WARP_MASK, best[i], x));
+        }
+        if (!CAND) {
+#pragma unroll 1
+            for (int r = 0; r < rows; ++r) {
+                const int64_t lim = lims[r];
+                if ((int64_t)T * TILE >= lim) continue;
+                const int m = max(tmax_r[r], __shfl_xor_sync(TF_DS_CARD_WARP_MASK, tmax_r[r], 16));
                 if (lane == 0) {
-                    int4* bm = (int4*)(gp<int>(a.bmax) + (R * nt + T) * 8);
-                    bm[0] = make_int4(best[0], best[1], best[2], best[3]);
-                    bm[1] = make_int4(best[4], best[5], best[6], best[7]);
+                    int* tm = gp<int>(a.tmax) + (int64_t)(r0 + r) * ((nt + 3) & ~3);
+                    *tf_ds_card_glw(&tm[T]) = m;
+                    if ((int64_t)(T + 1) * TILE >= lim)           // the row's last: index_select reads tmax by fours
+                        for (int x = T + 1; x & 3; ++x) *tf_ds_card_glw(&tm[x]) = DEAD;
                 }
-            }
-            int m = best[0];
-#pragma unroll
-            for (int i = 1; i < 8; ++i) m = max(m, best[i]);
-#pragma unroll
-            for (int x = 4; x < 32; x <<= 1) m = max(m, __shfl_xor_sync(TF_DS_CARD_WARP_MASK, m, x));
-            if (lane == 0) {
-                int* tm = gp<int>(a.tmax) + R * ((nt + 3) & ~3);
-                tm[T] = m;
-                if ((int64_t)(T + 1) * TILE >= lim)               // the row's last: index_select reads tmax by fours
-                    for (int x = T + 1; x & 3; ++x) tm[x] = DEAD;
             }
         }
     }
@@ -399,7 +415,7 @@ template <int N> __device__ __forceinline__ void load(const int* p, int n, int (
 #pragma unroll
     for (int j = 0; j < N / 4; ++j) {
         v[j] = make_int4(DEAD, DEAD, DEAD, DEAD);
-        if (4 * j < n) v[j] = ((const int4*)p)[j];
+        if (4 * j < n) v[j] = *tf_ds_card_gl(&((const int4*)p)[j]);
     }
 #pragma unroll
     for (int j = 0; j < N / 4; ++j) {
@@ -444,9 +460,9 @@ template <int N, class T, class F> __device__ __forceinline__ void take(Sel& S, 
     const int got = places(S, x, kth(S, x, k), at);
 #pragma unroll
     for (int j = 0; j < N; ++j)
-        if (at[j] >= 0) out[at[j]] = id(j);
+        if (at[j] >= 0) *tf_ds_card_glw(&out[at[j]]) = id(j);
     for (int j = threadIdx.x; j < k; j += ST)
-        if (j >= got) out[j] = -1;
+        if (j >= got) *tf_ds_card_glw(&out[j]) = -1;
 }
 }  // namespace
 

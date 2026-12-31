@@ -521,6 +521,52 @@ pub const launch = struct {
     }
 };
 
+pub const graph = struct {
+    pub const CaptureMode = abi.CaptureMode;
+
+    pub fn beginCapture(stream: Stream, mode: CaptureMode) Error!void {
+        return hip.graph.beginCapture(stream.inner, mode);
+    }
+
+    pub fn endCapture(stream: Stream) Error!Graph {
+        const inner = try hip.graph.endCapture(stream.inner);
+        return .{ .d = stream.d, .inner = inner };
+    }
+
+    pub const Graph = struct {
+        d: *const Driver,
+        inner: hip.graph.Graph,
+
+        pub fn deinit(self: *Graph) void {
+            self.inner.deinit();
+            self.* = undefined;
+        }
+
+        pub fn instantiate(self: Graph) Error!Exec {
+            const inner = try self.inner.instantiate();
+            return .{ .d = self.d, .inner = inner };
+        }
+    };
+
+    pub const Exec = struct {
+        d: *const Driver,
+        inner: hip.graph.Exec,
+
+        pub fn deinit(self: *Exec) void {
+            self.inner.deinit();
+            self.* = undefined;
+        }
+
+        pub fn upload(self: Exec, stream: Stream) Error!void {
+            return self.inner.upload(stream.inner);
+        }
+
+        pub fn launchOn(self: Exec, stream: Stream) Error!void {
+            return self.inner.launchOn(stream.inner);
+        }
+    };
+};
+
 test "legacy CUDA soname detection and baseArch stripping" {
     try std.testing.expect(isLegacyCudaPath(""));
     try std.testing.expect(isLegacyCudaPath("lib" ++ "cuda.so.1"));

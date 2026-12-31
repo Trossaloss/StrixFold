@@ -38,28 +38,32 @@ TF_FI void fill_gemm(const tf_ds_exl3_gargs& args) {
     const int M = args.M, mt = (M + MB - 1) / MB, b = task - L.first;
     const int nb = b / mt, r0 = b % mt * MB, col0 = nb * 128;   // (the rows' tiles of a column block run side by side: one read of its words)
     if (nb >= L.N >> 7) return;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wi = warp >> 2, wj = warp & 3, g = lane >> 2, t4 = lane & 3;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wi = warp >> 2, wj = warp & 3, rc = lane & 15, half = lane >> 4;
     const int steps = L.K >> 4;
     const int64_t word_step = L.stride_k * 4;
-    // staging: thread t brings row t / 2, half t % 2 of a k tile's rows, and 16 bytes of its words
+    // staging: thread t brings row t / 2, half t % 2 of a k tile's rows (linear 128x16 fp16 in LDS), and 16 bytes of its words
     const int ar = tid >> 1, ah = tid & 1;
     const char* ap = (const char*)((const uint16_t*)L.xh + (size_t)min(r0 + ar, M - 1) * L.ldx + 8 * ah);
     const char* wp = (const char*)((const uint32_t*)L.T + nb * L.stride_nb + tid * 4);
     const bool words = tid * 16 < WB;
     unsigned char* const base = sm;
-    unsigned char* const a_to = base + (ar >> 4) * 512 + (ah * 2 + ((ar >> 3) & 1)) * 128 + (ar & 7) * 16;
+    unsigned char* const a_to = base + ar * 32 + ah * 16;
     unsigned char* const w_to = base + AB + tid * 16;
-    const unsigned char* const a_at = base + wi * 4 * 512 + (lane >> 3) * 128 + (lane & 7) * 16;
-    const LaneWords lw = lane_words<K2>(lane);
+    const unsigned char* const a_at = base + (wi * 64 + rc) * 32 + half * 8;
+    const Gfx12LaneWin<K2> lw(lane);
     const unsigned char* const w_at = base + AB + wj * 2 * TW * 4;
     uint4 next_a = make_uint4(0u, 0u, 0u, 0u), next_w = make_uint4(0u, 0u, 0u, 0u);
     if (steps > 0) {
-        next_a = *reinterpret_cast<const uint4*>(ap);
-        if (words) next_w = *reinterpret_cast<const uint4*>(wp);
+        next_a = *tf_ds_card_gl(reinterpret_cast<const uint4*>(ap));
+        if (words) next_w = *tf_ds_card_gl(reinterpret_cast<const uint4*>(wp));
     }
     ap += 32;
     wp += word_step;
-    float acc[4][2][2][4] = {};   // [16 rows][weight tile][8 columns]
+    tf_card_f32x8 acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int t = 0; t < 2; ++t) acc[i][t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
     for (int j = 0; j < steps; ++j) {
         const size_t s = (size_t)(j & (RING - 1)) * SLOT;
@@ -67,26 +71,31 @@ TF_FI void fill_gemm(const tf_ds_exl3_gargs& args) {
         if (words) *reinterpret_cast<uint4*>(w_to + s) = next_w;
         __syncthreads();   // slot (j & 1) ready; previous iteration already finished with slot ((j + 1) & 1)
         if (j + 1 < steps) {
-            next_a = *reinterpret_cast<const uint4*>(ap);
-            if (words) next_w = *reinterpret_cast<const uint4*>(wp);
+            next_a = *tf_ds_card_gl(reinterpret_cast<const uint4*>(ap));
+            if (words) next_w = *tf_ds_card_gl(reinterpret_cast<const uint4*>(wp));
         }
         ap += 32;
         wp += word_step;
-        uint32_t w[2][4], a[4];
+        tf_card_f16x8 fb[2];
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
             const uint32_t* tp = reinterpret_cast<const uint32_t*>(w_at + s + t * TW * 4);
-            uint32_t v[8];
-            lane_states<K2>(tp[lw.w0], tp[lw.w1], tp[lw.w2], lw, v);
+            uint32_t bv[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) w[t][q] = decode2(v[2 * q], v[2 * q + 1]);
-            if (TF_DS_CARD_FILL_BREAK == 4 && j == 5) w[t][1] ^= 1u;
+            for (int q = 0; q < 4; ++q)
+                bv[q] = decode_pair_u32<Gfx12LaneWin<K2>::D>(__builtin_amdgcn_alignbit(tp[lw.hi[q]], tp[lw.lo[q]], lw.sh[q]));
+            if (TF_DS_CARD_FILL_BREAK == 4 && j == 5) bv[1] ^= 1u;
+            fb[t] = __builtin_bit_cast(tf_card_f16x8, tf_card_u32x4{bv[0], bv[1], bv[2], bv[3]}); // bitcast-ok: gfx1201 wmma B pack
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            ldm(a, a_at + s + i * 512);
+            const unsigned char* ap_i = a_at + s + i * 512;
+            const uint2 a_lo = *reinterpret_cast<const uint2*>(ap_i);
+            const uint2 a_hi = *reinterpret_cast<const uint2*>(ap_i + 16);
+            const tf_card_f16x8 fa = __builtin_bit_cast(tf_card_f16x8, tf_card_u32x4{a_lo.x, a_lo.y, a_hi.x, a_hi.y}); // bitcast-ok: gfx1201 wmma A pack
+            const tf_card_f32x8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int t = 0; t < 2; ++t) mma16816_pair(acc[i][t][0], acc[i][t][1], a, w[t]);
+            for (int t = 0; t < 2; ++t) acc[i][t] += __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa, fb[t], z);
         }
     }
     __syncthreads();
@@ -97,14 +106,12 @@ TF_FI void fill_gemm(const tf_ds_exl3_gargs& args) {
 #pragma unroll
         for (int i = 0; i < 2; ++i)
 #pragma unroll
-            for (int t = 0; t < 2; ++t)
+            for (int t = 0; t < 2; ++t) {
+                const int col = wj * 32 + t * 16 + rc;
+                const int r_base = wi * 32 + i * 16 + 8 * half;
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const float (&v)[4] = acc[2 * p + i][t][h];
-                    float* to = red + (wi * 32 + i * 16 + g) * 128 + wj * 32 + t * 16 + h * 8 + 2 * t4;
-                    *reinterpret_cast<float2*>(to) = make_float2(v[0], v[1]);
-                    *reinterpret_cast<float2*>(to + 8 * 128) = make_float2(v[2], v[3]);
-                }
+                for (int r = 0; r < 8; ++r) red[(r_base + r) * 128 + col] = acc[2 * p + i][t][r];
+            }
         __syncthreads();
         for (int lr = warp; lr < 64; lr += 8) {
             const int row = r0 + (lr >> 5) * 64 + p * 32 + (lr & 31);

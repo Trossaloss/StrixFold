@@ -14,7 +14,10 @@ extern "C" __global__ __launch_bounds__(1) void tf_ds_card_fill_wait(const tf_ds
     for (uint32_t turn = 1;; ++turn) {
         if (tf_ds_card_reached(peek(a.slab + a.flag), a.epoch)) {
             __threadfence_system();
-            if (a.pass) *gp<volatile uint32_t>(a.pass) = a.epoch;
+            if (a.pass) {
+                __hip_atomic_store(gp<uint32_t>(a.pass), a.epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __threadfence_system();
+            }
             return;
         }
         if (turn % TF_DS_CARD_FILL_WAIT_TURNS == 0) {
@@ -26,6 +29,8 @@ extern "C" __global__ __launch_bounds__(1) void tf_ds_card_fill_wait(const tf_ds
             }
         }
         if (clock_ns() - t0 > a.wait_ns) break;
+        __builtin_amdgcn_s_sleep(127);
+        __builtin_amdgcn_s_sleep(127);
     }
     *(volatile uint32_t*)&st->failed = why == TF_DS_CARD_WHY_TIMEOUT ? 1 : 2;
     const uint64_t line = a.slab + TF_DS_CARD_FAULT_OFF + 64 * (TF_DS_CARD_BY_CARD - 1);
