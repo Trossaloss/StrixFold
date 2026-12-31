@@ -16,6 +16,7 @@ const slab = @import("slab.zig");
 const coll = @import("../coll.zig");
 pub const glue = @import("glue.zig");
 pub const sched = @import("sched.zig");
+const hot_mod = if (@hasDecl(cuda, "is_hip")) @import("hot.zig") else struct {};
 const Sched = sched.Sched;
 const Io = std.Io;
 
@@ -229,6 +230,13 @@ pub const Impl = struct {
         for (c.s.streams) |x| _ = c.d.api.cuStreamSynchronize(x.handle);
         c.s.graphs.report();
         c.s.graphs.deinit();
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (c.s.hot) |ht| {
+                ht.report();
+                ht.deinit();
+                c.s.hot = null;
+            }
+        }
         c.s.prof.report();
         c.s.prof.deinit(c.gpa);
         for (&c.s.stored) |*e| e.deinit();
@@ -429,12 +437,19 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     c.s.prof = .{};
     c.s.graphs = .{};
     c.s.capturing = false;
+    if (comptime @hasDecl(cuda, "is_hip")) c.s.hot = null;
     const sk_stock = if (std.c.getenv("TF_DS_CARD_SK_STOCK")) |v| v[0] == '1' and v[1] == 0 else false;
     c.s.sk_hip = @hasDecl(cuda, "is_hip") and !sk_stock;
 
     const prof_on = if (std.c.getenv("TF_DS_CARD_PROFILE")) |v| v[0] == '1' and v[1] == 0 else false;
+    const prefill_on = if (std.c.getenv("TF_DS_CARD_PREFILL")) |v| v[0] == '1' and v[1] == 0 else false;
+    const hot_on = if (std.c.getenv("TF_DS_CARD_HOT_PACK")) |v| v[0] != 0 else false;
+    const sched_graphs_force_on = if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '1' and v[1] == 0 else false;
+    // On ROCm/gfx1201, card sched HIP graphs suffer a ~2.2x slowdown when CARD_PREFILL=1 and HOT_PACK coexist (~2.2 GiB free VRAM);
+    // keep iGPU graphs on and disable card sched graphs by default in that combo (override with TF_DS_CARD_SCHED_GRAPHS=1).
     const graphs_off = (if (std.c.getenv("TF_DS_CARD_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
-        (if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false);
+        (if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
+        (@hasDecl(cuda, "is_hip") and prefill_on and hot_on and !sched_graphs_force_on);
     if (@hasDecl(cuda, "is_hip") and !prof_on and !graphs_off) {
         try c.s.graphs.init(gpa, c.modules.get(.link));
     }
@@ -459,6 +474,18 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     if (prof_on) {
         try c.enter();
         try c.s.prof.init(gpa, d);
+    }
+    if (comptime @hasDecl(cuda, "is_hip")) {
+        try c.enter();
+        const card_k = @import("card_kernels");
+        if (try hot_mod.Hot.openIfEnabled(gpa, d, &c.ctx, c.modules.get(.route), &card_k.hot_experts)) |ht| {
+            c.s.hot = ht;
+            // Drop any graphs captured during startup replay() so live graphs include hot_split + hot.run.
+            if (c.s.graphs.on) {
+                c.s.graphs.deinit();
+                try c.s.graphs.init(gpa, c.modules.get(.link));
+            }
+        }
     }
     std.log.info("dsv41: card open after {d:.1} s, {d:.1} of them for the weights read back", .{ seconds(io, t0), back_s });
     return c;

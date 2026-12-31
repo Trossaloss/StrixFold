@@ -266,8 +266,15 @@ fn cardHipCodeObject(b: *std.Build, o: Options, card_arch: []const u8, name: []c
     return run.addOutputFileArg(b.fmt("{s}.hsaco", .{name}));
 }
 
+/// Compile the dedicated native gfx1201 hot_experts.cu kernel (leaving zig/kernels/hip/dsv41/exl3.hip and the
+/// gfx1151 dsv41-kit manifest completely untouched).
+fn cardHipHotCodeObject(b: *std.Build, o: Options, card_arch: []const u8, version: std.Build.LazyPath) std.Build.LazyPath {
+    return cardHipCodeObject(b, o, card_arch, "hot_experts", version);
+}
+
 /// The HIP-card half of a build (`-Dcard-hip=true`): compiles all 10 card kernels in `zig/kernels/hip/dsv41/card/`
-/// to `.hsaco` for `-Dcard-hip-arch` (default `gfx1201`) and exposes `card_compat.zig` under the `cuda` import name.
+/// plus the gfx1201 hot-routed-expert subset to `.hsaco` for `-Dcard-hip-arch` (default `gfx1201`) and exposes
+/// `card_compat.zig` under the `cuda` import name.
 fn cardHipOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, gpu: *std.Build.Module) ?cuda_build.Card {
     const enabled = b.option(bool, "card-hip", "Build the DeepSeek-V4.1 card's 10 kernels for AMD HIP (-Dcard-hip-arch, default gfx1201)") orelse false;
     const card_arch = b.option([]const u8, "card-hip-arch", "Target GPU architecture for the HIP card kernels (default gfx1201)") orelse "gfx1201";
@@ -283,6 +290,10 @@ fn cardHipOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         root = b.fmt("{s}pub const {s} align(16) = @embedFile(\"{s}\").*;\n", .{ root, name, file });
         step.dependOn(&b.addInstallFile(image, b.fmt("card-hip-hsaco/{s}", .{file})).step);
     }
+    const hot_img = cardHipHotCodeObject(b, o, card_arch, version);
+    _ = files.addCopyFile(hot_img, "hot_experts.hsaco");
+    root = b.fmt("{s}pub const hot_experts align(16) = @embedFile(\"hot_experts.hsaco\").*;\n", .{root});
+    step.dependOn(&b.addInstallFile(hot_img, "card-hip-hsaco/hot_experts.hsaco").step);
     const compat = b.createModule(.{
         .root_source_file = b.path("zig/src/gpu/hip/card_compat.zig"),
         .target = target,

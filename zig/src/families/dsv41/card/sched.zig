@@ -12,6 +12,9 @@ const std = @import("std");
 const cuda = @import("cuda");
 const slab = @import("slab.zig");
 const glue = @import("glue.zig");
+const hot_mod = if (@hasDecl(cuda, "is_hip")) @import("hot.zig") else struct {
+    pub const Hot = void;
+};
 const Lin = glue.Lin;
 const Desc = slab.Desc;
 
@@ -443,6 +446,7 @@ pub const Sched = struct {
     graphs: Graphs = .{},
     capturing: bool = false,
     sk_hip: bool = false,
+    hot: if (@hasDecl(cuda, "is_hip")) ?*hot_mod.Hot else void = if (@hasDecl(cuda, "is_hip")) null else {},
 
     pub const Graphs = if (@hasDecl(cuda, "is_hip")) struct {
         pub const Key = struct {
@@ -998,6 +1002,9 @@ pub const Sched = struct {
         const r: glue.RoutePartsArgs = .{ .s = a.lg, .bias = w.bias, .pick = a.pick, .wts = a.wts, .scale = 1.5, .shared_id = 384, .ne = 384, .topk = slab.slots, .slots = slab.slots };
         if (!glue.routePartsOk(&r)) return s.refuse(.route_parts);
         try s.go(.route_parts, k, .{ .x = @intCast(R) }, glue.route_parts_block, 0, .{r});
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (s.hot) |ht| try ht.split(s.streams[k], k, l, R, a.pick, a.wts);
+        }
         try s.publish(k, glue.publishX(s.place(d, k), l, a.xF, a.pick, a.wts));
         if (d.taps != 0 and l == layers - 1) try s.publish(k, glue.publishTaps(s.place(d, k), a.taps));
         // what the experts' time covers: the next coefficients and the shared expert
@@ -1014,6 +1021,9 @@ pub const Sched = struct {
         if (!glue.swigluOk(&m)) return s.refuse(.swiglu_rot);
         try s.go(.swiglu_rot, k, .{ .x = glue.swigluGrid(R, 2304) }, glue.swiglu_block, 0, .{m});
         try s.linears(k, R, &.{.{ .w = &w.w2, .xh = a.xd, .ldx = 2304, .y = a.G + rd * 4, .ldy = D, .dt = .f32 }});
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (s.hot) |ht| try ht.run(s.streams[k], k, l, R, a.xF, a.G + rd * 4);
+        }
     }
 
     /// An index layer's 512 ids a row of its pool's `keys` scanned rows (index_abi.h's cases past the one without scores).

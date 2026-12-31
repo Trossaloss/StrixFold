@@ -41,6 +41,9 @@ const coll = @import("../coll.zig");
 pub const fg = @import("fill_glue.zig");
 const glue = @import("glue.zig");
 const sched = @import("sched.zig");
+const hot_mod = if (@hasDecl(cuda, "is_hip")) @import("hot.zig") else struct {
+    pub const Hot = void;
+};
 pub const fs = @import("fill_slab.zig");
 const slab = @import("slab.zig");
 const Chunk = fs.Chunk;
@@ -264,7 +267,12 @@ pub const Queue = struct {
     prof_ev: [130]cuda.Event = undefined,
     prof_n: usize = 0,
     prof_parts: usize = 0,
+    fill_hot: FillHotMode = .off,
+    fill_max_hot: i32 = 6,
+    g_card: u64 = 0,
+    k_fill_add: ?cuda.Function = null,
 
+    pub const FillHotMode = enum { off, shared, all };
     pub const Stream = enum { compute, polls, up, down };
     pub const Error = cuda.Error || error{ CardRefused, BadChunk };
 
@@ -311,14 +319,20 @@ pub const Queue = struct {
             }
             try q.follow(.compute, .up);
             if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) try q.prof_ev[q.prof_n * 2 + 1].record(q.stream(.compute));
+            if (comptime @hasDecl(cuda, "is_hip")) {
+                if (l >= 1 and q.fill_hot != .off) try q.addCardMoE(c, p);
+            }
             if (l < fs.layers) try q.layer(c, p, l) else try q.site(c, p, l, .attn, q.chunkAt(q.b.h, c, p, fs.h_row), q.b.tmp, .pending, q.chunkAt(q.b.xf, c, p, fs.x_row), &.{});
+            try q.follow(.down, .compute);
+            try q.send(.{ .off = fs.spanOf(c, .xf, p, l).off, .len = fs.spanOf(c, .xf, p, l).len }, q.chunkAt(q.b.xf, c, p, fs.x_row));
+            try q.raise(.xf, p, l, q.pass(p, l));
+            if (comptime @hasDecl(cuda, "is_hip")) {
+                if (l < fs.layers and q.fill_hot != .off) try q.runCardMoE(c, p, l);
+            }
             if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) {
                 try q.prof_ev[q.prof_n * 2 + 2].record(q.stream(.compute));
                 q.prof_n += 1;
             }
-            try q.follow(.down, .compute);
-            try q.send(.{ .off = fs.spanOf(c, .xf, p, l).off, .len = fs.spanOf(c, .xf, p, l).len }, q.chunkAt(q.b.xf, c, p, fs.x_row));
-            try q.raise(.xf, p, l, q.pass(p, l));
         };
         if (c.back_count > 0) {
             const p = c.parts - 1;
@@ -568,7 +582,48 @@ pub const Queue = struct {
             }
             try q.linears(n, &o, tables, pos);
         }
-        try q.site(c, p, l, .ffn, b.tmp, h, .{ .at = .{ at, at + rows * fs.own_row } }, q.chunkAt(b.xf, c, p, fs.x_row), &.{});
+        const ffn_next: [2]*const Lin = .{ &w.w1, &w.w3 };
+        const ffn_rot: []const *const Lin = if (@hasDecl(cuda, "is_hip") and q.fill_hot != .off) ffn_next[0..] else &.{};
+        try q.site(c, p, l, .ffn, b.tmp, h, .{ .at = .{ at, at + rows * fs.own_row } }, q.chunkAt(b.xf, c, p, fs.x_row), ffn_rot);
+    }
+
+    fn addCardMoE(q: *Queue, c: *const Chunk, p: usize) Error!void {
+        if (comptime !@hasDecl(cuda, "is_hip")) return;
+        const rows = c.part(p).n;
+        const k_add = q.k_fill_add orelse return;
+        q.where.step = "fill_add_f32";
+        try hot_mod.Hot.fillAddFn(k_add, q.stream(.compute), q.chunkAt(q.b.g[0], c, p, fs.own_row), q.chunkAt(q.g_card, c, p, fs.own_row), @intCast(rows * D));
+    }
+
+    fn runCardMoE(q: *Queue, c: *const Chunk, p: usize, l: usize) Error!void {
+        if (comptime !@hasDecl(cuda, "is_hip")) return;
+        const s = q.base;
+        const w = &s.w.layers[l];
+        const b = &q.b;
+        const rows = c.part(p).n;
+        const n: i32 = @intCast(rows);
+        const g_out = q.chunkAt(q.g_card, c, p, fs.own_row);
+
+        // Shared expert on card (rotated inputs already written to b.work by q.site(.ffn))
+        const g_sh = b.work + (24 << 20);
+        const u_sh = b.work + (36 << 20);
+        const xd_sh = b.work + (48 << 20);
+        try q.linears(n, &.{
+            .{ .w = w.w1, .xh = b.work, .ldx = D, .y = g_sh, .ldy = 2304, .dt = .f32 },
+            .{ .w = w.w3, .xh = b.work + rows * fs.x_row, .ldx = D, .y = u_sh, .ldy = 2304, .dt = .f32 },
+        }, .{ 0, 0 }, 0);
+        const sw: glue.SwigluArgs = .{ .g = g_sh, .u = u_sh, .suh = w.w2.suh, .h = xd_sh, .ld = 2304, .ldh = 2304, .width = 2304, .rows = n, .limit = 10 };
+        if (!glue.swigluOk(&sw)) return q.refuse(sched.Kernel.swiglu_rot);
+        try q.go(sched.Kernel.swiglu_rot, .{ .x = glue.swigluGrid(n, 2304), .y = 1, .z = 1, .threads = glue.swiglu_block }, .{sw});
+        try q.linears(n, &.{.{ .w = w.w2, .xh = xd_sh, .ldx = 2304, .y = g_out, .ldy = D, .dt = .f32 }}, .{ 0, 0 }, 0);
+
+        // Hot routed experts on card (accumulating into g_out)
+        if (q.fill_hot == .all) {
+            if (s.hot) |ht| {
+                q.where.step = "fill_hot_layer";
+                try ht.fillHotLayer(q.stream(.compute), s.k.get(.route_parts), l, n, q.chunkAt(b.xf, c, p, fs.x_row), w.gate, w.bias, b.work, g_out, q.fill_max_hot);
+            }
+        }
     }
 
     /// A kv source layer's rows into its stores: the raw rows, the closed pairs' compressed rows and their index keys.
@@ -665,6 +720,8 @@ pub const Impl = struct {
     reg: cuda.Registered,
     modules: std.EnumArray(Kernel.Mod, cuda.Module),
     buffers: cuda.DeviceBuffer,
+    g_card_buf: ?cuda.DeviceBuffer = null,
+    own_hot_mod: ?cuda.Module = null,
     status: cuda.DeviceBuffer,
     pinned: cuda.HostBuffer,
     q: Queue,
@@ -802,6 +859,8 @@ pub const Impl = struct {
         for (own_streams) |s| f.q.streams.getPtr(s).deinit();
         f.pinned.free();
         f.status.free();
+        if (f.g_card_buf) |*g| g.free();
+        if (f.own_hot_mod) |*m| m.unload();
         f.buffers.free();
         f.reg.deinit();
         for (&f.modules.values) |*m| m.unload();
@@ -897,6 +956,38 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
             }
         }
     }
+    var target_fill_hot: Queue.FillHotMode = .off;
+    var target_fill_max_hot: i32 = 6;
+    if (comptime @hasDecl(cuda, "is_hip")) {
+        if (std.c.getenv("TF_DS_CARD_FILL_HOT")) |fv| {
+            const sv = std.mem.span(fv);
+            if (std.mem.eql(u8, sv, "shared")) {
+                target_fill_hot = .shared;
+            } else if (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "all")) {
+                if (c.s.hot != null) {
+                    target_fill_hot = .all;
+                } else {
+                    std.log.warn("dsv41: TF_DS_CARD_FILL_HOT={s} requested without TF_DS_CARD_HOT_PACK; falling back to shared-only", .{sv});
+                    target_fill_hot = .shared;
+                }
+            }
+        }
+        if (std.c.getenv("TF_DS_CARD_FILL_MAX_HOT")) |mv| {
+            target_fill_max_hot = @intCast(std.math.clamp(std.fmt.parseInt(u32, std.mem.span(mv), 10) catch 6, 1, 6));
+        }
+        if (target_fill_hot != .off) {
+            f.g_card_buf = try cuda.DeviceBuffer.alloc(d, fs.max_rows * fs.own_row);
+            q.g_card = f.g_card_buf.?.ptr;
+            if (c.s.hot) |ht| {
+                q.k_fill_add = ht.k_fill_add;
+            } else {
+                const kernels = @import("card_kernels");
+                f.own_hot_mod = try cuda.Module.load(d, &kernels.hot_experts);
+                q.k_fill_add = try f.own_hot_mod.?.function("tf_ds_card_fill_add_f32");
+            }
+            std.log.info("dsv41: card: CARD_PREFILL in-card MoE enabled (mode={s}, max_hot={d}, g_card={d} MiB)", .{ @tagName(target_fill_hot), target_fill_max_hot, (fs.max_rows * fs.own_row) / mib });
+        }
+    }
     std.log.info("dsv41: card: prompt chunks: {d} MiB of scratch; {d} MiB free before, {d} after", .{ len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
     if (setup.selftest) {
         // on a failure nothing may run any more when the buffers go: every kernel's wait is bounded
@@ -913,6 +1004,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
         mem.init(0, head.wait_ns);
         f.ran = false;
     }
+    q.fill_hot = target_fill_hot;
+    q.fill_max_hot = target_fill_max_hot;
     return f;
 }
 
