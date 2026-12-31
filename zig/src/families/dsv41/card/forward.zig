@@ -235,11 +235,16 @@ pub const Settings = struct {
     check: bool,
     /// TF_DS_CARD_PREFILL=1: prompt chunks' layers 0 to 19 on the card too (fill_api.zig).
     prefill: bool = false,
+    /// TF_DS_CARD_ROUNDS=0 (with TF_DS_CARD_PREFILL=1): the card reads prompt chunks only. Decode rounds stay the iGPUs' own
+    /// (round.forward: Tier S, the recurrent loop and all), on the state a card chunk leaves whole on HIP (fill.zig's AT
+    /// THE END); no stream ever becomes the card's (state.zig: only a card round takes one).
+    rounds: bool = true,
 
     /// The handshake's plan text for it: ranks that differ refuse each other, and kept states of the two are apart (the
     /// disk's identity and seed take every token of it).
     pub fn plan(x: ?Settings) []const u8 {
         const v = x orelse return "";
+        if (!v.rounds) return " card=1 card_prefill=1 card_rounds=0";
         if (v.prefill) return if (v.check) " card=check card_prefill=1" else " card=1 card_prefill=1";
         return if (v.check) " card=check" else " card=1";
     }
@@ -247,7 +252,7 @@ pub const Settings = struct {
     /// The Round's buffers this configuration needs: with the card round.forward runs in the check mode alone.
     pub fn roundPart(x: ?Settings) round.Part {
         const v = x orelse return .all;
-        return if (v.check) .all else .card;
+        return if (v.check or !v.rounds) .all else .card;
     }
 };
 
@@ -281,6 +286,9 @@ fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
 pub fn settings(control_port: u16) !?Settings {
     const prefill = try flag("TF_DS_CARD_PREFILL");
     if (!try flag("TF_DS_CARD")) return if (prefill) refused("TF_DS_CARD_PREFILL=1 needs TF_DS_CARD=1", .{}) else null;
+    const rounds = if (env("TF_DS_CARD_ROUNDS")) |v| !std.mem.eql(u8, v, "0") else true;
+    if (!rounds and !prefill) return refused("TF_DS_CARD_ROUNDS=0 leaves the card nothing to do without TF_DS_CARD_PREFILL=1", .{});
+    if (!rounds and try flag("TF_DS_CARD_CHECK")) return refused("TF_DS_CARD_ROUNDS=0 cannot run with TF_DS_CARD_CHECK", .{});
     return .{
         .port = try number("TF_DS_CARD_PORT") orelse control_port +% 32,
         .send_cpu = try number("TF_DS_CARD_SEND_CPU") orelse 2,
@@ -291,6 +299,7 @@ pub fn settings(control_port: u16) !?Settings {
         .weights = env("TF_DS_CARD_WEIGHTS"),
         .check = try flag("TF_DS_CARD_CHECK"),
         .prefill = prefill,
+        .rounds = rounds,
     };
 }
 
@@ -304,7 +313,7 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
     if (env("TF_DS_EDIT") != null) return refused("the card's weight file has no edits: TF_DS_EDIT must be empty", .{});
     // The card's rounds run the stock 40 layers: with the loop adapter loaded they would answer as LOOP_PASSES=0 does and
     // say nothing (CP-10c: thinking replies of LOOP_PASSES=2 and 0 with CARD=1 had the same bytes).
-    if (loopPasses() > 1) {
+    if (x.rounds and loopPasses() > 1) {
         const ignore = if (env("TF_DS_CARD_LOOP")) |v| std.mem.eql(u8, v, "ignore") else false;
         if (!ignore) return refused("the card's rounds do not run the recurrent loop yet: LOOP_PASSES must be 0 (TF_DS_CARD_LOOP=ignore serves the stock model's rounds beside it, for tests)", .{});
         std.log.warn("dsv41: CARD=1: TF_DS_CARD_LOOP=ignore: the card's rounds run without the loop adapter, as LOOP_PASSES=0 would", .{});
@@ -319,7 +328,7 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
         .{ m.window_dir != null, "TF_DS_WINDOW_LOGITS" },
         .{ o.phase_timer, "a profile by phase" },
     };
-    for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
+    if (x.rounds) for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
     if (x.prefill) try prefillConflicts(m, &x);
     if (o.open_link == null or x.prefill and o.open_fill_link == null) return refused("this build has no card link", .{});
     if (o.rank != 0) return;
@@ -435,7 +444,7 @@ pub const Join = struct {
             j.check = .{ .hip = if (o.rank == 0) try gpa.alloc(f32, slab.max_rows * slab.vocab) else &.{} };
             std.log.warn("dsv41: TF_DS_CARD_CHECK=1: a test: every round runs twice, on the iGPUs and then on the card", .{});
         }
-        std.log.info("dsv41: CARD=1: rank {d}'s decode rounds run with the card, link on port {d}, waits end after {d} s", .{ o.rank, x.port, limits.gpu_wait_ns / std.time.ns_per_s });
+        std.log.info("dsv41: CARD=1: rank {d}'s {s} with the card, link on port {d}, waits end after {d} s", .{ o.rank, if (x.rounds) "decode rounds run" else "prompt chunks alone run (TF_DS_CARD_ROUNDS=0: the rounds are the iGPUs' own)", x.port, limits.gpu_wait_ns / std.time.ns_per_s });
         return j;
     }
 
