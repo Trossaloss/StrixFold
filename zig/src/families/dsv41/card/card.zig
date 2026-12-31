@@ -335,17 +335,35 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     for ([_]?u64{ o.print, o.print1 }, 0..) |print, rank| if (print) |p| if (p != file.header.prints[rank])
         return need("a weight file made from the ranks' caches: {s} was made from other bytes than rank {d}'s (its fingerprint differs), write it again", .{ o.weights, rank }, error.CardFileOtherSource);
 
+    // TF_DS_CARD_ROUNDS=0 (forward.zig): prompt chunks alone. The card then never runs a round, so it holds what layers 0 to
+    // 20 of a chunk read and nothing of the decoder's: no weights of layers 21 to 39, no head, no pool of layer 20.
+    const chunks_only = if (std.c.getenv("TF_DS_CARD_ROUNDS")) |v| v[0] == '0' and v[1] == 0 else false;
+    const places = try gpa.alloc(?u64, file.tensors.len);
+    defer gpa.free(places);
+    var weights_len: usize = 0;
+    for (places, file.tensors, 0..) |*to, *t, i| {
+        const l = file.layerOf(i) orelse file.layers;
+        const kept = !chunks_only or l <= chunk_layers or (l == file.layers and t.bytes <= mib);
+        to.* = if (kept) weights_len else null;
+        if (kept) weights_len = std.mem.alignForward(usize, weights_len + @as(usize, @intCast(t.bytes)), 256);
+    }
+    if (!chunks_only) {
+        // (the file's own places, as before)
+        for (places, file.tensors) |*to, *t| to.* = t.offset;
+        weights_len = file.data().len;
+    }
+
     // memory
     const keys = @max(o.context, 1024);
     const rope_rows = o.context + slab.max_rows + 1;
     const rope_len = std.mem.alignForward(usize, rope_rows * 32 * 4, 256);
     const sizes = sched.Group.sizes(keys, o.engram);
     var plan: Plan = .{};
-    const store_len = plan.store(o.streams, o.pool);
+    const store_len = plan.store(o.streams, o.pool, !chunks_only);
     var scratch_len: usize = 0;
     inline for (@typeInfo(sched.Group).@"struct".field_names) |f| scratch_len += (@sizeOf(@FieldType(sched.Group, f)) / 8) * std.mem.alignForward(usize, @field(sizes, f), 256);
     scratch_len *= slab.max_groups;
-    const buffers = file.data().len + 4 * rope_len + store_len + scratch_len + @sizeOf(sched.Status);
+    const buffers = weights_len + 4 * rope_len + store_len + scratch_len + @sizeOf(sched.Status);
     const room = try c.ctx.memInfo();
     if (room.free < buffers + code_bytes) return need("{d} MiB free on the card, it has {d} (of {d})", .{ (buffers + code_bytes) / mib, room.free / mib, room.total / mib }, error.CardTooSmall);
 
@@ -363,19 +381,19 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         c.s.k.set(k, f);
     }
 
-    c.weights = try .alloc(d, file.data().len);
+    c.weights = try .alloc(d, weights_len);
     errdefer c.weights.free();
-    for (file.tensors) |*t| {
+    for (file.tensors, places) |*t, place| {
         file.check(t, &why) catch |err| return need("a sound weight file: {s}: {s}", .{ o.weights, why.text() }, err);
-        try c.weights.upload(@intCast(t.offset), file.bytesOf(t));
+        if (place) |at| try c.weights.upload(@intCast(at), file.bytesOf(t));
     }
     // read back once: a wrong bit on the way would stay for the process's life, in every reply
     const back_from = Io.Timestamp.now(io, .awake);
     var back: cuda.HostBuffer = try .alloc(d, 16 * mib);
     defer back.free();
-    for (file.tensors) |*t| try sameOnCard(&c.weights, @intCast(t.offset), file.bytesOf(t), back.bytes, t.name);
+    for (file.tensors, places) |*t, place| if (place) |at| try sameOnCard(&c.weights, @intCast(at), file.bytesOf(t), back.bytes, t.name);
     const back_s = seconds(io, back_from);
-    c.s.w = readWeights(&file, c.weights.ptr, o.engram) catch |err| return need("a weight file with every tensor of a round", .{}, err);
+    c.s.w = readWeights(&file, c.weights.ptr, places, o.engram) catch |err| return need("a weight file with every tensor of a round", .{}, err);
 
     c.rope = try .alloc(d, 4 * rope_len);
     errdefer c.rope.free();
@@ -467,7 +485,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
             c.ctx.synchronize() catch {};
         }
         roundTrips(c, io) catch |err| return need("{d} flag round trips within the wait limit", .{round_trips}, err);
-        replay(c, &file.header.keys) catch |err| return need("the start's round to give the stored result", .{}, err);
+        // (a round needs every layer and the head: with chunks alone the start's chunk, fill_card.selfTest, is the check)
+        if (!chunks_only) replay(c, &file.header.keys) catch |err| return need("the start's round to give the stored result", .{}, err);
         try c.enter();
         try c.clear();
         mem.init(head.rank, head.wait_ns);
@@ -479,7 +498,9 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     if (comptime @hasDecl(cuda, "is_hip")) {
         try c.enter();
         const card_k = @import("card_kernels");
-        if (try hot_mod.Hot.openIfEnabled(gpa, d, &c.ctx, c.modules.get(.route), &card_k.hot_experts)) |ht| {
+        if (chunks_only) {
+            if (std.c.getenv("TF_DS_CARD_HOT_PACK")) |v| if (v[0] != 0) std.log.warn("dsv41: card: TF_DS_CARD_HOT_PACK is not loaded with TF_DS_CARD_ROUNDS=0: hot routed experts on the card are a round's", .{});
+        } else if (try hot_mod.Hot.openIfEnabled(gpa, d, &c.ctx, c.modules.get(.route), &card_k.hot_experts)) |ht| {
             c.s.hot = ht;
             // Drop any graphs captured during startup replay() so live graphs include hot_split + hot.run.
             if (c.s.graphs.on) {
@@ -498,7 +519,8 @@ const Plan = struct {
     raws: [6]usize = undefined,
     planes: [4][4]usize = undefined,
 
-    fn store(p: *Plan, streams: usize, pool: usize) usize {
+    /// rounds: false for a card that reads prompt chunks alone, which has no use for the decoder's rings and layer 20's pool.
+    fn store(p: *Plan, streams: usize, pool: usize, rounds: bool) usize {
         var at: usize = 0;
         const take = struct {
             fn f(n: *usize, len: usize) usize {
@@ -507,10 +529,10 @@ const Plan = struct {
                 return was;
             }
         }.f;
-        for (&p.ring) |*x| x.* = take(&at, streams * slab.ring_bytes);
+        for (&p.ring, 0..) |*x, l| x.* = take(&at, if (rounds or l < chunk_layers) streams * slab.ring_bytes else 0);
         for (&p.raws) |*x| x.* = take(&at, streams * slab.raw_bytes);
-        for (&p.planes, slab.pool_ratio) |*l, ratio| for (l, slab.plane_row) |*x, row| {
-            x.* = take(&at, pool / ratio * row);
+        for (&p.planes, slab.pool_ratio, slab.pool_layers) |*l, ratio, source| for (l, slab.plane_row) |*x, row| {
+            x.* = take(&at, if (rounds or source < chunk_layers) pool / ratio * row else 0);
         };
         return at;
     }
@@ -568,20 +590,29 @@ fn loadTables(gpa: std.mem.Allocator, io: Io, dir: []const u8, to: *cuda.DeviceB
     }
 }
 
-fn readWeights(f: *const cache.File, base: u64, engram: bool) !sched.Weights {
+/// places: each tensor's place in the card's buffer; null: not loaded (a card of prompt chunks alone), and its address is 0.
+fn readWeights(f: *const cache.File, base: u64, places: []const ?u64, engram: bool) !sched.Weights {
     const R = struct {
         f: *const cache.File,
         base: u64,
+        places: []const ?u64,
 
+        /// The card's address of the file's data offset `off`, which lies in one tensor.
+        fn at(x: @This(), off: u64) u64 {
+            for (x.f.tensors, x.places) |*y, place| if (off >= y.offset and off < y.offset + y.bytes) {
+                return if (place) |p| x.base + p + (off - y.offset) else 0;
+            };
+            return 0;
+        }
         fn t(x: @This(), l: ?usize, role: cache.Role) !u64 {
-            return x.base + (x.f.tensor(l, role) orelse return error.MissingTensor).offset;
+            return x.at((x.f.tensor(l, role) orelse return error.MissingTensor).offset);
         }
         fn lin(x: @This(), l: ?usize, p: cache.Proj) !glue.Lin {
             const v = x.f.linear(l, p) orelse return error.MissingTensor;
-            return .{ .T = x.base + v.T, .suh = x.base + v.suh, .svh = x.base + v.svh, .K = @intCast(v.K), .N = @intCast(v.N), .K2 = @intCast(v.K2) };
+            return .{ .T = x.at(v.T), .suh = x.at(v.suh), .svh = x.at(v.svh), .K = @intCast(v.K), .N = @intCast(v.N), .K2 = @intCast(v.K2) };
         }
     };
-    const x: R = .{ .f = f, .base = base };
+    const x: R = .{ .f = f, .base = base, .places = places };
     var w: sched.Weights = .{ .head = try x.lin(null, .head), .norm = try x.t(null, .norm) };
     for (&w.layers, 0..) |*y, l| {
         inline for (.{
@@ -613,6 +644,8 @@ fn readWeights(f: *const cache.File, base: u64, engram: bool) !sched.Weights {
     return w;
 }
 const engram_at = sched.engram_at;
+/// A prompt chunk's last layer on the card (fill_slab.layers): its attention mix alone.
+const chunk_layers = 20;
 
 // ---- the checks of a start that run on the card ----
 
