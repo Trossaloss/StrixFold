@@ -267,6 +267,11 @@ fn number(name: [:0]const u8) !?u16 {
     return std.fmt.parseInt(u16, v, 10) catch refused("{s} is not a number this takes: {s}", .{ name, v });
 }
 
+/// LOOP_PASSES as loop.zig reads it (0 when unset or not a number).
+fn loopPasses() usize {
+    return std.fmt.parseInt(usize, env("LOOP_PASSES") orelse return 0, 10) catch 0;
+}
+
 fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
     std.log.warn("dsv41: CARD=1: " ++ fmt, args);
     return error.BadSetting;
@@ -297,6 +302,13 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
     if (o.streams > api.max_streams) return refused("at most {d} streams, not {d}", .{ api.max_streams, o.streams });
     if (!prompt.replay_floor) return refused("it needs TF_DS_REPLAY_FLOOR=1", .{});
     if (env("TF_DS_EDIT") != null) return refused("the card's weight file has no edits: TF_DS_EDIT must be empty", .{});
+    // The card's rounds run the stock 40 layers: with the loop adapter loaded they would answer as LOOP_PASSES=0 does and
+    // say nothing (CP-10c: thinking replies of LOOP_PASSES=2 and 0 with CARD=1 had the same bytes).
+    if (loopPasses() > 1) {
+        const ignore = if (env("TF_DS_CARD_LOOP")) |v| std.mem.eql(u8, v, "ignore") else false;
+        if (!ignore) return refused("the card's rounds do not run the recurrent loop yet: LOOP_PASSES must be 0 (TF_DS_CARD_LOOP=ignore serves the stock model's rounds beside it, for tests)", .{});
+        std.log.warn("dsv41: CARD=1: TF_DS_CARD_LOOP=ignore: the card's rounds run without the loop adapter, as LOOP_PASSES=0 would", .{});
+    }
     const reads_hip = [_]struct { bool, []const u8 }{
         .{ m.head_argmax == .check, "TF_DS_HEAD_ARGMAX=check" },
         .{ m.tile_select == .check, "TF_DS_INDEX_TILE_SELECT=check" },
