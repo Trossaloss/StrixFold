@@ -302,7 +302,7 @@ pub const KProf = struct {
     }
 };
 
-/// HIP, TF_DS_CARD_FILL_SUM (on unless 0, and off with TF_DS_CARD_FILL_HOT): the two ranks' partials of a (part, layer) go to
+/// HIP, TF_DS_CARD_FILL_SUM (on unless 0): the two ranks' partials of a (part, layer) go to
 /// the card as ONE bf16 row a chunk row, not two fp32 ones: a quarter of the bytes on the card's cable, which is what a prompt
 /// chunk waits for (CP-10a: 1.68 GB a chunk up against 0.44 GB down, at about 2.4 GB/s).
 ///
@@ -316,12 +316,17 @@ pub const KProf = struct {
 /// alone. fill_slab's rules hold as they were: the sum of (p, l) is read from own0[p] and own1[p] before its flag, hence
 /// before the card can raise xf(p, l + 1), which is what lets the iGPU and the link write those places again; and the sum's
 /// place of part p is written again only behind own(p, l + 1), after the card's copy of (p, l).
+///
+/// WIDE (with TF_DS_CARD_FILL_HOT). The card then adds a partial of its own, so the sum stays fp32: own0 + own1 in one row,
+/// half the bytes, and the mix takes bf16((own0 + own1) + card's). Without the Summer that mode adds the card's to own0
+/// first; the two orders round differently, as the mode itself does against the iGPUs' shared expert.
 pub const Summer = struct {
     pub const max_threads = 8;
     pub const sum_slot = 32;
     io: Io,
     m: Fill,
-    out: []u8, // bf16 [max_rows][hidden], pinned
+    out: []u8, // bf16 [max_rows][hidden], pinned; wide: fp32
+    wide: bool = false,
     c: Chunk = undefined,
     threads: [max_threads]?std.Thread = @splat(null),
     want: usize,
@@ -395,8 +400,13 @@ pub const Summer = struct {
             const hi = r.n * (k + 1) / n;
             const a = floats(s.m.bytesAt(c, .own0, p, l));
             const b = floats(s.m.bytesAt(c, .own1, p, l));
-            const to: []u16 = @alignCast(std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(s.out[(r.first + lo) * fs.x_row ..][0 .. (hi - lo) * fs.x_row]))));
-            sumRows(to, a[lo * D .. hi * D], b[lo * D .. hi * D]);
+            if (s.wide) {
+                const to = floats(s.out[(r.first + lo) * fs.own_row ..][0 .. (hi - lo) * fs.own_row]);
+                for (to, a[lo * D .. hi * D], b[lo * D .. hi * D]) |*y, x0, x1| y.* = x0 + x1;
+            } else {
+                const to: []u16 = @alignCast(std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(s.out[(r.first + lo) * fs.x_row ..][0 .. (hi - lo) * fs.x_row]))));
+                sumRows(to, a[lo * D .. hi * D], b[lo * D .. hi * D]);
+            }
             _ = s.ns.fetchAdd(@intCast(t0.durationTo(Io.Timestamp.now(s.io, .awake)).nanoseconds), .monotonic);
             if (s.done[p * fs.layers + l].fetchAdd(1, .acq_rel) + 1 == n) s.m.s.raise(flag(p, l), c.epoch);
             if (clock) {
@@ -477,8 +487,10 @@ pub const Queue = struct {
     fill_max_hot: i32 = 6,
     g_card: u64 = 0,
     k_fill_add: ?cuda.Function = null,
-    /// The partials come summed (Summer): its pinned rows and the kernel that widens them, else null.
+    /// The partials come summed (Summer): its pinned rows and the kernel that widens them, else null. sum_wide: fp32 rows,
+    /// which need no widening.
     sum: ?[]u8 = null,
+    sum_wide: bool = false,
     k_y16: ?cuda.Function = null,
 
     pub const FillHotMode = enum { off, shared, all };
@@ -537,7 +549,7 @@ pub const Queue = struct {
                 }
             }
             try q.follow(.compute, .up);
-            if (l >= 1) if (q.k_y16) |k| if (q.sum != null) {
+            if (l >= 1) if (q.k_y16) |k| if (q.sum != null and !q.sum_wide) {
                 // bf16 [n, hidden] at g[1]'s place of the part -> fp32 at g[0]'s
                 q.where.step = "fill_y16";
                 const n: u32 = @intCast(c.part(p).n * D);
@@ -648,9 +660,12 @@ pub const Queue = struct {
         try q.goOn(.polls, Kernel.fill_wait, .{ .x = 1, .y = 1, .z = 1, .threads = 1 }, .{a});
         try q.follow(.up, .polls);
         const r = c.part(p);
-        const from = q.sum.?[r.first * fs.x_row ..][0 .. r.n * fs.x_row];
+        const row: usize = if (q.sum_wide) fs.own_row else fs.x_row;
+        const from = q.sum.?[r.first * row ..][0 .. r.n * row];
         const s = q.stream(.up);
-        try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(q.chunkAt(q.b.g[1], c, p, fs.x_row), from.ptr, from.len, s.handle), "cuMemcpyHtoDAsync");
+        // bf16 to g[1]'s place, which fill_y16 widens into g[0]'s; wide: fp32 straight to g[0]'s
+        const to = if (q.sum_wide) q.chunkAt(q.b.g[0], c, p, fs.own_row) else q.chunkAt(q.b.g[1], c, p, fs.x_row);
+        try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(to, from.ptr, from.len, s.handle), "cuMemcpyHtoDAsync");
     }
 
     fn send(q: *Queue, to: slab.Span, from: u64) Error!void {
@@ -1311,18 +1326,23 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
     }
     if (comptime @hasDecl(cuda, "is_hip")) {
         const off = if (std.c.getenv("TF_DS_CARD_FILL_SUM")) |v| v[0] == '0' and v[1] == 0 else false;
-        if (!off and target_fill_hot == .off) {
-            const kernels = @import("card_kernels");
-            if (f.own_hot_mod == null) f.own_hot_mod = try cuda.Module.load(d, &kernels.hot_experts);
-            q.k_y16 = try f.own_hot_mod.?.function("tf_ds_card_fill_y16");
-            f.sum_pinned = try cuda.HostBuffer.alloc(d, fs.max_rows * fs.x_row);
+        if (!off) {
+            const wide = target_fill_hot != .off;
+            if (!wide) {
+                const kernels = @import("card_kernels");
+                if (f.own_hot_mod == null) f.own_hot_mod = try cuda.Module.load(d, &kernels.hot_experts);
+                q.k_y16 = try f.own_hot_mod.?.function("tf_ds_card_fill_y16");
+            }
+            q.sum_wide = wide;
+            const sum_row: usize = if (wide) fs.own_row else fs.x_row;
+            f.sum_pinned = try cuda.HostBuffer.alloc(d, fs.max_rows * sum_row);
             var want: usize = 3;
             if (std.c.getenv("TF_DS_CARD_FILL_SUM_THREADS")) |v| want = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3, 1, Summer.max_threads);
             const sm = try gpa.create(Summer);
-            sm.* = .{ .io = io, .m = mem, .out = f.sum_pinned.?.bytes, .want = want, .timed = q.prof_on };
+            sm.* = .{ .io = io, .m = mem, .out = f.sum_pinned.?.bytes, .want = want, .timed = q.prof_on, .wide = wide };
             f.summer = sm;
             q.sum = f.sum_pinned.?.bytes;
-            std.log.info("dsv41: card: CARD_PREFILL partials summed on rank 0's CPU ({d} threads): one bf16 row up for two fp32 ({d} MiB pinned)", .{ want, (fs.max_rows * fs.x_row) / mib });
+            std.log.info("dsv41: card: CARD_PREFILL partials summed on rank 0's CPU ({d} threads): one {s} row up for two fp32 ({d} MiB pinned)", .{ want, if (wide) "fp32" else "bf16", f.sum_pinned.?.bytes.len / mib });
         }
     }
     std.log.info("dsv41: card: prompt chunks: {d} MiB of scratch; {d} MiB free before, {d} after", .{ len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
